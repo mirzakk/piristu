@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private Advisory)
+    url: https://github.com/mirzakk/piristu/security/advisories/new
+    about: Privately disclose cryptographic, anonymity, metadata, or forensic vulnerabilities without public exposure.
+  - name: Formal Threat Model & Architecture
+    url: https://github.com/mirzakk/piristu/blob/main/specs/THREAT_MODEL.md
+    about: Review Piristu's formal adversary matrix and security invariants before filing a proposal.
