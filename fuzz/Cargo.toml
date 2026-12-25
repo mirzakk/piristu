@@ -1,0 +1,183 @@
+[package]
+name = "shadow-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+tokio = { version = "1", features = ["rt"] }
+shadow-airgap = { path = "../crates/shadow-airgap" }
+shadow-aont = { path = "../crates/shadow-aont" }
+shadow-box = { path = "../servers/shadow-box" }
+shadow-cdr = { path = "../crates/shadow-cdr" }
+shadow-core = { path = "../crates/shadow-core" }
+shadow-crypto = { path = "../crates/shadow-crypto" }
+shadow-dcnet = { path = "../crates/shadow-dcnet" }
+shadow-delegate = { path = "../servers/shadow-delegate" }
+shadow-directory = { path = "../crates/shadow-directory" }
+shadow-ffi = { path = "../crates/shadow-ffi" }
+shadow-mailbox = { path = "../crates/shadow-mailbox" }
+shadow-media = { path = "../crates/shadow-media" }
+shadow-mixnode = { path = "../servers/shadow-mixnode" }
+shadow-omr = { path = "../crates/shadow-omr" }
+shadow-public-net = { path = "../crates/shadow-public-net" }
+shadow-stego = { path = "../crates/shadow-stego" }
+shadow-transport = { path = "../crates/shadow-transport" }
+shadow-tuf = { path = "../crates/shadow-tuf" }
+shadow-types = { path = "../crates/shadow-types" }
+shadow-vault = { path = "../crates/shadow-vault" }
+
+[[bin]]
+name = "fuzz_wire_envelope"
+path = "fuzz_targets/fuzz_wire_envelope.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_cdr_media"
+path = "fuzz_targets/fuzz_cdr_media.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_qr_fountain"
+path = "fuzz_targets/fuzz_qr_fountain.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mls_commit"
+path = "fuzz_targets/fuzz_mls_commit.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rlwe_omr"
+path = "fuzz_targets/fuzz_rlwe_omr.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_zk_smp"
+path = "fuzz_targets/fuzz_zk_smp.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_adpcm_voice"
+path = "fuzz_targets/fuzz_adpcm_voice.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_stego_lora"
+path = "fuzz_targets/fuzz_stego_lora.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wire_box"
+path = "fuzz_targets/fuzz_wire_box.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_aont_combine"
+path = "fuzz_targets/fuzz_aont_combine.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_dcnet_round"
+path = "fuzz_targets/fuzz_dcnet_round.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_shdw_backup"
+path = "fuzz_targets/fuzz_shdw_backup.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ffi_json"
+path = "fuzz_targets/fuzz_ffi_json.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pq_sphinx"
+path = "fuzz_targets/fuzz_pq_sphinx.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_dpi_obfs"
+path = "fuzz_targets/fuzz_dpi_obfs.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pqxdh_ratchet"
+path = "fuzz_targets/fuzz_pqxdh_ratchet.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_directory_tuf"
+path = "fuzz_targets/fuzz_directory_tuf.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rendezvous_uri"
+path = "fuzz_targets/fuzz_rendezvous_uri.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_vault_extent"
+path = "fuzz_targets/fuzz_vault_extent.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mixnode_req"
+path = "fuzz_targets/fuzz_mixnode_req.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_delegate_req"
+path = "fuzz_targets/fuzz_delegate_req.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mp4_scrubber"
+path = "fuzz_targets/fuzz_mp4_scrubber.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_human_shield"
+path = "fuzz_targets/fuzz_human_shield.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pq_noise_framing"
+path = "fuzz_targets/fuzz_pq_noise_framing.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_core_wire_payloads"
+path = "fuzz_targets/fuzz_core_wire_payloads.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_codec2_voice"
+path = "fuzz_targets/fuzz_codec2_voice.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_airgap_bundle"
+path = "fuzz_targets/fuzz_airgap_bundle.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_crypto_shamir_mceliece"
+path = "fuzz_targets/fuzz_crypto_shamir_mceliece.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_omr_compressed_pir"
+path = "fuzz_targets/fuzz_omr_compressed_pir.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_public_net_bridge"
+path = "fuzz_targets/fuzz_public_net_bridge.rs"
+doc = false

@@ -1,0 +1,40 @@
+#![no_main]
+use libfuzzer_sys::fuzz_target;
+use shadow_crypto::slh_dsa::DualSigningKeypair;
+use shadow_directory::{ConsensusDirectory, DirectoryAuthoritySet};
+use shadow_tuf::{BinaryTransparencyProof, SignedTufRelease, TufReleaseVerifier};
+use std::sync::OnceLock;
+
+fn auth_keys() -> &'static (DualSigningKeypair, DualSigningKeypair) {
+    static PAIR: OnceLock<(DualSigningKeypair, DualSigningKeypair)> = OnceLock::new();
+    PAIR.get_or_init(|| {
+        (
+            DualSigningKeypair::generate().unwrap(),
+            DualSigningKeypair::generate().unwrap(),
+        )
+    })
+}
+
+fuzz_target!(|data: &[u8]| {
+    let (a0, a1) = auth_keys();
+    if let Ok(dir) = postcard::from_bytes::<ConsensusDirectory>(data) {
+        if let Ok(mut auth) =
+            DirectoryAuthoritySet::new(vec![a0.public.clone(), a1.public.clone()], 2)
+        {
+            let _ = auth.verify_and_accept_directory(&dir, 1_760_000_000);
+        }
+    }
+    if let Ok(rel) = postcard::from_bytes::<SignedTufRelease>(data) {
+        if let Ok(tuf) = TufReleaseVerifier::new(
+            vec![a0.public.clone(), a1.public.clone()],
+            2,
+            vec![a0.public.clone()],
+            1,
+            0,
+        ) {
+            if let Ok(proof) = postcard::from_bytes::<BinaryTransparencyProof>(data) {
+                let _ = tuf.verify_update_and_binary(&rel, &proof, b"apk", 1_760_000_000);
+            }
+        }
+    }
+});
