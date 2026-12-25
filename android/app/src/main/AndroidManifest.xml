@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Network strictly routed through Rust shadow-core 5-hop mixnet + PQ-Noise + anti-DPI wrapper -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Roaming detection (Wi-Fi <-> 4G/5G) to immediately purge stale PQ-Noise/Tor/I2P pools -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Voice Notes & 5-Hop Mixnet CBR Live Voice Calls & Group PTT (runtime permission) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Audio routing (speakerphone toggle during voice calls) -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- RAM-Only Camera & Optical Fountain-QR Air-Gap Scanner (runtime permission, NEVER writes to gallery) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Continuous MAX-PARANOIA Mixnet Cover-Traffic & Live Call Foreground Service -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Neutral zero-leak local notifications (Zero FCM / Zero GMS) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Anti-tapjacking overlay suppression (Android 12+) & screenshot/recording lock callbacks (Android 14/15+) -->
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
+    <uses-permission android:name="android.permission.DETECT_SCREEN_RECORDING" />
+    <!-- In-person zero-MITM NFC key & mutual OTP pairing -->
+    <uses-permission android:name="android.permission.NFC" />
+    <!-- Emergency blackout DTN mesh (BLE / Wi-Fi Direct, neverForLocation enforced) -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
+
+    <!--
+        HARDENING INVARIANTS:
+        - allowBackup="false" & fullBackupContent="false": ZERO cloud/ADB backup leakage.
+        - usesCleartextTraffic="false": Cleartext HTTP permanently forbidden by OS.
+        - ZERO Google Play Services / FCM / Firebase / Analytics / Contacts / Location permissions.
+    -->
+    <application
+        android:name=".ShadowApplication"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="false"
+        android:memtagMode="sync"
+        android:allowNativeHeapPointerTagging="true"
+        android:icon="@mipmap/ic_launcher_piristu"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.Shadow"
+        android:supportsRtl="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="piristu" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="piristu-qr" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="shadow" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="shadow-qr" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="piristu" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="piristu-qr" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="shadow" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="shadow-qr" />
+            </intent-filter>
+        </activity>
+
+        <!-- Default Launcher Entry -->
+        <activity-alias
+            android:name=".alias.ShadowLauncher"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_piristu"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- App Camouflage Mode 1: Fully Working Calculator Decoy -->
+        <activity-alias
+            android:name=".alias.CalculatorLauncher"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_calc"
+            android:label="@string/app_name_calculator"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- App Camouflage Mode 2: Fully Working Notes Decoy -->
+        <activity-alias
+            android:name=".alias.NotesLauncher"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_notes"
+            android:label="@string/app_name_notes"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <service
+            android:name=".service.MixnetForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging|dataSync|microphone" />
+
+        <!-- OS-Isolated Sandboxed Media CDR Process (zero filesystem/network/key privileges!) -->
+        <service
+            android:name=".service.IsolatedCdrService"
+            android:enabled="true"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
+        <!-- Android 10+ NFC Host Card Emulation (HCE) for Zero-MITM Tap-to-Pair (replaces deprecated Beam!) -->
+        <service
+            android:name=".hardware.ShadowHcePairingService"
+            android:exported="true"
+            android:permission="android.permission.BIND_NFC_SERVICE">
+            <intent-filter>
+                <action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.nfc.cardemulation.host_apdu_service"
+                android:resource="@xml/apduservice" />
+        </service>
+    </application>
+</manifest>

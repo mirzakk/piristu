@@ -1,0 +1,1447 @@
+package org.shadow.app.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.People
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.shadow.app.bridge.ShadowCoreBridge
+import org.shadow.app.bridge.UiCallLog
+import org.shadow.app.bridge.UiChatFolder
+import org.shadow.app.bridge.UiContact
+import org.shadow.app.bridge.UiConversation
+import org.shadow.app.bridge.UiConversationMedia
+import org.shadow.app.bridge.UiGroupMetadata
+import org.shadow.app.bridge.UiIncomingCall
+import org.shadow.app.bridge.UiMessage
+import org.shadow.app.bridge.UiNetworkHud
+import org.shadow.app.bridge.UiOmegaDefenseStatus
+import org.shadow.app.bridge.UiPollTally
+import org.shadow.app.bridge.UiSearchHit
+import org.shadow.app.bridge.UiSelfProfile
+import org.shadow.app.bridge.UiStarredMessage
+import org.shadow.app.bridge.UiStorageStats
+import org.shadow.app.bridge.UiStoryItem
+import androidx.compose.runtime.CompositionLocalProvider
+import org.shadow.app.hardware.AudioCbrEngine
+import org.shadow.app.hardware.ShadowHcePairingService
+import org.shadow.app.service.IsolatedCdrService
+import org.shadow.app.security.AppCamouflageManager
+import org.shadow.app.security.CamouflageMode
+import org.shadow.app.security.DeviceSecurityShield
+import org.shadow.app.security.DeviceThreatReport
+import org.shadow.app.security.HardwareKeystore
+import org.shadow.app.security.ShadowDispatchers
+import org.shadow.app.security.VaultSessionManager
+import org.shadow.app.service.MixnetForegroundService
+import org.shadow.app.ui.calls.ActiveCallUiState
+import org.shadow.app.ui.calls.CallsHistoryScreen
+import org.shadow.app.ui.calls.IncomingCallOverlay
+import org.shadow.app.ui.calls.MixnetVoiceCallScreen
+import org.shadow.app.ui.camouflage.DecoyCalculatorScreen
+import org.shadow.app.ui.camouflage.DecoyNotesScreen
+import org.shadow.app.ui.chat.ChatInfoScreen
+import org.shadow.app.ui.chat.ConversationScreen
+import org.shadow.app.ui.components.SmoothTabTransition
+import org.shadow.app.ui.contacts.ContactsScreen
+import org.shadow.app.ui.groups.CreateOrJoinGroupDialog
+import org.shadow.app.ui.home.ChatsTabScreen
+import org.shadow.app.ui.home.ParanoiaHudBanner
+import org.shadow.app.ui.omega.OmegaDefenseScreen
+import org.shadow.app.ui.profile.ProfileAndSettingsScreen
+import org.shadow.app.ui.settings.ParanoiaSettingsScreen
+import org.shadow.app.ui.stories.StoriesScreen
+import org.shadow.app.ui.theme.ShadowAccentPalette
+import org.shadow.app.ui.theme.ShadowAppTheme
+import org.shadow.app.ui.theme.ShadowThemeMode
+import org.shadow.app.ui.vault.OnboardingWizardScreen
+import org.shadow.app.ui.vault.VaultLockScreen
+import java.io.File
+import java.security.SecureRandom
+
+private enum class ExpertOverlay {
+    None,
+    NetworkSettings,
+    OmegaShield,
+}
+
+private data class RefreshedAppSnapshot(
+    val selfProfile: UiSelfProfile,
+    val selfAvatarBytes: ByteArray?,
+    val storageStats: UiStorageStats,
+    val conversations: List<UiConversation>,
+    val contacts: List<UiContact>,
+    val stories: List<UiStoryItem>,
+    val callLogs: List<UiCallLog>,
+    val customFolders: List<UiChatFolder>,
+    val starredMessages: List<UiStarredMessage>,
+    val incomingCall: UiIncomingCall?,
+    val hud: UiNetworkHud,
+    val omegaStatus: UiOmegaDefenseStatus,
+    val activeMessages: List<UiMessage>,
+    val activePollTallies: Map<String, UiPollTally>,
+    val activeConvMedia: List<UiConversationMedia>,
+    val activeGroupMeta: UiGroupMetadata?,
+    val activePendingSmpQuestion: String?,
+)
+
+/**
+ * Root Application Shell (`SHADOW` Consumer UX — Zero-ANR Off-Main-Thread CryptoIo,
+ * Android 14/15 Compliant, Real Hardware Flows, Device Threat Shield & Full Lifecycle).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ShadowAppRoot(
+    pendingNfcUri: String? = null,
+    pendingNfcHardwareVerified: Boolean = false,
+    onConsumeNfcUri: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val vaultDir = remember { File(context.filesDir, "shadow_forensic_vault").absolutePath }
+    val containerFile = remember { File(vaultDir, "blob_cache_0.bin") }
+
+    var isVaultInitialized by remember { mutableStateOf(containerFile.exists()) }
+    var camouflagePassed by remember {
+        mutableStateOf(AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW)
+    }
+    var unlocked by remember { mutableStateOf(false) }
+    var authBusy by remember { mutableStateOf(false) }
+    var authError by remember { mutableStateOf<String?>(null) }
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var openConv by remember { mutableStateOf<UiConversation?>(null) }
+    var jumpToMsgIdHex by remember { mutableStateOf<String?>(null) }
+    var loadedMsgLimit by remember { mutableIntStateOf(50) }
+    var showingChatInfo by remember { mutableStateOf(false) }
+    var expertOverlay by remember { mutableStateOf(ExpertOverlay.None) }
+    var activeCall by remember { mutableStateOf<ActiveCallUiState?>(null) }
+    var activeCallPttTx by remember { mutableStateOf(false) }
+    var incomingCall by remember { mutableStateOf<UiIncomingCall?>(null) }
+
+    var selfProfile by remember { mutableStateOf(UiSelfProfile()) }
+    var selfAvatarBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var storageStats by remember { mutableStateOf(UiStorageStats()) }
+    var conversations by remember { mutableStateOf<List<UiConversation>>(emptyList()) }
+    var contacts by remember { mutableStateOf<List<UiContact>>(emptyList()) }
+    var stories by remember { mutableStateOf<List<UiStoryItem>>(emptyList()) }
+    var callLogs by remember { mutableStateOf<List<UiCallLog>>(emptyList()) }
+    var customFolders by remember { mutableStateOf<List<UiChatFolder>>(emptyList()) }
+    var starredMessages by remember { mutableStateOf<List<UiStarredMessage>>(emptyList()) }
+    var searchHits by remember { mutableStateOf<List<UiSearchHit>>(emptyList()) }
+    var networkHud by remember {
+        mutableStateOf(UiNetworkHud("", "", emptyList(), 0, 0, false, false, false))
+    }
+    var omegaStatus by remember {
+        mutableStateOf(
+            UiOmegaDefenseStatus("", "", emptyList(), emptyList(), emptyList(), emptyList(), false, false, false, false, 0, 0, 0)
+        )
+    }
+    var threatReport by remember { mutableStateOf<DeviceThreatReport?>(null) }
+
+    var activeMessages by remember { mutableStateOf<List<UiMessage>>(emptyList()) }
+    var activeGroupMeta by remember { mutableStateOf<UiGroupMetadata?>(null) }
+    var activeConvMedia by remember { mutableStateOf<List<UiConversationMedia>>(emptyList()) }
+    var activePendingSmpQuestion by remember { mutableStateOf<String?>(null) }
+    val pollTallies = remember { mutableStateMapOf<String, UiPollTally>() }
+
+    var lastContactInvite by remember { mutableStateOf<String?>(null) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
+    var openAddContactSheetTrigger by remember { mutableStateOf(false) }
+    var pendingDeepLinkConfirmUri by remember { mutableStateOf<String?>(null) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    val callAudioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
+    // Inspect DeviceSecurityShield threats off-main-thread on Lock Screen (no NetworkOnMainThreadException!)
+    LaunchedEffect(Unit) {
+        threatReport = DeviceSecurityShield.inspectDeviceThreatsAsync(context)
+    }
+
+    // PRT-15 FIX: Synchronize active voice call exemption with VaultSessionManager!
+    LaunchedEffect(activeCall != null) {
+        VaultSessionManager.setActiveVoiceCall(activeCall != null)
+    }
+
+    // VLN-28 FIX: Observe OS/lifecycle lock events & IMMEDIATELY WIPE ALL SENSITIVE COMPOSE RAM STATE!
+    val lockEventCounter by VaultSessionManager.lockEvents.collectAsState()
+    val contactPairedCounter by VaultSessionManager.contactPairedEvents.collectAsState()
+    LaunchedEffect(contactPairedCounter) {
+        if (contactPairedCounter > 0) {
+            lastContactInvite = null
+            ShadowHcePairingService.activePairingUri = null
+        }
+    }
+    LaunchedEffect(lockEventCounter) {
+        if (lockEventCounter > 0) {
+            unlocked = false
+            activeCall = null
+            activeCallPttTx = false
+            incomingCall = null
+            openConv = null
+            jumpToMsgIdHex = null
+            showingChatInfo = false
+            expertOverlay = ExpertOverlay.None
+            selfAvatarBytes?.fill(0)
+            selfAvatarBytes = null
+            conversations = emptyList()
+            contacts = emptyList()
+            stories = emptyList()
+            callLogs = emptyList()
+            customFolders = emptyList()
+            starredMessages = emptyList()
+            searchHits = emptyList()
+            activeMessages = emptyList()
+            activeGroupMeta = null
+            activeConvMedia = emptyList()
+            activePendingSmpQuestion = null
+            pollTallies.clear()
+            lastContactInvite = null
+            ShadowHcePairingService.activePairingUri = null
+            isVaultInitialized = containerFile.exists()
+            camouflagePassed = (AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW)
+            threatReport = DeviceSecurityShield.inspectDeviceThreatsAsync(context)
+        }
+    }
+
+    // Predictive Back navigation handling across overlays, Chat Info, Conversation, and tabs
+    BackHandler(enabled = unlocked && (expertOverlay != ExpertOverlay.None || showingChatInfo || openConv != null || selectedTab != 0)) {
+        when {
+            expertOverlay != ExpertOverlay.None -> expertOverlay = ExpertOverlay.None
+            showingChatInfo -> showingChatInfo = false
+            openConv != null -> {
+                openConv = null
+                loadedMsgLimit = 50
+            }
+            selectedTab != 0 -> selectedTab = 0
+        }
+    }
+
+    fun launchCryptoRefresh(afterMutation: (() -> Unit)? = null) {
+        scope.launch {
+            val curConvSnap = openConv
+            val limitSnap = loadedMsgLimit
+            val hasActiveCall = activeCall != null
+            val snap = withContext(ShadowDispatchers.CryptoIo) {
+                afterMutation?.invoke()
+                val prof = ShadowCoreBridge.getSelfProfile()
+                val avatar = ShadowCoreBridge.getSelfAvatarBytes()
+                val stats = ShadowCoreBridge.getStorageStats()
+                val convs = ShadowCoreBridge.listConversations()
+                val cts = ShadowCoreBridge.listContacts()
+                val sts = ShadowCoreBridge.listActiveStories()
+                val logs = ShadowCoreBridge.listCallLogs()
+                val flds = ShadowCoreBridge.listChatFolders()
+                val stars = ShadowCoreBridge.listStarredMessages()
+                val inc = if (hasActiveCall) null else ShadowCoreBridge.listIncomingCallsDetailed().firstOrNull()
+                val hud = ShadowCoreBridge.fetchNetworkHud()
+                val omega = ShadowCoreBridge.fetchOmegaDefenseStatus()
+
+                var msgs: List<UiMessage> = emptyList()
+                val tallies = mutableMapOf<String, UiPollTally>()
+                var media: List<UiConversationMedia> = emptyList()
+                var gMeta: UiGroupMetadata? = null
+                var smpQ: String? = null
+                curConvSnap?.let { c ->
+                    msgs = ShadowCoreBridge.loadMessages(c.idHex, 0, limitSnap)
+                    msgs.filter { it.kind == "poll" }.forEach { pm ->
+                        ShadowCoreBridge.getPollTally(c.idHex, pm.idHex)?.let { tallies[pm.idHex] = it }
+                    }
+                    media = ShadowCoreBridge.listConversationMedia(c.idHex)
+                    gMeta = c.groupIdHex?.let { ShadowCoreBridge.getGroupMetadata(it) }
+                    smpQ = c.contactIdHex?.let { ShadowCoreBridge.pendingSmpQuestion(it) }
+                }
+                RefreshedAppSnapshot(
+                    prof, avatar, stats, convs, cts, sts, logs, flds, stars, inc, hud, omega,
+                    msgs, tallies, media, gMeta, smpQ
+                )
+            }
+            if (selfProfile != snap.selfProfile) selfProfile = snap.selfProfile
+            val avatarChanged = when {
+                selfAvatarBytes == null && snap.selfAvatarBytes == null -> false
+                selfAvatarBytes != null && snap.selfAvatarBytes != null -> !selfAvatarBytes!!.contentEquals(snap.selfAvatarBytes)
+                else -> true
+            }
+            if (avatarChanged) selfAvatarBytes = snap.selfAvatarBytes
+            if (storageStats != snap.storageStats) storageStats = snap.storageStats
+            if (conversations != snap.conversations) conversations = snap.conversations
+            if (contacts != snap.contacts) contacts = snap.contacts
+            if (stories != snap.stories) stories = snap.stories
+            if (callLogs != snap.callLogs) callLogs = snap.callLogs
+            if (customFolders != snap.customFolders) customFolders = snap.customFolders
+            if (starredMessages != snap.starredMessages) starredMessages = snap.starredMessages
+            if (activeCall == null && incomingCall != snap.incomingCall) incomingCall = snap.incomingCall
+            if (networkHud != snap.hud) networkHud = snap.hud
+            if (omegaStatus != snap.omegaStatus) omegaStatus = snap.omegaStatus
+            openConv?.let { cur ->
+                snap.conversations.firstOrNull { it.idHex == cur.idHex }?.let { updated ->
+                    if (updated != cur) openConv = updated
+                }
+                if (activeMessages != snap.activeMessages) activeMessages = snap.activeMessages
+                if (pollTallies.toMap() != snap.activePollTallies) {
+                    pollTallies.clear()
+                    pollTallies.putAll(snap.activePollTallies)
+                }
+                if (activeConvMedia != snap.activeConvMedia) activeConvMedia = snap.activeConvMedia
+                if (activeGroupMeta != snap.activeGroupMeta) activeGroupMeta = snap.activeGroupMeta
+                if (activePendingSmpQuestion != snap.activePendingSmpQuestion) {
+                    activePendingSmpQuestion = snap.activePendingSmpQuestion
+                }
+            }
+        }
+    }
+
+    // VLN-57 + MIS-03 FIX: Start MixnetForegroundService ONLY once unlocked, drain locked spooler,
+    // request POST_NOTIFICATIONS, inspect DeviceSecurityShield, and inject OS CSPRNG entropy!
+    LaunchedEffect(unlocked) {
+        if (!unlocked) return@LaunchedEffect
+        threatReport = DeviceSecurityShield.inspectDeviceThreatsAsync(context)
+        MixnetForegroundService.startDataSync(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val spoolPath = File(vaultDir, "spool.enc").absolutePath
+        withContext(ShadowDispatchers.CryptoIo) {
+            val rnd = ByteArray(64)
+            SecureRandom().nextBytes(rnd)
+            ShadowCoreBridge.injectHardwareEntropy(rnd)
+            rnd.fill(0)
+            ShadowCoreBridge.drainLockedSpooler(spoolPath)
+        }
+    }
+
+    // LIVE-BUG-25 FIX: Immediately fetch group metadata when opening a group or Group Info
+    // instead of making the user wait behind a full 15-JNI snapshot refresh!
+    LaunchedEffect(unlocked, openConv?.groupIdHex, showingChatInfo) {
+        val gid = openConv?.groupIdHex
+        if (!unlocked || gid == null) {
+            if (activeGroupMeta != null) activeGroupMeta = null
+            return@LaunchedEffect
+        }
+        val meta = withContext(ShadowDispatchers.CryptoIo) {
+            ShadowCoreBridge.getGroupMetadata(gid)
+        }
+        if (openConv?.groupIdHex == gid && meta != null && activeGroupMeta != meta) {
+            activeGroupMeta = meta
+        }
+    }
+
+    // Background silent mixnet poller + inactivity auto-lock watchdog while unlocked (100% off main thread!)
+    // LIVE-BUG-24 FIX: Only trigger a full 12-JNI Compose refresh when inbound events actually
+    // arrive or an incoming call state changes — eliminates 2.5s idle UI recomposition thrashing!
+    LaunchedEffect(unlocked, openConv?.idHex, loadedMsgLimit) {
+        if (!unlocked) return@LaunchedEffect
+        launchCryptoRefresh()
+        var idleTicks = 0
+        while (unlocked) {
+            delay(2500L)
+            val timeout = selfProfile.autoLockTimeoutSecs
+            if (timeout > 0L && activeCall == null && VaultSessionManager.idleDurationSecs() >= timeout) {
+                VaultSessionManager.lockAndZeroizeImmediately()
+                break
+            }
+            val pollData = withContext(ShadowDispatchers.CryptoIo) {
+                ShadowCoreBridge.pollMixnetInbound()
+            }
+            val dataObj = pollData.optJSONObject("data")
+            val newContacts = dataObj?.optInt("new_contacts", 0) ?: 0
+            val admitted = dataObj?.optInt("admitted_group_members", 0) ?: 0
+            val joinedGroups = dataObj?.optInt("joined_groups", 0) ?: 0
+            val newEvents = dataObj?.optInt("new_events", 0) ?: 0
+            if (newContacts > 0) {
+                // Single-use invite was consumed by a newly paired peer — invalidate cached URI!
+                lastContactInvite = null
+                ShadowHcePairingService.activePairingUri = null
+            }
+            val hasInbound = (newContacts + admitted + joinedGroups + newEvents) > 0
+            val needsCallCheck = activeCall == null && incomingCall != null
+            idleTicks++
+            if (hasInbound || needsCallCheck) {
+                idleTicks = 0
+                launchCryptoRefresh()
+            } else if (idleTicks >= 6) {
+                idleTicks = 0
+                val pair = withContext(ShadowDispatchers.CryptoIo) {
+                    val inc = if (activeCall != null) null else ShadowCoreBridge.listIncomingCallsDetailed().firstOrNull()
+                    val hud = ShadowCoreBridge.fetchNetworkHud()
+                    inc to hud
+                }
+                if (activeCall == null && pair.first != incomingCall) {
+                    incomingCall = pair.first
+                }
+                val safeForHud = expertOverlay != ExpertOverlay.None ||
+                    (selectedTab == 0 && openConv == null && !showCreateGroupDialog)
+                if (safeForHud && pair.second != networkHud) {
+                    networkHud = pair.second
+                }
+            }
+        }
+    }
+
+    // NFC tap vs untrusted BROWSABLE deep-link handler:
+    // - Physical NFC tap (`pendingNfcHardwareVerified == true`): accept with `qrVerified = true`.
+    // - Untrusted deep link (`pendingNfcHardwareVerified == false`): ALWAYS require explicit user confirmation
+    //   dialog and pass `qrVerified = false` so web links can NEVER spoof out-of-band verification!
+    LaunchedEffect(pendingNfcUri, pendingNfcHardwareVerified, unlocked) {
+        if (unlocked && !pendingNfcUri.isNullOrBlank()) {
+            val uri = pendingNfcUri
+            val isHwNfc = pendingNfcHardwareVerified
+            onConsumeNfcUri()
+            if (isHwNfc) {
+                launchCryptoRefresh {
+                    when {
+                        uri.startsWith("shadow://invite/") ->
+                            ShadowCoreBridge.acceptContactInvite(uri, null, qrVerified = true)
+                        uri.startsWith("shadow://group-join/") ->
+                            ShadowCoreBridge.joinGroupViaLink(uri)
+                    }
+                }
+            } else {
+                pendingDeepLinkConfirmUri = uri
+            }
+        }
+    }
+
+    pendingDeepLinkConfirmUri?.let { untrustedUri ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingDeepLinkConfirmUri = null },
+            title = { Text(if (selfProfile.languageCode == "tr") "Harici Davet Bağlantısı" else "External Invite Link") },
+            text = {
+                Text(
+                    if (selfProfile.languageCode == "tr") {
+                        "Doğrulanmamış bir bağlantı açıldı. Güveniyorsanız kabul edin (QR/NFC doğrulanmamış olarak eklenecek):\n${untrustedUri.take(96)}…"
+                    } else {
+                        "An unverified external link was opened. Accept only if you trust the sender (will be marked Unverified until QR/SMP):\n${untrustedUri.take(96)}…"
+                    }
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        val u = untrustedUri
+                        pendingDeepLinkConfirmUri = null
+                        launchCryptoRefresh {
+                            when {
+                                u.startsWith("shadow://invite/") ->
+                                    ShadowCoreBridge.acceptContactInvite(u, null, qrVerified = false)
+                                u.startsWith("shadow://group-join/") ->
+                                    ShadowCoreBridge.joinGroupViaLink(u)
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (selfProfile.languageCode == "tr") "Kabul Et" else "Accept")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { pendingDeepLinkConfirmUri = null }) {
+                    Text(if (selfProfile.languageCode == "tr") "İptal" else "Cancel")
+                }
+            },
+        )
+    }
+
+    fun startVoiceCallWithPermissions(contactIdHex: String, peerName: String, sas: String, pttMode: Boolean) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            callAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        scope.launch {
+            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                ShadowCoreBridge.startVoiceCall(contactIdHex, pttMode, selfProfile.voiceAnonymizerDefault)
+            }
+            val callId = resp.optJSONObject("data")?.optString("call_id").orEmpty()
+            if (callId.isNotBlank()) {
+                showingChatInfo = false
+                activeCallPttTx = false
+                activeCall = ActiveCallUiState(
+                    callIdHex = callId,
+                    peerName = peerName,
+                    sasCode = sas,
+                    pttMode = pttMode,
+                    muted = false,
+                    voiceAnonymized = selfProfile.voiceAnonymizerDefault,
+                    speakerOn = false,
+                )
+                MixnetForegroundService.promoteForVoiceCall(context)
+                AudioCbrEngine.requestVoiceFocus(context, isCall = true)
+                AudioCbrEngine.setSpeakerphone(context, false)
+                AudioCbrEngine.startLiveMixnetCbrLoop(scope, callId) {
+                    val c = activeCall
+                    c == null || c.muted || (c.pttMode && !activeCallPttTx)
+                }
+            }
+        }
+    }
+
+    val themeMode = ShadowThemeMode.fromWire(selfProfile.themeMode)
+    val accentPalette = ShadowAccentPalette.fromWire(selfProfile.accentPalette)
+
+    CompositionLocalProvider(LocalShadowLang provides selfProfile.languageCode) {
+    ShadowAppTheme(
+        mode = themeMode,
+        accent = accentPalette,
+        fontScale = selfProfile.fontScale,
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            // 1. Optional Camouflage Decoy Screen (Calculator / Notes with custom triggers)
+            if (!camouflagePassed) {
+                when (AppCamouflageManager.currentMode(context)) {
+                    CamouflageMode.CALCULATOR -> DecoyCalculatorScreen(
+                        onSecretUnlockTriggered = { camouflagePassed = true }
+                    )
+                    CamouflageMode.NOTES -> DecoyNotesScreen(
+                        onSecretUnlockTriggered = { camouflagePassed = true }
+                    )
+                    else -> camouflagePassed = true
+                }
+                return@Surface
+            }
+
+            // 2. First-Time 3-Slot Plausible Deniability Onboarding Wizard (+ optional .shdw restore!)
+            if (!isVaultInitialized) {
+                OnboardingWizardScreen(
+                    errorMessage = authError,
+                    isBusy = authBusy,
+                    onSetupComplete = { profileDraft, realPin, duressPin, hiddenPin, panicPin ->
+                        if (authBusy) return@OnboardingWizardScreen
+                        authBusy = true
+                        authError = null
+                        scope.launch {
+                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
+                                val initResp = ShadowCoreBridge.initializeVault3SlotsChars(
+                                    vaultDir = vaultDir,
+                                    realPin = realPin,
+                                    duressPin = duressPin,
+                                    hiddenPin = hiddenPin,
+                                    panicPin = panicPin,
+                                    hardwarePepper = hwPepper,
+                                    fastKdfDev = false,
+                                )
+                                if (initResp.optString("status") == "ok") {
+                                    if (!profileDraft.restoreShdwB64.isNullOrBlank() &&
+                                        !profileDraft.restoreShdwPassphrase.isNullOrBlank()
+                                    ) {
+                                        ShadowCoreBridge.importBackupShdw(
+                                            profileDraft.restoreShdwB64,
+                                            profileDraft.restoreShdwPassphrase,
+                                        )
+                                    } else {
+                                        ShadowCoreBridge.updateSelfProfile(
+                                            displayName = profileDraft.displayName,
+                                            bio = profileDraft.bio,
+                                            avatarBytes = profileDraft.avatarBytes,
+                                            avatarFilename = profileDraft.avatarFilename,
+                                            avatarColorSeed = profileDraft.avatarColorSeed,
+                                        )
+                                    }
+                                }
+                                initResp
+                            }
+                            authBusy = false
+                            if (resp.optString("status") == "ok") {
+                                VaultSessionManager.markUnlocked()
+                                isVaultInitialized = true
+                                unlocked = true
+                                launchCryptoRefresh()
+                            } else {
+                                authError = resp.optString("message", "Kurulum tamamlanamadı.")
+                            }
+                        }
+                    },
+                )
+                return@Surface
+            }
+
+            // 3. Clean Modern PIN Lock Screen (Off-Main-Thread Argon2id + Active Threat Shield!)
+            if (!unlocked) {
+                VaultLockScreen(
+                    errorMessage = authError,
+                    isBusy = authBusy,
+                    threatReport = threatReport,
+                    onUnlockAttempt = { pinChars ->
+                        if (authBusy) return@VaultLockScreen
+                        authBusy = true
+                        authError = null
+                        scope.launch {
+                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
+                                ShadowCoreBridge.unlockVaultChars(
+                                    vaultDir = vaultDir,
+                                    pin = pinChars,
+                                    hardwarePepper = hwPepper,
+                                    fastKdfDev = false,
+                                )
+                            }
+                            authBusy = false
+                            when {
+                                resp.optString("status") == "ok" -> {
+                                    VaultSessionManager.markUnlocked()
+                                    unlocked = true
+                                    launchCryptoRefresh()
+                                }
+                                resp.optString("code") == "VAULT_PANIC_WIPED" -> {
+                                    VaultSessionManager.triggerEmergencyPanicWipe(context)
+                                    isVaultInitialized = false
+                                    unlocked = false
+                                }
+                                else -> {
+                                    authError = "PIN kodu hatalı. Lütfen tekrar deneyin."
+                                }
+                            }
+                        }
+                    },
+                )
+                return@Surface
+            }
+
+            // 4a. Full-Screen Incoming Call Ringing Overlay (REAL caller lookup by contact_id!)
+            val pendingIncoming = incomingCall
+            if (activeCall == null && pendingIncoming != null) {
+                val caller = contacts.firstOrNull { it.idHex == pendingIncoming.contactIdHex }
+                val callerName = caller?.displayName ?: "Gelen Arama"
+                IncomingCallOverlay(
+                    callerName = callerName,
+                    onAccept = {
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                            callAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            return@IncomingCallOverlay
+                        }
+                        scope.launch {
+                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.acceptIncomingCall(
+                                    pendingIncoming.callIdHex,
+                                    selfProfile.voiceAnonymizerDefault
+                                )
+                            }
+                            val sas = resp.optJSONObject("data")?.optString("sas") ?: "🛡️ 🔑 🧭 🦉"
+                            incomingCall = null
+                            activeCall = ActiveCallUiState(
+                                callIdHex = pendingIncoming.callIdHex,
+                                peerName = callerName,
+                                sasCode = sas,
+                                pttMode = false,
+                                muted = false,
+                                voiceAnonymized = selfProfile.voiceAnonymizerDefault,
+                                speakerOn = false,
+                            )
+                            MixnetForegroundService.promoteForVoiceCall(context)
+                            AudioCbrEngine.requestVoiceFocus(context, isCall = true)
+                            AudioCbrEngine.setSpeakerphone(context, false)
+                            activeCallPttTx = false
+                            AudioCbrEngine.startLiveMixnetCbrLoop(scope, pendingIncoming.callIdHex) {
+                                val c = activeCall
+                                c == null || c.muted || (c.pttMode && !activeCallPttTx)
+                            }
+                        }
+                    },
+                    onReject = {
+                        val cid = pendingIncoming.callIdHex
+                        incomingCall = null
+                        launchCryptoRefresh { ShadowCoreBridge.rejectIncomingCall(cid) }
+                    },
+                )
+                return@Surface
+            }
+
+            // 4b. Full-Screen Active Voice Call Overlay (REAL AudioManager speaker + PTT + Anonymizer!)
+            val curCall = activeCall
+            if (curCall != null) {
+                MixnetVoiceCallScreen(
+                    activeCall = curCall,
+                    onToggleMute = { activeCall = curCall.copy(muted = !curCall.muted) },
+                    onToggleSpeaker = {
+                        val next = !curCall.speakerOn
+                        activeCall = curCall.copy(speakerOn = next)
+                        AudioCbrEngine.setSpeakerphone(context, next)
+                    },
+                    onTogglePttMode = { activeCall = curCall.copy(pttMode = !curCall.pttMode) },
+                    onPttTransmittingChanged = { tx ->
+                        activeCallPttTx = tx
+                        scope.launch(ShadowDispatchers.CryptoIo) {
+                            ShadowCoreBridge.setCallPttTransmitting(curCall.callIdHex, tx)
+                        }
+                    },
+                    onToggleAnonymizer = {
+                        val nextAnon = !curCall.voiceAnonymized
+                        activeCall = curCall.copy(voiceAnonymized = nextAnon)
+                        scope.launch(ShadowDispatchers.CryptoIo) {
+                            ShadowCoreBridge.setCallAnonymizer(curCall.callIdHex, nextAnon)
+                        }
+                    },
+                    onHangup = {
+                        AudioCbrEngine.stopLiveMixnetCbrLoop()
+                        AudioCbrEngine.resetAudioRouting(context)
+                        MixnetForegroundService.demoteAfterVoiceCall(context)
+                        val cid = curCall.callIdHex
+                        activeCall = null
+                        launchCryptoRefresh { ShadowCoreBridge.hangupVoiceCall(cid) }
+                    },
+                )
+                return@Surface
+            }
+
+            // 5. Optional Expert Security Sub-Screens
+            if (expertOverlay != ExpertOverlay.None) {
+                Scaffold(
+                    topBar = {
+                        TopAppBar(
+                            navigationIcon = {
+                                IconButton(onClick = { expertOverlay = ExpertOverlay.None }) {
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Geri")
+                                }
+                            },
+                            title = {
+                                Text(
+                                    text = if (expertOverlay == ExpertOverlay.NetworkSettings) "Gelişmiş Ağ & Kasa" else "Piristu Kalkan",
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            },
+                        )
+                    }
+                ) { pad ->
+                    Box(modifier = Modifier.fillMaxSize().padding(pad)) {
+                        if (expertOverlay == ExpertOverlay.NetworkSettings) {
+                            ParanoiaSettingsScreen(
+                                hud = networkHud,
+                                onNetworkConfigChanged = { launchCryptoRefresh() },
+                                onLockVaultNow = {
+                                    expertOverlay = ExpertOverlay.None
+                                    VaultSessionManager.lockAndZeroizeImmediately()
+                                },
+                                onPanicWipeNow = {
+                                    expertOverlay = ExpertOverlay.None
+                                    VaultSessionManager.triggerEmergencyPanicWipe(context)
+                                },
+                            )
+                        } else {
+                            OmegaDefenseScreen(
+                                status = omegaStatus,
+                                onSelectIsolationRole = { role ->
+                                    launchCryptoRefresh { ShadowCoreBridge.setAirGapRole(role) }
+                                },
+                                onToggleTimezoneFlattening = { enabled ->
+                                    launchCryptoRefresh { ShadowCoreBridge.setTimezoneFlattening(enabled) }
+                                },
+                                onToggleFivePlaneAont = { enabled ->
+                                    launchCryptoRefresh { ShadowCoreBridge.setFivePlaneAontSplit(enabled) }
+                                },
+                                onRefreshStatus = { launchCryptoRefresh() },
+                            )
+                        }
+                    }
+                }
+                return@Surface
+            }
+
+            // 6. Contact Info / Group Info Screen
+            val currentConv = openConv
+            if (currentConv != null && showingChatInfo) {
+                val peerContact = currentConv.contactIdHex?.let { cid -> contacts.firstOrNull { it.idHex == cid } }
+                val starredHere = activeMessages.filter { it.starred }
+                ChatInfoScreen(
+                    conversation = currentConv,
+                    contact = peerContact,
+                    groupMeta = activeGroupMeta,
+                    sharedMedia = activeConvMedia,
+                    starredInConv = starredHere,
+                    pendingSmpQuestion = activePendingSmpQuestion,
+                    onBack = { showingChatInfo = false },
+                    onStartVoiceCall = {
+                        val cid = currentConv.contactIdHex ?: return@ChatInfoScreen
+                        startVoiceCallWithPermissions(
+                            cid,
+                            currentConv.title,
+                            peerContact?.sasFingerprint ?: "🛡️ 🔑 🧭 🦉",
+                            false
+                        )
+                    },
+                    onToggleMute = {
+                        launchCryptoRefresh {
+                            ShadowCoreBridge.setConversationFlags(currentConv.idHex, muted = !currentConv.muted)
+                        }
+                    },
+                    onToggleFavorite = { fav ->
+                        peerContact?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.updateContactDetails(it.idHex, favorite = fav) }
+                        }
+                    },
+                    onUpdateNicknameAndNotes = { nick, notes ->
+                        peerContact?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.updateContactDetails(it.idHex, nickname = nick, notes = notes) }
+                        }
+                    },
+                    onSetDisappearingSecs = { secs ->
+                        launchCryptoRefresh {
+                            ShadowCoreBridge.setConversationFlags(
+                                currentConv.idHex,
+                                ttlSecs = secs,
+                                clearTtl = (secs == null)
+                            )
+                        }
+                    },
+                    onStartFriendlyVerification = { q, a ->
+                        peerContact?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.startSmp(it.idHex, q, a) }
+                        }
+                    },
+                    onRespondFriendlyVerification = { answer ->
+                        peerContact?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.respondSmp(it.idHex, answer) }
+                        }
+                    },
+                    onUpdateGroupInfo = { title, desc ->
+                        currentConv.groupIdHex?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.updateGroupInfo(it, title, desc) }
+                        }
+                    },
+                    onCreateGroupJoinLink = {
+                        val gid = currentConv.groupIdHex
+                        if (gid == null) null
+                        else withContext(ShadowDispatchers.CryptoIo) {
+                            val r = ShadowCoreBridge.createGroupJoinLink(gid, 86_400L, 25)
+                            r.optJSONObject("data")?.optString("uri")?.takeIf { it.isNotBlank() }
+                        }
+                    },
+                    onRemoveGroupMember = { leafIdx ->
+                        currentConv.groupIdHex?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.removeGroupMember(it, leafIdx) }
+                        }
+                    },
+                    onToggleGroupAdmin = { leafIdx, makeAdmin ->
+                        currentConv.groupIdHex?.let {
+                            launchCryptoRefresh {
+                                ShadowCoreBridge.changeGroupMemberRole(it, leafIdx, if (makeAdmin) "admin" else "member")
+                            }
+                        }
+                    },
+                    onLeaveGroup = {
+                        currentConv.groupIdHex?.let { gid ->
+                            showingChatInfo = false
+                            openConv = null
+                            launchCryptoRefresh { ShadowCoreBridge.leaveGroup(gid) }
+                        }
+                    },
+                    onDeleteContact = {
+                        peerContact?.let { ct ->
+                            showingChatInfo = false
+                            openConv = null
+                            launchCryptoRefresh { ShadowCoreBridge.deleteContact(ct.idHex) }
+                        }
+                    },
+                    onDeleteConversation = {
+                        showingChatInfo = false
+                        openConv = null
+                        launchCryptoRefresh { ShadowCoreBridge.deleteConversation(currentConv.idHex) }
+                    },
+                    onBlockContact = { blocked ->
+                        peerContact?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.setContactBlocked(it.idHex, blocked) }
+                        }
+                    },
+                    onClearHistory = {
+                        launchCryptoRefresh { ShadowCoreBridge.clearConversationHistory(currentConv.idHex) }
+                    },
+                )
+                return@Surface
+            }
+
+            // 7. Full Conversation Chat Screen
+            if (currentConv != null) {
+                val peerContact = currentConv.contactIdHex?.let { cid -> contacts.firstOrNull { it.idHex == cid } }
+                val subtitle = when {
+                    currentConv.isSavedMessages -> "Kişisel şifreli notlarınız"
+                    currentConv.isGroup -> "${activeGroupMeta?.members?.size ?: 1} üye"
+                    currentConv.disappearingSecs != null -> "Kaybolan mesajlar açık"
+                    peerContact != null && peerContact.bio.isNotBlank() -> peerContact.bio
+                    else -> "Uçtan uca gizli sohbet"
+                }
+                ConversationScreen(
+                    conversation = currentConv,
+                    messages = activeMessages,
+                    allConversations = conversations,
+                    contacts = contacts,
+                    pollTallies = pollTallies,
+                    subtitleText = subtitle,
+                    defaultVoiceAnonymizer = selfProfile.voiceAnonymizerDefault,
+                    useSecureKeyboardDefault = selfProfile.useSecureKeyboardDefault,
+                    allowPlaintextExport = selfProfile.allowPlaintextMediaExport,
+                    pendingSmpQuestion = activePendingSmpQuestion,
+                    jumpToMessageIdHex = jumpToMsgIdHex,
+                    onConsumeJumpToMessage = { jumpToMsgIdHex = null },
+                    onRespondSmpInline = { answer ->
+                        peerContact?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.respondSmp(it.idHex, answer) }
+                        }
+                    },
+                    onBack = {
+                        AudioCbrEngine.stopGroupPttPlayoutLoop()
+                        openConv = null
+                        jumpToMsgIdHex = null
+                        showingChatInfo = false
+                        loadedMsgLimit = 50
+                    },
+                    onOpenChatInfo = { showingChatInfo = true },
+                    onStartVoiceCall = {
+                        val cid = currentConv.contactIdHex ?: return@ConversationScreen
+                        startVoiceCallWithPermissions(
+                            cid,
+                            currentConv.title,
+                            peerContact?.sasFingerprint ?: "🛡️ 🔑 🧭 🦉",
+                            false
+                        )
+                    },
+                    onStartGroupPtt = {
+                        currentConv.groupIdHex?.let { gid ->
+                            scope.launch(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.startGroupPtt(gid, selfProfile.voiceAnonymizerDefault)
+                            }
+                        }
+                    },
+                    onSendGroupPttPcm = { pcm ->
+                        currentConv.groupIdHex?.let { gid ->
+                            scope.launch(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.sendGroupPttFrame(gid, pcm)
+                            }
+                        }
+                    },
+                    onGenerateShareInviteUri = {
+                        withContext(ShadowDispatchers.CryptoIo) {
+                            ShadowCoreBridge.createContactInvite().optJSONObject("data")?.optString("uri")
+                        }
+                    },
+                    onDraftChanged = { draftText ->
+                        scope.launch(ShadowDispatchers.CryptoIo) {
+                            ShadowCoreBridge.setConversationDraft(currentConv.idHex, draftText)
+                        }
+                    },
+                    onSendText = { text, replyTo ->
+                        launchCryptoRefresh {
+                            val r = ShadowCoreBridge.sendText(currentConv.idHex, text, replyTo)
+                            if (r.optString("status") == "error") {
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Mesaj gönderilemedi: ${r.optString("message", "Ağ hatası")}",
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                    },
+                    onEditMessage = { msgId, newText ->
+                        launchCryptoRefresh { ShadowCoreBridge.editMessage(currentConv.idHex, msgId, newText) }
+                    },
+                    onSendVoiceNote = { pcm, anon ->
+                        launchCryptoRefresh { ShadowCoreBridge.sendVoiceNote(currentConv.idHex, pcm, anon) }
+                    },
+                    onSendFileBytes = { bytes, filename, caption ->
+                        scope.launch {
+                            // FAIL-CLOSED ISOLATED CDR (FAZ 4): Stream ALL outgoing attachments through
+                            // `isolatedProcess="true"` FD sandbox. NEVER fall back to raw unsanitized bytes!
+                            val clean = IsolatedCdrService.sanitizeInIsolatedSandbox(context, bytes, filename)
+                            bytes.fill(0)
+                            if (clean == null || clean.isEmpty()) {
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Medya CDR güvenlik doğrulamasından geçemedi ve engellendi",
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                return@launch
+                            }
+                            launchCryptoRefresh {
+                                val r = ShadowCoreBridge.sendFileAttachment(currentConv.idHex, clean, filename, caption, uniform4096 = true)
+                                clean.fill(0)
+                                if (r.optString("status") == "error") {
+                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Dosya gönderilemedi: ${r.optString("message", "Ağ hatası")}",
+                                            android.widget.Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onSendPoll = { q, opts, multi ->
+                        launchCryptoRefresh { ShadowCoreBridge.sendPoll(currentConv.idHex, q, opts, multi) }
+                    },
+                    onVotePoll = { pollId, selected ->
+                        scope.launch {
+                            val tally = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.votePoll(currentConv.idHex, pollId, selected)
+                            }
+                            if (tally != null) pollTallies[pollId] = tally
+                            launchCryptoRefresh()
+                        }
+                    },
+                    onSendSharedContact = { name, uri ->
+                        launchCryptoRefresh { ShadowCoreBridge.sendSharedContact(currentConv.idHex, name, uri) }
+                    },
+                    onAcceptInviteFromBubble = { uri, isGroup ->
+                        launchCryptoRefresh {
+                            if (isGroup) ShadowCoreBridge.joinGroupViaLink(uri)
+                            else if (uri.startsWith("shadow://invite/")) {
+                                ShadowCoreBridge.acceptContactInvite(uri, null, false)
+                            }
+                        }
+                    },
+                    onReactMessage = { msgId, emoji, remove ->
+                        launchCryptoRefresh { ShadowCoreBridge.sendReaction(currentConv.idHex, msgId, emoji, remove) }
+                    },
+                    onTogglePinMessage = { msgId, pin ->
+                        launchCryptoRefresh { ShadowCoreBridge.toggleMessagePinStar(currentConv.idHex, msgId, pinned = pin) }
+                    },
+                    onToggleStarMessage = { msgId, star ->
+                        launchCryptoRefresh { ShadowCoreBridge.toggleMessagePinStar(currentConv.idHex, msgId, starred = star) }
+                    },
+                    onForwardMessage = { msgId, targetConvHex ->
+                        launchCryptoRefresh { ShadowCoreBridge.forwardMessage(currentConv.idHex, msgId, targetConvHex) }
+                    },
+                    onDeleteMessage = { msgId, forEveryone ->
+                        launchCryptoRefresh { ShadowCoreBridge.deleteMessage(currentConv.idHex, msgId, forEveryone) }
+                    },
+                    onSetDisappearingSecs = { secs ->
+                        launchCryptoRefresh {
+                            ShadowCoreBridge.setConversationFlags(
+                                currentConv.idHex,
+                                ttlSecs = secs,
+                                clearTtl = (secs == null)
+                            )
+                        }
+                    },
+                    onLoadOlderMessages = {
+                        loadedMsgLimit += 50
+                        launchCryptoRefresh()
+                    },
+                    hasMoreMessages = activeMessages.size >= loadedMsgLimit,
+                    onClearHistory = {
+                        launchCryptoRefresh { ShadowCoreBridge.clearConversationHistory(currentConv.idHex) }
+                    },
+                )
+                return@Surface
+            }
+
+            // 8. MAIN 5-TAB CONSUMER SHELL (Sohbetler · Durum · Aramalar · Kişiler · Profil)
+            val totalUnread = remember(conversations) {
+                conversations.filter { !it.archived }.sumOf { it.unreadCount }
+            }
+            val unviewedStoryContactIds = remember(stories) {
+                stories.filter { !it.isSelf && !it.viewed }.mapNotNull { it.authorContactIdHex }.toSet()
+            }
+
+            Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        val tabs = listOf(
+                            Triple(0, trEn("Sohbetler", "Chats"), Icons.Rounded.ChatBubble),
+                            Triple(1, trEn("Durum", "Status"), Icons.Rounded.AutoStories),
+                            Triple(2, trEn("Aramalar", "Calls"), Icons.Rounded.Call),
+                            Triple(3, trEn("Kişiler", "Contacts"), Icons.Rounded.People),
+                            Triple(4, trEn("Profil", "Profile"), Icons.Rounded.Person),
+                        )
+                        tabs.forEach { (idx, label, icon) ->
+                            NavigationBarItem(
+                                selected = selectedTab == idx,
+                                onClick = { selectedTab = idx },
+                                icon = {
+                                    BadgedBox(
+                                        badge = {
+                                            if (idx == 0 && totalUnread > 0) {
+                                                Badge { Text(if (totalUnread > 99) "99+" else "$totalUnread") }
+                                            } else if (idx == 1 && unviewedStoryContactIds.isNotEmpty()) {
+                                                Badge()
+                                            }
+                                        }
+                                    ) {
+                                        Icon(icon, contentDescription = label)
+                                    }
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                },
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                ) {
+                    // DeviceSecurityShield Active Threat Warning Banner (Accessibility spyware / Screen capture)
+                    threatReport?.takeIf { it.hasActiveThreat }?.let { rep ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                                Column(modifier = Modifier.padding(start = 10.dp)) {
+                                    Text(
+                                        text = trEn("Cihaz Güvenlik Uyarısı", "Device Security Warning"),
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.error,
+                                        fontSize = 12.sp,
+                                    )
+                                    val msg = buildString {
+                                        if (rep.rootOrTamperDetected) {
+                                            append(trEn("Root/sistem müdahalesi algılandı. ", "Root/system tamper detected. "))
+                                        }
+                                        if (rep.debuggerOrFridaDetected) {
+                                            append(trEn("Debugger/Frida aktif. ", "Debugger/Frida active. "))
+                                        }
+                                        if (rep.suspiciousAccessibilityServices.isNotEmpty()) {
+                                            append("${trEn("Erişilebilirlik", "Accessibility")}: ${rep.suspiciousAccessibilityServices.joinToString(", ")}. ")
+                                        }
+                                        if (rep.externalOrVirtualDisplaysActive) {
+                                            append(trEn("Harici/sanal ekran paylaşımı aktif.", "External/virtual screen capture active."))
+                                        }
+                                    }
+                                    Text(msg, fontSize = 11.sp, color = MaterialTheme.colorScheme.onErrorContainer)
+                                }
+                            }
+                        }
+                    }
+
+                    if (selfProfile.expertModeEnabled) {
+                        ParanoiaHudBanner(hud = networkHud)
+                    }
+
+                    SmoothTabTransition(
+                        targetState = selectedTab,
+                        modifier = Modifier.weight(1f),
+                    ) { tabIdx ->
+                        when (tabIdx) {
+                            0 -> ChatsTabScreen(
+                                conversations = conversations,
+                                contacts = contacts,
+                                customFolders = customFolders,
+                                unviewedStoryContactIds = unviewedStoryContactIds,
+                                searchHits = searchHits,
+                                onOpenConversation = { conv ->
+                                    openConv = conv
+                                    jumpToMsgIdHex = null
+                                    showingChatInfo = false
+                                    loadedMsgLimit = 50
+                                    launchCryptoRefresh { ShadowCoreBridge.markConversationRead(conv.idHex) }
+                                },
+                                onOpenSearchHit = { conv, msgIdHex ->
+                                    openConv = conv
+                                    jumpToMsgIdHex = msgIdHex
+                                    showingChatInfo = false
+                                    loadedMsgLimit = 100
+                                    launchCryptoRefresh { ShadowCoreBridge.markConversationRead(conv.idHex) }
+                                },
+                                onSearchQuery = { q ->
+                                    if (q.length >= 2) {
+                                        scope.launch {
+                                            searchHits = withContext(ShadowDispatchers.CryptoIo) {
+                                                ShadowCoreBridge.searchMessagesHits(q)
+                                            }
+                                        }
+                                    } else {
+                                        searchHits = emptyList()
+                                    }
+                                },
+                                onTogglePin = { conv ->
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.setConversationFlags(conv.idHex, pinned = !conv.pinned)
+                                    }
+                                },
+                                onToggleMute = { conv ->
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.setConversationFlags(conv.idHex, muted = !conv.muted)
+                                    }
+                                },
+                                onToggleArchive = { conv ->
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.setConversationFlags(conv.idHex, archived = !conv.archived)
+                                    }
+                                },
+                                onClearConversation = { conv ->
+                                    launchCryptoRefresh { ShadowCoreBridge.clearConversationHistory(conv.idHex) }
+                                },
+                                onDeleteConversation = { conv ->
+                                    launchCryptoRefresh { ShadowCoreBridge.deleteConversation(conv.idHex) }
+                                },
+                                onOpenAddContact = {
+                                    selectedTab = 3
+                                    openAddContactSheetTrigger = true
+                                },
+                                onOpenCreateGroup = { showCreateGroupDialog = true },
+                                onOpenCameraStory = { selectedTab = 1 },
+                            )
+
+                            1 -> StoriesScreen(
+                                selfProfile = selfProfile,
+                                stories = stories,
+                                onPostStory = { text, palette, photoBytes ->
+                                    scope.launch {
+                                        val cleanPhoto = if (photoBytes != null) {
+                                            val sanitized = IsolatedCdrService.sanitizeInIsolatedSandbox(context, photoBytes, "story.png")
+                                            photoBytes.fill(0)
+                                            if (sanitized == null || sanitized.isEmpty()) {
+                                                android.widget.Toast.makeText(
+                                                    context,
+                                                    "Hikaye fotoğrafı CDR güvenlik taramasından geçemedi",
+                                                    android.widget.Toast.LENGTH_LONG
+                                                ).show()
+                                                return@launch
+                                            }
+                                            sanitized
+                                        } else null
+                                        launchCryptoRefresh {
+                                            ShadowCoreBridge.postStory(text, palette, cleanPhoto)
+                                            cleanPhoto?.fill(0)
+                                        }
+                                    }
+                                },
+                                onMarkViewed = { storyId ->
+                                    launchCryptoRefresh { ShadowCoreBridge.markStoryViewed(storyId) }
+                                },
+                                onDeleteStory = { storyId ->
+                                    launchCryptoRefresh { ShadowCoreBridge.deleteStory(storyId) }
+                                },
+                                onReplyToStoryAuthor = { authorCid, replyText ->
+                                    val dmConv = conversations.firstOrNull { it.contactIdHex == authorCid }
+                                    if (dmConv != null) {
+                                        launchCryptoRefresh { ShadowCoreBridge.sendText(dmConv.idHex, replyText) }
+                                    }
+                                },
+                            )
+
+                            2 -> CallsHistoryScreen(
+                                callLogs = callLogs,
+                                contacts = contacts,
+                                onStartCall = { cid, ptt ->
+                                    val peer = contacts.firstOrNull { it.idHex == cid }
+                                    startVoiceCallWithPermissions(
+                                        cid,
+                                        peer?.displayName ?: "Kişi",
+                                        peer?.sasFingerprint ?: "🛡️ 🔑 🧭 🦉",
+                                        ptt
+                                    )
+                                },
+                                onClearHistory = {
+                                    launchCryptoRefresh { ShadowCoreBridge.clearCallLogs() }
+                                },
+                            )
+
+                            3 -> ContactsScreen(
+                                contacts = contacts,
+                                generatedInviteUri = lastContactInvite,
+                                onCreateInvite = {
+                                    lastContactInvite = null
+                                    scope.launch {
+                                        val r = withContext(ShadowDispatchers.CryptoIo) {
+                                            ShadowCoreBridge.createContactInvite()
+                                        }
+                                        val uri = r.optJSONObject("data")?.optString("uri")
+                                        lastContactInvite = uri
+                                        ShadowHcePairingService.activePairingUri = uri
+                                    }
+                                },
+                                onAcceptInvite = { uri, nick, qr ->
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.acceptContactInvite(uri, nick.ifBlank { null }, qr)
+                                    }
+                                },
+                                onOpenChatWithContact = { contact ->
+                                    val dm = conversations.firstOrNull { it.contactIdHex == contact.idHex }
+                                    if (dm != null) {
+                                        openConv = dm
+                                        showingChatInfo = false
+                                        loadedMsgLimit = 50
+                                        launchCryptoRefresh()
+                                    }
+                                },
+                                onOpenContactInfo = { contact ->
+                                    val dm = conversations.firstOrNull { it.contactIdHex == contact.idHex }
+                                    if (dm != null) {
+                                        openConv = dm
+                                        showingChatInfo = true
+                                        launchCryptoRefresh()
+                                    }
+                                },
+                                onStartVoiceCall = { cid ->
+                                    val peer = contacts.firstOrNull { it.idHex == cid }
+                                    startVoiceCallWithPermissions(
+                                        cid,
+                                        peer?.displayName ?: "Kişi",
+                                        peer?.sasFingerprint ?: "🛡️ 🔑 🧭 🦉",
+                                        false
+                                    )
+                                },
+                                openAddSheetInitially = openAddContactSheetTrigger,
+                                onConsumeAddSheetTrigger = { openAddContactSheetTrigger = false },
+                            )
+
+                            else -> ProfileAndSettingsScreen(
+                                selfProfile = selfProfile,
+                                selfAvatarBytes = selfAvatarBytes,
+                                inviteUri = lastContactInvite,
+                                starredMessages = starredMessages,
+                                folders = customFolders,
+                                blockedContacts = contacts.filter { it.blocked },
+                                storageStats = storageStats,
+                                onUpdateProfile = { name, bio, handle, avatar, theme, accent, scale, expert, camo, ttl, clearTtl, voiceAnon ->
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.updateSelfProfile(
+                                            displayName = name,
+                                            bio = bio,
+                                            handle = handle,
+                                            avatarBytes = avatar,
+                                            themeMode = theme,
+                                            accentPalette = accent,
+                                            fontScale = scale,
+                                            expertModeEnabled = expert,
+                                            camouflageMode = camo,
+                                            defaultDisappearingSecs = ttl,
+                                            clearDisappearing = clearTtl,
+                                            voiceAnonymizerDefault = voiceAnon,
+                                        )
+                                    }
+                                },
+                                onUpdateBehaviorPrefs = { hidePrev, vib, lockSecs ->
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.updateSelfProfile(
+                                            hideNotificationPreviews = hidePrev,
+                                            callVibrationEnabled = vib,
+                                            autoLockTimeoutSecs = lockSecs,
+                                        )
+                                    }
+                                },
+                                onUpdateLanguage = { lang ->
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.updateSelfProfile(languageCode = lang)
+                                    }
+                                },
+                                onCreateInvite = {
+                                    lastContactInvite = null
+                                    scope.launch {
+                                        val r = withContext(ShadowDispatchers.CryptoIo) {
+                                            ShadowCoreBridge.createContactInvite()
+                                        }
+                                        val uri = r.optJSONObject("data")?.optString("uri")
+                                        lastContactInvite = uri
+                                        ShadowHcePairingService.activePairingUri = uri
+                                    }
+                                },
+                                onOpenSavedMessages = {
+                                    val saved = conversations.firstOrNull { it.isSavedMessages }
+                                    if (saved != null) {
+                                        openConv = saved
+                                        showingChatInfo = false
+                                        loadedMsgLimit = 50
+                                        launchCryptoRefresh { ShadowCoreBridge.markConversationRead(saved.idHex) }
+                                    }
+                                },
+                                onOpenConversationById = { convId ->
+                                    val target = conversations.firstOrNull { it.idHex == convId }
+                                    if (target != null) {
+                                        openConv = target
+                                        showingChatInfo = false
+                                        loadedMsgLimit = 50
+                                        launchCryptoRefresh { ShadowCoreBridge.markConversationRead(target.idHex) }
+                                    }
+                                },
+                                onSaveFolders = { nextFolders ->
+                                    launchCryptoRefresh { ShadowCoreBridge.saveChatFolders(nextFolders) }
+                                },
+                                onUnblockContact = { cid ->
+                                    launchCryptoRefresh { ShadowCoreBridge.setContactBlocked(cid, false) }
+                                },
+                                onOpenExpertNetworkSettings = { expertOverlay = ExpertOverlay.NetworkSettings },
+                                onOpenExpertOmegaShield = { expertOverlay = ExpertOverlay.OmegaShield },
+                                onLockAppNow = { VaultSessionManager.lockAndZeroizeImmediately(context) },
+                                onEmergencyResetConfirmed = {
+                                    VaultSessionManager.triggerEmergencyPanicWipe(context)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showCreateGroupDialog) {
+                CreateOrJoinGroupDialog(
+                    lastCreatedJoinUri = null,
+                    onCreateGroup = { title, desc ->
+                        launchCryptoRefresh { ShadowCoreBridge.createGroup(title, desc) }
+                    },
+                    onJoinGroupViaLink = { uri ->
+                        launchCryptoRefresh { ShadowCoreBridge.joinGroupViaLink(uri) }
+                    },
+                    onDismiss = { showCreateGroupDialog = false },
+                )
+            }
+        }
+    }
+    }
+}

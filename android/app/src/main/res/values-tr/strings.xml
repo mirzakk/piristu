@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Piristu</string>
+    <string name="app_name_calculator">Hesap Makinesi</string>
+    <string name="app_name_notes">Notlar</string>
+    <string name="nfc_hce_service_desc">Temassız Yardımcı Servis</string>
+    <string name="nfc_hce_aid_desc">Standart Temassız Veri Bağlantısı</string>
+    <string name="tab_chats">Sohbetler</string>
+    <string name="tab_stories">Durum</string>
+    <string name="tab_calls">Aramalar</string>
+    <string name="tab_contacts">Kişiler</string>
+    <string name="tab_profile">Profil</string>
+    <string name="sync_channel_name">Arka Plan Senkronizasyonu</string>
+    <string name="sync_notif_title">Sistem Senkronizasyonu Aktif</string>
+    <string name="sync_notif_idle">Arka plan senkronizasyonu hazır</string>
+    <string name="sync_notif_update">Yeni senkronizasyon güncellemesi mevcut</string>
+    <string name="security_threat_title">Cihaz Güvenlik Uyarısı</string>
+    <string name="security_threat_a11y">Harici erişilebilirlik servisi tespit edildi:</string>
+    <string name="security_threat_display">Harici veya sanal ekran yansıtma algılandı.</string>
+    <string name="security_threat_root">Root veya değiştirilmiş sistem ortamı algılandı.</string>
+    <string name="security_threat_debugger">Hata ayıklayıcı veya enstrümantasyon (Frida) algılandı.</string>
+    <string name="unlock_pin_prompt">Sohbetlerinize erişmek için PIN kodunuzu girin</string>
+    <string name="unlock_pin_wrong">PIN kodu hatalı. Lütfen tekrar deneyin.</string>
+    <string name="unlock_button">Kilidi Aç</string>
+    <string name="action_leave_group">Gruptan Ayrıl</string>
+    <string name="action_delete_contact">Kişiyi Kalıcı Sil</string>
+    <string name="action_delete_conversation">Sohbeti Sil</string>
+    <string name="action_scan_qr">QR Kod Tara</string>
+    <string name="action_camera_redact">RAM Kamera + Sansür</string>
+    <string name="multi_device_title">Bağlı Cihazlar</string>
+    <string name="recovery_migration_title">Anahtar Kurtarma ve Cihaz Taşıma</string>
+</resources>

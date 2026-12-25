@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Android 13+ Material You Monochrome 5-Shard Piristu Swallow (centered in 66dp safe zone) -->
+    <path android:fillColor="#FFFFFF" android:pathData="M48,51 L29,26 L61,42 L53,53 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M47,56 L68,44 L83,42 L71,52 L52,62 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M53,62 L69,54 L65,80 L51,69 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M46,56 L28,67 L40,65 L50,61 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M49,62 L31,81 L43,73 L51,66 Z" />
+</vector>

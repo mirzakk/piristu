@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Piristu Logo — 5-Shard Geometric Swallow">
+  <defs>
+    <radialGradient id="bgGlow" cx="35%" cy="28%" r="78%">
+      <stop offset="0%" stop-color="#13223D"/>
+      <stop offset="55%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#060911"/>
+    </radialGradient>
+    <linearGradient id="shardWingTop" x1="15%" y1="85%" x2="88%" y2="12%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="65%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#ECFEFF"/>
+    </linearGradient>
+    <linearGradient id="shardBody" x1="10%" y1="60%" x2="95%" y2="25%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="55%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="shardWingBottom" x1="20%" y1="15%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="shardTailTop" x1="100%" y1="20%" x2="0%" y2="85%">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="shardTailBottom" x1="90%" y1="10%" x2="10%" y2="95%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Adaptive-safe Obsidian Midnight Canvas -->
+  <rect width="512" height="512" rx="112" fill="url(#bgGlow)"/>
+
+  <!-- Subtle architectural horizon ring -->
+  <circle cx="256" cy="256" r="188" fill="none" stroke="#38BDF8" stroke-opacity="0.09" stroke-width="1.5"/>
+
+  <!-- 5-Shard Geometric Swallow (Piristu = Split Secret + Swallow) -->
+  <g transform="translate(8, 6)">
+    <!-- Shard 1: Leading Swept Upper Wing (Plane 1: Tor) -->
+    <polygon points="222,238 118,96 296,192 252,248" fill="url(#shardWingTop)"/>
+
+    <!-- Shard 2: Streamlined Torso & Beak (Plane 2: I2P) -->
+    <polygon points="212,262 328,196 410,188 342,244 244,296" fill="url(#shardBody)"/>
+
+    <!-- Shard 3: Swept Lower Wing (Plane 3: Veilid) -->
+    <polygon points="248,298 334,252 308,396 236,330" fill="url(#shardWingBottom)"/>
+
+    <!-- Shard 4: Upper Forked Swallow Tail (Plane 4: Mainline BEP-44) -->
+    <polygon points="210,264 114,322 174,312 232,290" fill="url(#shardTailTop)"/>
+
+    <!-- Shard 5: Lower Forked Swallow Tail (Plane 5: Nym / Mixnet) -->
+    <polygon points="226,296 130,404 196,356 236,314" fill="url(#shardTailBottom)"/>
+  </g>
+</svg>

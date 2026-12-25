@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/nfc_hce_service_desc"
+    android:requireDeviceUnlock="true">
+    <aid-group
+        android:category="other"
+        android:description="@string/nfc_hce_aid_desc">
+        <!-- Custom SHADOW-OMEGA ISO-7816-4 AID for Zero-MITM Tap-to-Pair (Android 10+ HCE) -->
+        <aid-filter android:name="F0534841444F5701" />
+    </aid-group>
+</host-apdu-service>

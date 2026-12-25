@@ -1,0 +1,481 @@
+package org.shadow.app.ui.components
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.shadow.app.hardware.SecureMediaAndNfcManager
+import org.shadow.app.service.IsolatedCdrService
+import java.util.concurrent.Executors
+import android.graphics.Matrix
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * REAL Live CameraX + ZXing ISO-18004 QR Scanner Overlay (ZERO GMS / ZERO Gallery Access).
+ * Supports single-shot pairing URIs (`shadow://invite/...`, `shadow://group-join/...`) AND
+ * continuous multi-frame Air-Gap Optical Fountain-QR droplet ingestion (`continuousMode = true`).
+ */
+@Composable
+fun QrCodeScannerOverlay(
+    title: String,
+    continuousMode: Boolean = false,
+    statusSubtitle: String? = null,
+    onQrScanned: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        hasCameraPermission = it
+    }
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) permLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
+    val deliveredOnce = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val lastDeliveredUri = remember { AtomicReference<String?>(null) }
+    val multipartAssembler = remember { SecureMediaAndNfcManager.QrMultipartAssembler() }
+    var multipartStatus by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose { analyzerExecutor.shutdown() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        if (hasCameraPermission) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    val previewView = PreviewView(ctx)
+                    val providerFuture = ProcessCameraProvider.getInstance(ctx)
+                    providerFuture.addListener({
+                        val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+                        val preview = Preview.Builder().build().also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
+                        val analysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+                        analysis.setAnalyzer(analyzerExecutor) { proxy: ImageProxy ->
+                            try {
+                                val plane = proxy.planes.firstOrNull()
+                                if (plane != null) {
+                                    val buf = plane.buffer
+                                    val bytes = ByteArray(buf.remaining())
+                                    buf.get(bytes)
+                                    val decoded = SecureMediaAndNfcManager.decodeQrFromLumaBytes(
+                                        bytes,
+                                        proxy.width,
+                                        proxy.height,
+                                        plane.rowStride,
+                                    )
+                                    if (!decoded.isNullOrBlank()) {
+                                        if (continuousMode) {
+                                            if (lastDeliveredUri.getAndSet(decoded) != decoded) {
+                                                previewView.post { onQrScanned(decoded) }
+                                            }
+                                        } else if (decoded.startsWith("shadow-qr-part://")) {
+                                            val assembled = multipartAssembler.ingest(decoded)
+                                            val (got, total) = multipartAssembler.progress()
+                                            previewView.post {
+                                                multipartStatus = if (assembled != null) {
+                                                    "Tamamlandı!"
+                                                } else {
+                                                    "PQ-QR taranıyor: $got / $total"
+                                                }
+                                            }
+                                            if (assembled != null && deliveredOnce.compareAndSet(false, true)) {
+                                                previewView.post { onQrScanned(assembled) }
+                                            }
+                                        } else if (deliveredOnce.compareAndSet(false, true)) {
+                                            previewView.post { onQrScanned(decoded) }
+                                        }
+                                    }
+                                }
+                            } finally {
+                                proxy.close()
+                            }
+                        }
+                        runCatching {
+                            provider.unbindAll()
+                            provider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                analysis
+                            )
+                        }
+                    }, ContextCompat.getMainExecutor(ctx))
+                    previewView
+                },
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Kamera izni gerekli", color = Color.White, fontWeight = FontWeight.Bold)
+                Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
+                    Text("Kamera İzni Ver")
+                }
+            }
+        }
+
+        // Top Bar Overlay
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 12.dp, vertical = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, color = Color.White, fontWeight = FontWeight.Bold)
+                val sub = multipartStatus ?: statusSubtitle
+                if (!sub.isNullOrBlank()) {
+                    Text(sub, color = Color(0xFF34D399), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Rounded.Close, contentDescription = "Kapat", tint = Color.White)
+            }
+        }
+    }
+}
+
+/**
+ * Zero-Disk RAM-Only Camera + Interactive Face/Badge Redaction Brush!
+ * Captures strictly to in-memory `Bitmap` (NEVER writes to DCIM/MediaStore), lets user drag
+ * solid black redaction boxes over sensitive regions, sanitizes through `IsolatedCdrService`
+ * sandbox, and returns clean PNG bytes!
+ */
+@Composable
+fun RamCameraRedactionOverlay(
+    onExportSanitizedPng: (bytes: ByteArray, filename: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        hasCameraPermission = it
+    }
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) permLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    var capturedBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val redactionBoxes = remember { mutableStateListOf<FloatArray>() }
+    var activeDragStart by remember { mutableStateOf<Offset?>(null) }
+    var activeDragEnd by remember { mutableStateOf<Offset?>(null) }
+    var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
+    val imageCapture = remember { ImageCapture.Builder().build() }
+    val captureExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    DisposableEffect(Unit) {
+        onDispose { captureExecutor.shutdown() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        val bmp = capturedBitmap
+        if (bmp == null) {
+            if (hasCameraPermission) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        val previewView = PreviewView(ctx)
+                        val providerFuture = ProcessCameraProvider.getInstance(ctx)
+                        providerFuture.addListener({
+                            val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+                            val preview = Preview.Builder().build().also {
+                                it.surfaceProvider = previewView.surfaceProvider
+                            }
+                            runCatching {
+                                provider.unbindAll()
+                                provider.bindToLifecycle(
+                                    lifecycleOwner,
+                                    CameraSelector.DEFAULT_BACK_CAMERA,
+                                    preview,
+                                    imageCapture
+                                )
+                            }
+                        }, ContextCompat.getMainExecutor(ctx))
+                        previewView
+                    },
+                )
+                Button(
+                    onClick = {
+                        imageCapture.takePicture(
+                            captureExecutor,
+                            object : ImageCapture.OnImageCapturedCallback() {
+                                override fun onCaptureSuccess(image: ImageProxy) {
+                                    try {
+                                        val buf = image.planes.firstOrNull()?.buffer
+                                        if (buf != null) {
+                                            val jpegBytes = ByteArray(buf.remaining())
+                                            buf.get(jpegBytes)
+                                            val decoded = BitmapFactory.decodeByteArray(
+                                                jpegBytes,
+                                                0,
+                                                jpegBytes.size
+                                            )
+                                            if (decoded != null) {
+                                                val rot = image.imageInfo.rotationDegrees
+                                                capturedBitmap = if (rot != 0) {
+                                                    val m = Matrix().apply { postRotate(rot.toFloat()) }
+                                                    Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
+                                                        .also { decoded.recycle() }
+                                                } else {
+                                                    decoded
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        image.close()
+                                    }
+                                }
+
+                                override fun onError(exception: ImageCaptureException) {}
+                            }
+                        )
+                    },
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 36.dp)
+                        .size(72.dp),
+                ) {
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = "Çek", modifier = Modifier.size(32.dp))
+                }
+            }
+        } else {
+            // Interactive Redaction Brush Canvas over RAM Bitmap
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 64.dp, bottom = 96.dp)
+                    .onSizeChanged { canvasSize = it }
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragStart = { start ->
+                                activeDragStart = start
+                                activeDragEnd = start
+                            },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                activeDragEnd = change.position
+                            },
+                            onDragEnd = {
+                                val s = activeDragStart
+                                val e = activeDragEnd
+                                if (s != null && e != null && canvasSize.width > 0 && canvasSize.height > 0) {
+                                    redactionBoxes.add(
+                                        floatArrayOf(
+                                            s.x / canvasSize.width,
+                                            s.y / canvasSize.height,
+                                            e.x / canvasSize.width,
+                                            e.y / canvasSize.height,
+                                        )
+                                    )
+                                }
+                                activeDragStart = null
+                                activeDragEnd = null
+                            },
+                        )
+                    },
+            ) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "Sansürlenecek fotoğraf",
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    for (box in redactionBoxes) {
+                        val x0 = minOf(box[0], box[2]) * size.width
+                        val y0 = minOf(box[1], box[3]) * size.height
+                        val x1 = maxOf(box[0], box[2]) * size.width
+                        val y1 = maxOf(box[1], box[3]) * size.height
+                        drawRect(Color.Black, Offset(x0, y0), Size(x1 - x0, y1 - y0))
+                    }
+                    val s = activeDragStart
+                    val e = activeDragEnd
+                    if (s != null && e != null) {
+                        drawRect(
+                            Color.Black.copy(alpha = 0.7f),
+                            Offset(minOf(s.x, e.x), minOf(s.y, e.y)),
+                            Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
+                        )
+                    }
+                }
+            }
+
+            // Bottom Redaction Controls
+            Surface(
+                color = Color.Black.copy(alpha = 0.78f),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(onClick = {
+                        redactionBoxes.clear()
+                        capturedBitmap = null
+                    }) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Yeniden Çek")
+                    }
+                    Button(
+                        onClick = {
+                            val boxesCopy = redactionBoxes.toList()
+                            scope.launch {
+                                val rawPng = withContext(Dispatchers.Default) {
+                                    SecureMediaAndNfcManager.redactAndExportRamPng(bmp, boxesCopy)
+                                }
+                                // FAIL-CLOSED ISOLATED CDR (FAZ 4): NEVER fall back to raw unsanitized PNG!
+                                val cleanPng = IsolatedCdrService.sanitizeInIsolatedSandbox(
+                                    context,
+                                    rawPng,
+                                    "camera_redacted.png"
+                                )
+                                rawPng.fill(0)
+                                if (cleanPng != null && cleanPng.isNotEmpty()) {
+                                    onExportSanitizedPng(cleanPng, "camera_redacted.png")
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Fotoğraf CDR güvenlik taramasından geçemedi",
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(Icons.Rounded.Check, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Temizle & Gönder")
+                    }
+                }
+            }
+        }
+
+        // Top Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.6f))
+                .padding(horizontal = 12.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = if (capturedBitmap == null) "RAM Kamera (Galeriye Kaydetmez)" else "Yüzleri kapatmak için parmağınızla çizin",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+            )
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Rounded.Close, contentDescription = "Kapat", tint = Color.White)
+            }
+        }
+    }
+}
