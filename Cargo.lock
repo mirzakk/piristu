@@ -1214,7 +1214,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "strum",
  "syn 3.0.10",
  "unicode-ident",
@@ -1297,6 +1297,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -4518,7 +4519,7 @@ dependencies = [
  "blake3",
  "getrandom 0.4.4",
  "serde",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "shadow-crypto",
  "shadow-types",
  "subtle",
@@ -4610,7 +4611,7 @@ dependencies = [
  "postcard",
  "rand 0.8.8",
  "serde",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "shadow-types",
  "subtle",
  "tiny-keccak",
@@ -4627,7 +4628,7 @@ dependencies = [
  "getrandom 0.4.4",
  "postcard",
  "serde",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "shadow-crypto",
  "shadow-types",
  "subtle",
@@ -5053,6 +5054,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "sqlite-wasm-rs"
