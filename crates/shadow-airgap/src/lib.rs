@@ -583,10 +583,8 @@ impl OpticalFountainDecoder {
                         xor_slice_in_place(&mut row_sym, hi_sym);
                     }
                 }
-                for lower_col in 0..col {
-                    if let Some((ref mut lo_mask, ref mut lo_sym)) = self.basis[lower_col]
-                        && get_bit(lo_mask, col)
-                    {
+                for (lo_mask, lo_sym) in self.basis[..col].iter_mut().flatten() {
+                    if get_bit(lo_mask, col) {
                         self.rref_ops = self.rref_ops.saturating_add(1);
                         if self.rref_ops > MAX_RREF_XOR_OPS {
                             return Err(ShadowError::Crypto(
@@ -612,8 +610,8 @@ impl OpticalFountainDecoder {
 
     fn extract_solved_payload(&self) -> Result<Vec<u8>, ShadowError> {
         let mut out = Vec::with_capacity(self.k * self.block_bytes);
-        for col in 0..self.k {
-            let (_, sym) = self.basis[col]
+        for slot in self.basis.iter().take(self.k) {
+            let (_, sym) = slot
                 .as_ref()
                 .ok_or(ShadowError::Crypto("incomplete QR fountain RREF basis"))?;
             out.extend_from_slice(sym);

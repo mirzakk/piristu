@@ -21,11 +21,11 @@ jobs:
     name: Rust Fmt, Clippy, Release Tests, 30 Fuzz Targets & Unsafe Boundary
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - uses: Swatinem/rust-cache@v2.9.3
 
       - name: Format Check (cargo fmt --all -- --check)
         shell: bash
@@ -70,7 +70,7 @@ jobs:
     name: Supply-Chain Audit (cargo-deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses bans sources
@@ -79,16 +79,21 @@ jobs:
     name: ProVerif Symbolic & Observational Equivalence Verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install ProVerif and Verify All 3 Formal Security Models
+      - uses: actions/checkout@v7
+      - name: Build SHA-256 Pinned ProVerif 2.05 and Verify All 3 Formal Security Models
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y proverif
+          sudo apt-get install -y ocaml-nox build-essential
+          curl -fsSL https://proverif.inria.fr/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
+          echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif2.05.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
+          (cd /tmp/proverif2.05 && ./build)
+          PROVERIF=/tmp/proverif2.05/proverif
           for pv in specs/formal/protocol_model.pv specs/formal/pake_weaksecret_model.pv specs/formal/anonymity_diff_model.pv; do
             echo "=== ProVerif: $pv ==="
-            proverif "$pv" | tee proverif_out.txt
+            "$PROVERIF" "$pv" | tee proverif_out.txt
             if grep -qE "RESULT .* (is false|cannot be proved)" proverif_out.txt; then
               echo "PROVERIF VERIFICATION FAILED OR INCONCLUSIVE ON $pv!"
               exit 1
@@ -99,16 +104,16 @@ jobs:
     name: Android 3-ABI Stripped JNI + R8 Release APK + Zero-GMS Verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.0
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
-      - uses: android-actions/setup-android@v3
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: android-actions/setup-android@v4
         with:
           packages: "ndk;28.2.13676358"
 
@@ -145,7 +150,7 @@ jobs:
     name: Verify shadow-mixnode, shadow-box & shadow-delegate Hardened Containers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v7
       - name: Build All 3 Hardened Distroless Daemon Images
         shell: bash
         run: |

@@ -480,6 +480,7 @@ impl PrecomputedPirDatabase {
         let mut column_responses = Vec::with_capacity(num_cols);
         for col in 0..num_cols {
             let mut homomorphic_chunks = Vec::with_capacity(self.num_chunks);
+            #[allow(clippy::needless_range_loop)]
             for chunk_idx in 0..self.num_chunks {
                 let mut acc_a_ntt = vec![0i64; N];
                 let mut acc_b_ntt = vec![0i64; N];
@@ -788,6 +789,7 @@ pub fn evaluate_single_server_lattice_pir(
     }
 
     let mut homomorphic_chunks = Vec::with_capacity(precomputed.num_chunks);
+    #[allow(clippy::needless_range_loop)]
     for chunk_idx in 0..precomputed.num_chunks {
         let mut acc_a_ntt = vec![0i64; N];
         let mut acc_b_ntt = vec![0i64; N];
@@ -908,8 +910,7 @@ fn sample_cbd_poly(eta: usize) -> Result<RlwePoly, ShadowError> {
 
 fn ntt_inplace(a: &mut [i64], invert: bool) {
     let tbl = ntt_tables();
-    for i in 0..N {
-        let j = tbl.bitrev[i];
+    for (i, &j) in tbl.bitrev.iter().enumerate().take(N) {
         if i < j {
             a.swap(i, j);
         }

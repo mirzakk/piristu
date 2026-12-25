@@ -30,13 +30,6 @@ version = "0.1.0"
 edition = "2024"
 license-file = "LICENSE"
 publish = false
-authors = ["Piristu Author (mirzakk)"]
-description = "Piristu — Post-quantum, zero-server, multi-network, forensically deniable encrypted messenger (Personal Non-Commercial Use Only)"
-repository = "https://github.com/mirzakk/piristu"
-homepage = "https://github.com/mirzakk/piristu"
-readme = "README.md"
-keywords = ["post-quantum", "mixnet", "privacy", "anonymity", "messenger"]
-categories = ["cryptography", "network-programming"]
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
