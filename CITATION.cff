@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "Piristu: Post-Quantum, Zero-Server, Multi-Network Forensically Deniable Messenger"
+message: "If you reference Piristu or its SHADOW-OMEGA protocol architecture in security audits or academic research, please cite it using these metadata."
+type: software
+authors:
+  - name: "Piristu Contributors"
+repository-code: "https://github.com/mirzakk/piristu"
+url: "https://github.com/mirzakk/piristu"
+license-url: "https://github.com/mirzakk/piristu/blob/main/LICENSE"
+version: "1.0.0"
+date-released: "2026-12-26"
+keywords:
+  - post-quantum-cryptography
+  - mixnet
+  - sphinx
+  - oblivious-message-retrieval
+  - private-information-retrieval
+  - plausible-deniability
+  - metadata-privacy
+  - tor
+  - i2p
+  - veilid
+  - rust
+  - android

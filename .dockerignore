@@ -1,0 +1,14 @@
+# Exclude build artifacts, Android caches, VCS metadata, and fuzz corpora from Docker context (VLN-73)
+.git/
+target/
+android/
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/
+*.apk
+*.aab
+*.keystore
+*.jks
+local.properties
+.DS_Store
+Thumbs.db

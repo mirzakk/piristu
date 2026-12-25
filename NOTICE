@@ -1,0 +1,31 @@
+Piristu (Protocol SHADOW-Ω)
+Copyright (c) 2026 mirzakk (Piristu Author). All rights reserved.
+
+================================================================================
+PROPRIETARY NON-COMMERCIAL ORIGINAL WORK NOTICE
+================================================================================
+All original source code (21 Rust workspace crates and server daemons under
+`crates/` and `servers/`, Android application under `android/`), formal
+verification models (`specs/formal/*.pv`), fuzz targets (`fuzz/`), deployment
+manifests (`deploy/`), scripts (`scripts/`), documentation, and visual brand
+assets (`assets/brand/`) are the exclusive intellectual property of the Author
+(mirzakk) and are strictly governed by:
+
+  - LICENSE (Piristu Proprietary Non-Commercial Personal Use & Full IP
+    Reservation License v1.0 — PNPL-1.0)
+  - IP_AND_PATENTS.md (Copyright, Moral Rights, Trade Secrets, Trademarks &
+    Patent Rights Reservation Notice)
+
+ALL COMMERCIAL, CORPORATE, ENTERPRISE, SAAS, GOVERNMENT, MILITARY, AND
+COMMERCIAL AI/ML USES ARE STRICTLY PROHIBITED WITHOUT PRIOR WRITTEN AUTHORIZATION
+FROM THE AUTHOR.
+
+================================================================================
+THIRD-PARTY OPEN-SOURCE DEPENDENCIES
+================================================================================
+This software incorporates third-party open-source packages declared in
+`Cargo.lock` (Rust ecosystem) and `android/app/build.gradle.kts` (Android /
+Kotlin / Jetpack Compose ecosystem), each licensed under its own respective
+open-source license (including Apache-2.0, MIT, BSD-1/2/3-Clause, ISC, Zlib,
+0BSD, CC0-1.0, Unlicense, MPL-2.0, CDLA-Permissive-2.0, and Unicode-3.0).
+Full supply-chain license compliance is continuously audited via `deny.toml`.

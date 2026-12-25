@@ -1,0 +1,174 @@
+Piristu Proprietary Non-Commercial Personal Use & Full IP Reservation License v1.0 (PNPL-1.0)
+Copyright (c) 2026 mirzakk (Piristu Author). All rights reserved.
+
+================================================================================
+1. PURPOSE & OWNERSHIP (COPYRIGHT, PATENTS, TRADE SECRETS & TRADEMARKS)
+================================================================================
+All right, title, and interest in and to Piristu (protocol codename "SHADOW-Ω"),
+including without limitation all copyrights (economic and moral rights under the
+Berne Convention, Turkish Law No. 5846 on Intellectual and Artistic Works / FSEK,
+and all applicable international treaties), patent rights, patentable inventions,
+utility models, trade secrets, confidential know-how, formal verification models,
+architecture specifications, and trademarks/visual assets, belong exclusively to
+the Licensor (mirzakk).
+
+This License grants individual natural persons a narrow, revocable permission
+solely for Personal Non-Commercial Use, while STRICTLY PROHIBITING all commercial
+use and EXPRESSLY RESERVING all copyright, patent, trade-secret, and trademark
+rights not explicitly granted below.
+
+================================================================================
+2. DEFINITIONS
+================================================================================
+- "Licensor" means the exclusive copyright, patent, and IP holder of Piristu
+  (mirzakk).
+- "Software" means all original source code, Rust crates, server daemons,
+  Android application code, formal ProVerif models, fuzz targets, scripts,
+  deployment manifests, protocol specifications, documentation, and visual brand
+  assets contained in this repository.
+- "Individual" means a single natural person acting strictly in their private,
+  personal, non-professional, and non-commercial capacity.
+- "Personal Non-Commercial Use" means private use by an Individual on personally
+  owned devices solely for personal private communication, personal privacy
+  protection, personal study, or independent non-commercial security auditing,
+  producing zero direct or indirect monetary, business, or commercial benefit.
+- "Commercial Use" means any use directly or indirectly intended for or directed
+  toward commercial advantage, monetary compensation, revenue, advertising,
+  subscription, sponsorship, consulting, paid support, business operations,
+  corporate cost reduction, commercial product integration, or deployment by any
+  for-profit entity, company, corporation, partnership, startup, commercial
+  contractor, government agency, defense organization, or intelligence/
+  surveillance entity.
+
+================================================================================
+3. LIMITED COPYRIGHT GRANT — PERSONAL NON-COMMERCIAL USE ONLY
+================================================================================
+Subject to strict compliance with every term of this License, the Licensor
+grants each Individual a limited, non-exclusive, non-transferable,
+non-sublicensable, revocable copyright license to:
+
+  a) Clone, read, audit, compile, and execute the Software on personally owned
+     devices solely for Personal Non-Commercial Use; and
+  b) Make private personal modifications strictly for Personal Non-Commercial
+     Use on personally owned devices, or submit non-commercial bug fixes,
+     security reports, and pull requests back to the Licensor.
+
+Mandatory Conditions:
+  1. You MUST retain this LICENSE file, IP_AND_PATENTS.md, and all copyright,
+     authorship, moral-right, and security notices verbatim in every copy and
+     personal modification.
+  2. Any permitted contribution submitted to the Licensor is irrevocably
+     licensed to the Licensor with full rights to use, maintain, commercialize,
+     and relicense as part of Piristu, while remaining subject to this License
+     for all other recipients.
+  3. You MUST NOT redistribute copies, forks, compiled binaries, or derivative
+     works publicly or privately to facilitate Commercial Use or without prior
+     written permission from the Licensor while this repository is private.
+
+================================================================================
+4. STRICT PATENT RIGHTS RESERVATION & ANTI-LITIGATION CLAUSE
+================================================================================
+  a) NO EXPRESS OR IMPLIED PATENT LICENSE: NOTHING IN THIS LICENSE GRANTS ANY
+     EXPRESS, IMPLIED, OR ESTOPPEL-BASED LICENSE UNDER ANY PRESENT OR FUTURE
+     PATENTS, PATENT APPLICATIONS, OR UTILITY MODELS OWNED OR CONTROLLED BY THE
+     LICENSOR, EXCEPT THE MINIMUM NON-TRANSFERABLE, REVOCABLE PERSONAL RIGHT
+     NECESSARY FOR AN INDIVIDUAL TO EXECUTE UNMODIFIED COPIES OF THE SOFTWARE
+     STRICTLY FOR PERSONAL NON-COMMERCIAL USE. ALL COMMERCIAL, DERIVATIVE,
+     COMPETING, AND ORGANIZATIONAL PATENT RIGHTS ARE EXPRESSLY RESERVED.
+  b) PROHIBITION ON PATENTING LICENSOR'S INVENTIONS OR DERIVATIVES: You are
+     strictly prohibited from filing, claiming, or asserting any patent,
+     utility model, or design registration covering any architecture, protocol
+     composition, algorithm combination, or derivative work derived from or
+     informed by inspecting this Software or its specifications.
+  c) DEFENSIVE PATENT RETALIATION (IMMEDIATE TERMINATION): If you or any
+     affiliated entity institutes or participates in any patent litigation,
+     cross-claim, or counterclaim alleging that Piristu (or any component
+     thereof) directly or contributorily infringes any patent, ALL rights
+     granted to you under this License terminate IMMEDIATELY and AUTOMATICALLY.
+  d) CONFIDENTIALITY & NOVELTY PRESERVATION (PRIVATE REPOSITORY): While this
+     repository is maintained as private, any authorized viewer owes a strict
+     duty of confidentiality and MUST NOT publicly disclose, publish, mirror,
+     leak, or redistribute any code, protocol architecture, or specification,
+     so as to preserve all trade-secret protections and international patent
+     novelty rights of the Licensor.
+
+================================================================================
+5. STRICTLY PROHIBITED USES (ZERO COMMERCIAL USE)
+================================================================================
+Without a separate prior written commercial/patent license agreement signed by
+the Licensor, you are STRICTLY PROHIBITED from:
+
+  a) COMMERCIAL EXPLOITATION: Selling, reselling, renting, leasing, licensing,
+     sublicensing, monetizing, ad-supporting, or charging any fee (directly or
+     indirectly) for the Software, compiled APKs, daemon binaries, or any
+     derivative work.
+  b) HOSTED / MANAGED SERVICES (SaaS & RELAY-AS-A-SERVICE): Operating
+     `shadow-mixnode`, `shadow-box`, `shadow-delegate`, or any derivative as a
+     paid, subscription, freemium, ad-supported, or commercially bundled service.
+  c) BUSINESS, ENTERPRISE & GOVERNMENT DEPLOYMENT: Deploying, embedding,
+     integrating, white-labeling, or internally operating the Software (in whole
+     or in part) within any commercial company, startup, enterprise, consulting
+     firm, government body, military/defense contractor, or surveillance entity.
+  d) RELICENSING & CODE EXTRACTION: Relicensing any original portion of the
+     Software under Apache-2.0, MIT, BSD, GPL, AGPL, or any other license, or
+     extracting crates, algorithms, or Android modules for use in commercial or
+     permissively licensed projects.
+  e) COMMERCIAL AI / ML TRAINING: Scraping, ingesting, indexing, or using this
+     source code, formal models, or documentation to train, fine-tune, distill,
+     or evaluate commercial artificial intelligence or machine learning models.
+
+================================================================================
+6. TRADEMARKS, BRAND & MORAL RIGHTS
+================================================================================
+The name "Piristu", the protocol identifier "SHADOW-OMEGA" / "SHADOW-Ω", and all
+brand artwork in `assets/brand/` (including Logo A2 and social preview assets)
+remain the exclusive intellectual property of the Licensor. All author moral
+rights (attribution and integrity) are expressly asserted and reserved.
+
+================================================================================
+7. COMMERCIAL & PATENT LICENSING INQUIRIES
+================================================================================
+Any party wishing to use, deploy, integrate, redistribute, or license Piristu or
+its patented/patent-pending technologies outside the strict scope of Personal
+Non-Commercial Use MUST obtain an explicit prior written agreement signed by
+the Licensor (mirzakk).
+
+================================================================================
+8. AUTOMATIC TERMINATION
+================================================================================
+Any violation of Sections 3, 4, 5, or 6 immediately and automatically terminates
+all rights granted under this License without prior notice. Upon termination,
+you must immediately cease all use and permanently destroy all copies of the
+Software in your possession or control.
+
+================================================================================
+9. THIRD-PARTY OPEN-SOURCE DEPENDENCIES
+================================================================================
+Piristu links against third-party open-source Rust crates (recorded in
+`Cargo.lock`) and Android libraries (recorded in `android/app/build.gradle.kts`).
+Each third-party component remains governed strictly by its own respective
+open-source license (such as Apache-2.0, MIT, BSD, ISC, Zlib, or MPL-2.0). This
+License governs all original Piristu source code, protocol architecture,
+Android client, formal verification models, specifications, scripts, and brand
+assets.
+
+================================================================================
+10. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+================================================================================
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, SECURITY COMPLETENESS, AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE LICENSOR OR AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING LOSS OF
+DATA, PRIVACY, PROFITS, OR BUSINESS INTERRUPTION) ARISING IN ANY WAY OUT OF THE
+USE OF OR INABILITY TO USE THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+================================================================================
+11. SEVERABILITY
+================================================================================
+If any provision of this License is held invalid or unenforceable by a court of
+competent jurisdiction, the remaining provisions — and in particular all
+copyright reservations, patent reservations, confidentiality obligations, and
+strict prohibitions against Commercial Use — shall remain in full force and
+effect.
