@@ -1,6 +1,6 @@
 # Hardened Zero-Log Distroless Image for shadow-mixnode (5-Hop PQ-Sphinx Relay Daemon, MIS-01 / Phase 3 Hardened)
 # Run with: --cap-drop=ALL --cap-add=IPC_LOCK --read-only --tmpfs /tmp
-FROM rust:1.98.1-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock LICENSE ./
 COPY crates ./crates
