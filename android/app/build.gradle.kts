@@ -100,7 +100,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     // Zero-GMS Pure-Java ISO-18004 QR Code Encoding & Decoding (Contacts, Groups, Air-Gap Fountain-QR)
-    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.zxing:core:3.6.0")
 
     // Zero-GMS AndroidX CameraX for RAM-only Camera Redaction & Live QR Scanning
     val cameraXVersion = "1.4.1"
