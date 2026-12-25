@@ -1,0 +1,56 @@
+[Unit]
+Description=SHADOW-OMEGA Zero-Log Blinded Mailbox Replica (shadow-box)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/shadow-box
+Environment=SHADOW_BOX_LISTEN=1
+Environment=SHADOW_BOX_BIND=0.0.0.0:9443
+Environment=SHADOW_BOX_DPI_MODE=amnezia
+Environment=SHADOW_BOX_MIN_POW_BITS=12
+Environment=SHADOW_BOX_KEY_PATH=/var/lib/shadow-box/identity.key
+Environment=SHADOW_BOX_PUB_OUT=/var/lib/shadow-box/identity.pub
+Environment=SHADOW_BOX_STORAGE_KEY_PATH=/var/lib/shadow-box/storage.key
+Environment=SHADOW_BOX_DATA_DIR=/var/lib/shadow-box/slots
+Environment=SHADOW_BOX_MAX_SLOTS=65536
+Environment=SHADOW_BOX_REPLICA_PEERS=
+EnvironmentFile=-/etc/shadow-omega/shadow-box.env
+StateDirectory=shadow-box
+StateDirectoryMode=0700
+DynamicUser=yes
+UMask=0077
+# Forensic, Resource & Seccomp Hardening: ZERO logs, ZERO swap, ZERO core dumps
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+MemoryMax=2G
+MemorySwapMax=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_IPC_LOCK
+AmbientCapabilities=CAP_IPC_LOCK
+RestrictAddressFamilies=AF_INET AF_INET6
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @raw-io
+SystemCallFilter=setrlimit prlimit64 prctl mlock munlock madvise
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

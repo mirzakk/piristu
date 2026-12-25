@@ -1,0 +1,132 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shadow-types",
+    "crates/shadow-memlock",
+    "crates/shadow-crypto",
+    "crates/shadow-aont",
+    "crates/shadow-dcnet",
+    "crates/shadow-omr",
+    "crates/shadow-stego",
+    "crates/shadow-airgap",
+    "crates/shadow-transport",
+    "crates/shadow-public-net",
+    "crates/shadow-directory",
+    "crates/shadow-tuf",
+    "crates/shadow-mailbox",
+    "crates/shadow-vault",
+    "crates/shadow-cdr",
+    "crates/shadow-media",
+    "crates/shadow-core",
+    "crates/shadow-ffi",
+    "servers/shadow-box",
+    "servers/shadow-delegate",
+    "servers/shadow-mixnode",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+authors = ["Piristu Author (mirzakk)"]
+description = "Piristu — Post-quantum, zero-server, multi-network, forensically deniable encrypted messenger (Personal Non-Commercial Use Only)"
+repository = "https://github.com/mirzakk/piristu"
+homepage = "https://github.com/mirzakk/piristu"
+readme = "README.md"
+keywords = ["post-quantum", "mixnet", "privacy", "anonymity", "messenger"]
+categories = ["cryptography", "network-programming"]
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+# Optimize external crypto dependencies even in dev/test builds so FIPS-205 SLH-DSA,
+# FIPS-207 HQC-256, Classic McEliece, and Argon2id execute at near-release speed.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Hardened release profile: fat LTO, single codegen unit, panic=abort (zero .eh_frame unwind bloat),
+# stripped symbols, maximum optimization.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+opt-level = 3
+
+[workspace.dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+arti-client = { version = "0.49.0", default-features = false, features = ["tokio", "rustls", "static-sqlite", "pt-client", "onion-service-client", "vanguards", "compression"] }
+tor-rtcompat = { version = "0.49.0", default-features = false, features = ["tokio", "rustls"] }
+ascon-aead = { version = "0.6.1", features = ["zeroize"] }
+backbone-hqc = { version = "0.2.0", default-features = false, features = ["std"] }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+blake3 = { version = "1.8.9", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+classic-mceliece-rust = { version = "3.1.0", default-features = false, features = ["alloc", "zeroize", "mceliece6688128f"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+emissary-core = { version = "0.4.0", default-features = false, features = ["std", "events"] }
+enum-map = "2.7.3"
+fips203 = { version = "0.5.0", default-features = false, features = ["default-rng", "ml-kem-1024"] }
+fips204 = { version = "0.5.2", default-features = false, features = ["default-rng", "ml-dsa-87"] }
+fips205 = { version = "0.5.0", default-features = false, features = ["default-rng", "slh-dsa-shake-256f"] }
+getrandom = "0.4.4"
+gif = "0.14.2"
+image-webp = "0.2.5"
+jni = "0.22.5"
+libc = "0.2.192"
+mainline = "8.0.1"
+maybenot = "2.2.2"
+png = "0.18.1"
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
+proptest = "1.12.0"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
+rand = { version = "0.8.5", default-features = false }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
+reed-solomon-erasure = "6.0.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1.12"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.145"
+sha3 = { version = "0.10.9", default-features = false, features = ["zeroize"] }
+snow = "0.10.3"
+subtle = "2.6.1"
+thiserror = "2.0.24"
+tiny-keccak = { version = "2.0.2", features = ["kmac", "cshake"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+unicode-normalization = "0.1.26"
+webpki-roots = "1.0.12"
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+zune-jpeg = { version = "0.5.19", default-features = false }
+
+# Internal crates
+shadow-types = { version = "0.1.0", path = "crates/shadow-types" }
+shadow-memlock = { version = "0.1.0", path = "crates/shadow-memlock" }
+shadow-crypto = { version = "0.1.0", path = "crates/shadow-crypto" }
+shadow-aont = { version = "0.1.0", path = "crates/shadow-aont" }
+shadow-dcnet = { version = "0.1.0", path = "crates/shadow-dcnet" }
+shadow-omr = { version = "0.1.0", path = "crates/shadow-omr" }
+shadow-stego = { version = "0.1.0", path = "crates/shadow-stego" }
+shadow-airgap = { version = "0.1.0", path = "crates/shadow-airgap" }
+shadow-transport = { version = "0.1.0", path = "crates/shadow-transport" }
+shadow-public-net = { version = "0.1.0", path = "crates/shadow-public-net" }
+shadow-directory = { version = "0.1.0", path = "crates/shadow-directory" }
+shadow-tuf = { version = "0.1.0", path = "crates/shadow-tuf" }
+shadow-mailbox = { version = "0.1.0", path = "crates/shadow-mailbox" }
+shadow-vault = { version = "0.1.0", path = "crates/shadow-vault" }
+shadow-cdr = { version = "0.1.0", path = "crates/shadow-cdr" }
+shadow-media = { version = "0.1.0", path = "crates/shadow-media" }
+shadow-core = { version = "0.1.0", path = "crates/shadow-core" }
+shadow-box = { version = "0.1.0", path = "servers/shadow-box" }
+shadow-delegate = { version = "0.1.0", path = "servers/shadow-delegate" }
+shadow-mixnode = { version = "0.1.0", path = "servers/shadow-mixnode" }

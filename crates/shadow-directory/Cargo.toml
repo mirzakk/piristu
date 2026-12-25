@@ -1,0 +1,19 @@
+[package]
+name = "shadow-directory"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+serde.workspace = true
+shadow-crypto.workspace = true
+shadow-transport.workspace = true
+shadow-types.workspace = true
+subtle.workspace = true

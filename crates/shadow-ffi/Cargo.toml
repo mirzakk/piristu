@@ -1,0 +1,37 @@
+[package]
+name = "shadow-ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64.workspace = true
+jni.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shadow-airgap.workspace = true
+shadow-aont.workspace = true
+shadow-cdr.workspace = true
+shadow-core.workspace = true
+shadow-crypto.workspace = true
+shadow-directory.workspace = true
+shadow-media.workspace = true
+shadow-memlock.workspace = true
+shadow-mixnode.workspace = true
+shadow-public-net.workspace = true
+shadow-transport.workspace = true
+shadow-tuf.workspace = true
+shadow-types.workspace = true
+shadow-vault.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

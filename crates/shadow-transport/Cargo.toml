@@ -1,0 +1,33 @@
+[package]
+name = "shadow-transport"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+enum-map.workspace = true
+getrandom.workspace = true
+maybenot.workspace = true
+postcard.workspace = true
+quinn.workspace = true
+rand_core_09 = { package = "rand_core", version = "0.9.5" }
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+shadow-aont.workspace = true
+shadow-crypto.workspace = true
+shadow-stego.workspace = true
+shadow-types.workspace = true
+snow.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true

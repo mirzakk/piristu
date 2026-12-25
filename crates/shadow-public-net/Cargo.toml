@@ -1,0 +1,37 @@
+[package]
+name = "shadow-public-net"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["embedded-tor", "embedded-i2p", "embedded-bep44"]
+embedded-tor = ["dep:arti-client", "dep:tor-rtcompat"]
+embedded-i2p = ["dep:emissary-core"]
+embedded-bep44 = ["dep:mainline"]
+
+[dependencies]
+arti-client = { workspace = true, optional = true }
+tor-rtcompat = { workspace = true, optional = true }
+base64.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+emissary-core = { workspace = true, optional = true }
+mainline = { workspace = true, optional = true }
+postcard.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shadow-aont.workspace = true
+shadow-crypto.workspace = true
+shadow-transport.workspace = true
+shadow-types.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true

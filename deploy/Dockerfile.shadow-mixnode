@@ -1,0 +1,30 @@
+# Hardened Zero-Log Distroless Image for shadow-mixnode (5-Hop PQ-Sphinx Relay Daemon, MIS-01 / Phase 3 Hardened)
+# Run with: --cap-drop=ALL --cap-add=IPC_LOCK --read-only --tmpfs /tmp
+FROM rust:1.98.1-slim-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock LICENSE ./
+COPY crates ./crates
+COPY servers ./servers
+RUN cargo build --release --locked --bin shadow-mixnode \
+    && mkdir -p /var/lib/shadow-mixnode \
+    && chown -R 65532:65532 /var/lib/shadow-mixnode \
+    && chmod 0700 /var/lib/shadow-mixnode
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /src/target/release/shadow-mixnode /usr/local/bin/shadow-mixnode
+COPY --from=builder --chown=65532:65532 /var/lib/shadow-mixnode /var/lib/shadow-mixnode
+ENV SHADOW_MIXNODE_LISTEN=1
+ENV SHADOW_MIXNODE_BIND=0.0.0.0:9501
+ENV SHADOW_MIXNODE_ID=mixnode-01
+ENV SHADOW_MIXNODE_DELAY_MS=150
+ENV SHADOW_MIXNODE_KEY_PATH=/var/lib/shadow-mixnode/identity.key
+ENV SHADOW_MIXNODE_PUB_OUT=/var/lib/shadow-mixnode/identity.pub
+ENV SHADOW_MIXNODE_REPLAY_DB=/var/lib/shadow-mixnode/replay.bin
+ENV SHADOW_MIXNODE_PEERS=""
+ENV SHADOW_MIXNODE_BOX_PEERS=""
+ENV SHADOW_MIXNODE_DPI_MODE=amnezia
+VOLUME ["/var/lib/shadow-mixnode"]
+USER 65532:65532
+EXPOSE 9501/tcp
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/shadow-mixnode", "--healthcheck-tcp", "127.0.0.1:9501"]
+ENTRYPOINT ["/usr/local/bin/shadow-mixnode"]

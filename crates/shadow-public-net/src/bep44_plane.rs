@@ -1,0 +1,341 @@
+//! Plane 4 — Real BitTorrent Mainline DHT BEP-44 (`mainline` Crate) 1 KB Mutable Dead-Drop Slots!
+//!
+//! Splits every `~4.2 KiB` encrypted `NetworkShare` across `5` deterministic Ed25519-signed
+//! BEP-44 mutable DHT slots (`<= 960 B` each — strictly under the 1,000-byte BEP-44 hard limit!)
+//! whose Ed25519 keys are derived solely from `DualPRF(epoch_id, "SHADOW-BEP44-SLOT-i")`!
+//!
+//! ZERO centralized server required: rides on the ~20-million-node global BitTorrent Mainline DHT!
+
+use crate::config::{PlaneBootstrapState, PlaneStatusReport};
+use crate::roaming::RoamingController;
+use shadow_aont::NetworkShare;
+use shadow_crypto::dual_prf::dual_prf_combine_parts;
+use shadow_transport::canary::DisjointNetworkPlane;
+use shadow_transport::multipath::PlaneShareTransport;
+use shadow_types::{BlindedEpochId, ShadowError};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Maximum payload per BEP-44 DHT mutable item (`<= 960 B`, safely below BEP-44's 1000-byte cap).
+pub const BEP44_SLOT_CHUNK_MAX: usize = 920;
+/// Maximum BEP-44 sub-slots per single `NetworkShare` (6 * 920 = 5,520 B > 4,200 B share!).
+pub const BEP44_SLOTS_PER_SHARE: u8 = 6;
+
+/// One deterministic BEP-44 signed mutable slot item (`<= 960 B` payload).
+#[derive(Debug, Clone)]
+pub struct Bep44SignedChunk {
+    pub ed25519_pk: [u8; 32],
+    pub seq: i64,
+    pub salt: [u8; 8],
+    pub value: Vec<u8>,
+}
+
+/// Derive the deterministic Ed25519 signing key & salt for `(epoch_id, slot_index)` on Mainline DHT.
+pub fn derive_bep44_slot_keypair(
+    epoch_id: &BlindedEpochId,
+    slot_idx: u8,
+) -> (ed25519_dalek::SigningKey, [u8; 8]) {
+    let seed =
+        *dual_prf_combine_parts("SHADOW-BEP44-SLOT-KEY-V1", &[&epoch_id.0, &[slot_idx]]).as_bytes();
+    let salt_full =
+        *dual_prf_combine_parts("SHADOW-BEP44-SLOT-SALT-V1", &[&epoch_id.0, &[slot_idx]])
+            .as_bytes();
+    let mut salt = [0u8; 8];
+    salt.copy_from_slice(&salt_full[..8]);
+    (ed25519_dalek::SigningKey::from_bytes(&seed), salt)
+}
+
+/// Split an arbitrary serialized `NetworkShare` into `<= BEP44_SLOTS_PER_SHARE` chunks each `<= 960 B`.
+pub fn split_share_to_bep44_chunks(
+    epoch_id: &BlindedEpochId,
+    share: &NetworkShare,
+    seq: i64,
+) -> Result<Vec<Bep44SignedChunk>, ShadowError> {
+    let raw =
+        postcard::to_allocvec(share).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+    // Prefix with 4-byte total length + 1-byte total chunk count
+    let total_chunks = raw.len().div_ceil(BEP44_SLOT_CHUNK_MAX).max(1);
+    if total_chunks > usize::from(BEP44_SLOTS_PER_SHARE) {
+        return Err(ShadowError::Transport(format!(
+            "NetworkShare ({} B) exceeds {BEP44_SLOTS_PER_SHARE} BEP-44 slots",
+            raw.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(total_chunks);
+    for (idx, chunk) in raw.chunks(BEP44_SLOT_CHUNK_MAX).enumerate() {
+        let (sk, salt) = derive_bep44_slot_keypair(epoch_id, idx as u8);
+        let mut val = Vec::with_capacity(6 + chunk.len());
+        val.push(idx as u8);
+        val.push(total_chunks as u8);
+        val.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        val.extend_from_slice(chunk);
+        out.push(Bep44SignedChunk {
+            ed25519_pk: sk.verifying_key().to_bytes(),
+            seq,
+            salt,
+            value: val,
+        });
+    }
+    Ok(out)
+}
+
+/// Reassemble a `NetworkShare` from BEP-44 mutable DHT chunk values!
+pub fn reassemble_bep44_chunks(chunks: &[Vec<u8>]) -> Result<NetworkShare, ShadowError> {
+    if chunks.is_empty() || chunks[0].len() < 6 {
+        return Err(ShadowError::Transport(
+            "empty or truncated BEP-44 chunk".into(),
+        ));
+    }
+    let total_chunks = usize::from(chunks[0][1]);
+    let total_len =
+        u32::from_be_bytes([chunks[0][2], chunks[0][3], chunks[0][4], chunks[0][5]]) as usize;
+    if total_chunks == 0
+        || total_chunks > usize::from(BEP44_SLOTS_PER_SHARE)
+        || chunks.len() < total_chunks
+    {
+        return Err(ShadowError::Transport("incomplete BEP-44 chunk set".into()));
+    }
+    let mut ordered: Vec<Option<&[u8]>> = vec![None; total_chunks];
+    for c in chunks {
+        if c.len() < 6 {
+            continue;
+        }
+        let idx = usize::from(c[0]);
+        if idx < total_chunks {
+            ordered[idx] = Some(&c[6..]);
+        }
+    }
+    let mut assembled = Vec::with_capacity(total_len);
+    for part in ordered {
+        let slice = part.ok_or_else(|| ShadowError::Transport("missing BEP-44 sub-slot".into()))?;
+        assembled.extend_from_slice(slice);
+    }
+    if assembled.len() != total_len {
+        return Err(ShadowError::Transport(
+            "BEP-44 reassembled length mismatch".into(),
+        ));
+    }
+    postcard::from_bytes(&assembled).map_err(|e| ShadowError::Serialization(e.to_string()))
+}
+
+type LocalBep44Dht = HashMap<([u8; 32], [u8; 8]), Vec<u8>>;
+
+/// Plane 4: BitTorrent Mainline DHT BEP-44 Decentralized Zero-Server Plane (`mainline` crate).
+pub struct Bep44MainlinePlane {
+    bootstrap_nodes: Vec<String>,
+    local_simulation_only: bool,
+    state: Mutex<PlaneBootstrapState>,
+    local_dht: Arc<Mutex<LocalBep44Dht>>,
+    #[cfg(feature = "embedded-bep44")]
+    live_dht: Mutex<Option<mainline::Dht>>,
+    seq_counter: AtomicU64,
+    shares_sent: AtomicU64,
+    shares_received: AtomicU64,
+    circuit_purges: AtomicU64,
+}
+
+impl core::fmt::Debug for Bep44MainlinePlane {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Bep44MainlinePlane")
+            .field("bootstraps", &self.bootstrap_nodes.len())
+            .field("local_simulation_only", &self.local_simulation_only)
+            .finish()
+    }
+}
+
+impl Bep44MainlinePlane {
+    pub fn new(
+        bootstrap_nodes: Vec<String>,
+        local_simulation_only: bool,
+        shared_local_dht: Option<Arc<Mutex<LocalBep44Dht>>>,
+    ) -> Self {
+        let state = if local_simulation_only {
+            PlaneBootstrapState::Ready {
+                circuit_hops: 1,
+                rtt_ms: 10,
+            }
+        } else {
+            PlaneBootstrapState::Bootstrapping {
+                percent: 0,
+                summary: "Bootstrapping BitTorrent Mainline BEP-44 DHT".into(),
+            }
+        };
+        Self {
+            bootstrap_nodes,
+            local_simulation_only,
+            state: Mutex::new(state),
+            local_dht: shared_local_dht.unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
+            #[cfg(feature = "embedded-bep44")]
+            live_dht: Mutex::new(None),
+            seq_counter: AtomicU64::new(1),
+            shares_sent: AtomicU64::new(0),
+            shares_received: AtomicU64::new(0),
+            circuit_purges: AtomicU64::new(0),
+        }
+    }
+
+    pub fn shared_local_dht(&self) -> Arc<Mutex<LocalBep44Dht>> {
+        Arc::clone(&self.local_dht)
+    }
+
+    /// Start the real `mainline::Dht` client (client-only mode — never serves third-party lookups!).
+    pub fn start_live_mainline_dht(&self) -> Result<(), ShadowError> {
+        if self.local_simulation_only {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Ready {
+                circuit_hops: 1,
+                rtt_ms: 10,
+            };
+            return Ok(());
+        }
+        #[cfg(feature = "embedded-bep44")]
+        {
+            match mainline::Dht::client() {
+                Ok(dht) => {
+                    *self.live_dht.lock().unwrap_or_else(|e| e.into_inner()) = Some(dht);
+                    *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        PlaneBootstrapState::Ready {
+                            circuit_hops: 1,
+                            rtt_ms: 95,
+                        };
+                    Ok(())
+                }
+                Err(e) => {
+                    *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        PlaneBootstrapState::Degraded {
+                            reason: format!("Mainline DHT bind failed: {e}"),
+                        };
+                    Err(ShadowError::Transport(format!("Mainline DHT init: {e}")))
+                }
+            }
+        }
+        #[cfg(not(feature = "embedded-bep44"))]
+        {
+            Ok(())
+        }
+    }
+
+    pub fn on_roaming_purge(&self) {
+        self.circuit_purges.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "embedded-bep44")]
+        {
+            // Drop old UDP socket so Mainline DHT rebinds cleanly on the new cellular/Wi-Fi interface!
+            let mut g = self.live_dht.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_some() {
+                *g = mainline::Dht::client().ok();
+            }
+        }
+    }
+
+    pub fn spawn_roaming_watcher(self: &Arc<Self>, roaming: &RoamingController) {
+        let mut rx = roaming.subscribe_purge();
+        let plane = Arc::clone(self);
+        tokio::spawn(async move {
+            while rx.recv().await.is_ok() {
+                plane.on_roaming_purge();
+            }
+        });
+    }
+
+    pub fn status_report(&self) -> PlaneStatusReport {
+        PlaneStatusReport {
+            plane_id: "plane4_bep44_dht".into(),
+            display_name: "BitTorrent Mainline DHT (BEP-44 · 6x920B)".into(),
+            state: self.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            shares_sent: self.shares_sent.load(Ordering::Relaxed),
+            shares_received: self.shares_received.load(Ordering::Relaxed),
+            circuit_purges: self.circuit_purges.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl PlaneShareTransport for Bep44MainlinePlane {
+    fn plane(&self) -> DisjointNetworkPlane {
+        DisjointNetworkPlane::StegozoaWebRtc
+    }
+
+    fn send_share(
+        &self,
+        target_epoch: BlindedEpochId,
+        share: NetworkShare,
+    ) -> Result<(), ShadowError> {
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) as i64;
+        let chunks = split_share_to_bep44_chunks(&target_epoch, &share, seq)?;
+
+        // Write to live Mainline DHT when active (best-effort alongside local mirror)
+        #[cfg(feature = "embedded-bep44")]
+        #[allow(deprecated)]
+        if !self.local_simulation_only
+            && let Ok(g) = self.live_dht.lock()
+            && let Some(ref dht) = *g
+        {
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let (sk, salt) = derive_bep44_slot_keypair(&target_epoch, idx as u8);
+                let item = mainline::MutableItem::new(sk, &chunk.value, chunk.seq, Some(&salt));
+                let _ = dht.put_mutable(item, None);
+            }
+        }
+
+        {
+            let mut dht = self.local_dht.lock().unwrap_or_else(|e| e.into_inner());
+            for chunk in chunks {
+                dht.insert((chunk.ed25519_pk, chunk.salt), chunk.value);
+            }
+        }
+        self.shares_sent.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn poll_share(
+        &self,
+        target_epoch: &BlindedEpochId,
+    ) -> Result<Option<NetworkShare>, ShadowError> {
+        let mut found_chunks = Vec::new();
+        {
+            let dht = self.local_dht.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in 0..BEP44_SLOTS_PER_SHARE {
+                let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
+                let key = (sk.verifying_key().to_bytes(), salt);
+                if let Some(val) = dht.get(&key) {
+                    found_chunks.push(val.clone());
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Fall back to live global Mainline DHT lookup when not yet in local cache!
+        #[cfg(feature = "embedded-bep44")]
+        #[allow(deprecated)]
+        if found_chunks.is_empty()
+            && !self.local_simulation_only
+            && let Ok(g) = self.live_dht.lock()
+            && let Some(ref dht) = *g
+        {
+            for idx in 0..BEP44_SLOTS_PER_SHARE {
+                let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
+                let pk = sk.verifying_key().to_bytes();
+                if let Some(item) = dht.get_mutable_most_recent(&pk, Some(&salt)) {
+                    found_chunks.push(item.value().to_vec());
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if found_chunks.is_empty() {
+            return Ok(None);
+        }
+        let share = reassemble_bep44_chunks(&found_chunks)?;
+        // Remove consumed local entries so subsequent polls don't re-deliver the same share
+        {
+            let mut dht = self.local_dht.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in 0..BEP44_SLOTS_PER_SHARE {
+                let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
+                dht.remove(&(sk.verifying_key().to_bytes(), salt));
+            }
+        }
+        self.shares_received.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(share))
+    }
+}

@@ -1,0 +1,55 @@
+[Unit]
+Description=SHADOW-OMEGA Constant-Size 5-Hop PQ-Sphinx Mixnode Relay (shadow-mixnode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/shadow-mixnode
+Environment=SHADOW_MIXNODE_LISTEN=1
+Environment=SHADOW_MIXNODE_BIND=0.0.0.0:9501
+Environment=SHADOW_MIXNODE_ID=mixnode-01
+Environment=SHADOW_MIXNODE_DELAY_MS=150
+Environment=SHADOW_MIXNODE_DPI_MODE=amnezia
+Environment=SHADOW_MIXNODE_KEY_PATH=/var/lib/shadow-mixnode/identity.key
+Environment=SHADOW_MIXNODE_PUB_OUT=/var/lib/shadow-mixnode/identity.pub
+Environment=SHADOW_MIXNODE_REPLAY_DB=/var/lib/shadow-mixnode/replay.bin
+Environment=SHADOW_MIXNODE_PEERS=
+Environment=SHADOW_MIXNODE_BOX_PEERS=
+EnvironmentFile=-/etc/shadow-omega/shadow-mixnode.env
+StateDirectory=shadow-mixnode
+StateDirectoryMode=0700
+DynamicUser=yes
+UMask=0077
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+MemoryMax=1G
+MemorySwapMax=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_IPC_LOCK
+AmbientCapabilities=CAP_IPC_LOCK
+RestrictAddressFamilies=AF_INET AF_INET6
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @raw-io
+SystemCallFilter=setrlimit prlimit64 prctl mlock munlock madvise
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

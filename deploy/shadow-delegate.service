@@ -1,0 +1,53 @@
+[Unit]
+Description=SHADOW-OMEGA 24/7 Groove Oblivious Cover-Traffic Delegate (shadow-delegate)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/shadow-delegate
+Environment=SHADOW_DELEGATE_LISTEN=1
+Environment=SHADOW_DELEGATE_BIND=0.0.0.0:9444
+Environment=SHADOW_DELEGATE_DPI_MODE=amnezia
+Environment=SHADOW_DELEGATE_MIN_POW_BITS=8
+Environment=SHADOW_DELEGATE_KEY_PATH=/var/lib/shadow-delegate/identity.key
+Environment=SHADOW_DELEGATE_PUB_OUT=/var/lib/shadow-delegate/identity.pub
+Environment=SHADOW_DELEGATE_DATA_DIR=/var/lib/shadow-delegate/state
+Environment=SHADOW_DELEGATE_MAX_CLIENTS=8192
+EnvironmentFile=-/etc/shadow-omega/shadow-delegate.env
+StateDirectory=shadow-delegate
+StateDirectoryMode=0700
+DynamicUser=yes
+UMask=0077
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+MemoryMax=1G
+MemorySwapMax=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_IPC_LOCK
+AmbientCapabilities=CAP_IPC_LOCK
+RestrictAddressFamilies=AF_INET AF_INET6
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @raw-io
+SystemCallFilter=setrlimit prlimit64 prctl mlock munlock madvise
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

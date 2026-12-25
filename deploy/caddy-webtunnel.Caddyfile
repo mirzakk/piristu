@@ -1,0 +1,52 @@
+# SHADOW-OMEGA Port-443 TLS 1.3 WebTunnel Reverse Proxy (Caddy, MIS-21 / Phase 3 Hardened)
+# Terminates real TLS 1.3 with X25519MLKEM768 / HTTP/2+WebSocket mimicry,
+# serves a realistic static HTML decoy site against active DPI probers on '/',
+# and forwards ONLY the operator-provisioned high-entropy secret path to shadow-mixnode/box!
+{
+    admin off
+    servers {
+        protocols h1 h2 h3
+    }
+}
+
+cdn.example.invalid {
+    log {
+        output discard
+    }
+    tls {
+        protocols tls1.3
+    }
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+    # IMPORTANT: Replace the trailing token with 32 random hex chars matching client bridge config!
+    @shadow_ws {
+        path /ws/v1/stream/REPLACE_WITH_32HEX_SECRET_TOKEN
+        header Connection *Upgrade*
+        header Upgrade websocket
+    }
+    handle @shadow_ws {
+        reverse_proxy 127.0.0.1:9501 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+    # Active-probe decoy: looks like a normal static cloud CDN landing page, NEVER a bare "OK"!
+    handle {
+        header Content-Type "text/html; charset=utf-8"
+        respond <<HTML
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Edge Static Assets</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:640px;margin:4rem auto;color:#222">
+<h1>Static Asset Distribution Node</h1>
+<p>This edge node serves versioned static assets over HTTPS. Directory listings are disabled.</p>
+</body>
+</html>
+HTML 200
+    }
+}

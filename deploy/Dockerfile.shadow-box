@@ -1,0 +1,30 @@
+# Hardened Zero-Log Distroless Image for shadow-box (VLN-50, VLN-59, VLN-73 / Phase 3 Hardened)
+# Run with: --cap-drop=ALL --cap-add=IPC_LOCK --read-only --tmpfs /tmp
+FROM rust:1.98.1-slim-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock LICENSE ./
+COPY crates ./crates
+COPY servers ./servers
+RUN cargo build --release --locked --bin shadow-box \
+    && mkdir -p /var/lib/shadow-box/slots \
+    && chown -R 65532:65532 /var/lib/shadow-box \
+    && chmod 0700 /var/lib/shadow-box /var/lib/shadow-box/slots
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /src/target/release/shadow-box /usr/local/bin/shadow-box
+COPY --from=builder --chown=65532:65532 /var/lib/shadow-box /var/lib/shadow-box
+ENV SHADOW_BOX_LISTEN=1
+ENV SHADOW_BOX_BIND=0.0.0.0:9443
+ENV SHADOW_BOX_KEY_PATH=/var/lib/shadow-box/identity.key
+ENV SHADOW_BOX_PUB_OUT=/var/lib/shadow-box/identity.pub
+ENV SHADOW_BOX_STORAGE_KEY_PATH=/var/lib/shadow-box/storage.key
+ENV SHADOW_BOX_DATA_DIR=/var/lib/shadow-box/slots
+ENV SHADOW_BOX_REPLICA_PEERS=""
+ENV SHADOW_BOX_MIN_POW_BITS=12
+ENV SHADOW_BOX_MAX_SLOTS=65536
+ENV SHADOW_BOX_DPI_MODE=amnezia
+VOLUME ["/var/lib/shadow-box"]
+USER 65532:65532
+EXPOSE 9443/tcp
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/shadow-box", "--healthcheck-tcp", "127.0.0.1:9443"]
+ENTRYPOINT ["/usr/local/bin/shadow-box"]

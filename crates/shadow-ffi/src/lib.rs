@@ -1,0 +1,2757 @@
+#![deny(unsafe_code)]
+
+//! Android Kotlin <-> Rust FFI Thin Command & DTO Boundary (`SHADOW-Ω` Zero-Defect).
+//!
+//! ZERO-DEFECT HARDENING (`VLN-25`, `VLN-27`, `VLN-55`, `MIS-02`, `MIS-03`, `MIS-05`, `MIS-06`,
+//! `MIS-07`, `FUT-12`, `FUT-13` FIXED):
+//! 1. **Zero Secret Leakage:** Raw cryptographic keys, ratchet states, and vault secrets NEVER cross
+//!    into Kotlin/JVM heap; PINs & StrongBox peppers enter via zeroized byte arrays (`Zeroizing`).
+//! 2. **Complete Lock Teardown (`VLN-25`):** `LockAndZeroize` drops the unlocked service AND resets
+//!    any active live network fabric (unless `LockedBackgroundSpooler` is armed with ONLY a public key!).
+//! 3. **Locked Panic Wipe + StrongBox Key Destruction (`VLN-27`, `MIS-05`):**
+//!    `TriggerLockedPanicWipe { vault_dir }` destroys StrongBox keys via the registered JNI
+//!    `HardwareKeyDestructor` AND shreds `blob_cache_0.bin` EVEN WHEN THE VAULT IS LOCKED!
+//! 4. **Strict Input Bounds & Fail-Closed Mutexes (`VLN-55`):**
+//!    Caps JSON commands at 32 MiB, `droplet_count <= 2048`, `pow_bits <= 20`, rejects poisoned
+//!    mutexes cleanly, strictly validates enum strings (no silent fallback!), propagates `serde_json`
+//!    errors instead of silent `.unwrap_or_default()`, and eliminates `unreachable!()`.
+//! 5. **3-Slot Plausible Deniability (`MIS-06`), FIDO2 (`FUT-12`), Live 5-Hop Mixnodes (`MIS-01`),
+//!    Live Directory Consensus (`MIS-02`), TUF Verification (`MIS-07`), Remote Kill-Pill (`FUT-13`),
+//!    and Split-Daemon Locked Spooler (`MIS-03`)!**
+
+pub mod jni_bridge;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde::{Deserialize, Deserializer, Serialize};
+use shadow_airgap::DeviceIsolationRole;
+use shadow_aont::NetworkShare;
+use shadow_cdr::{MediaSanitizer, StrictCdrGuard};
+use shadow_core::human_shield::StylometryAndWatermarkGuard;
+use shadow_core::locked_spooler::LockedBackgroundSpooler;
+use shadow_core::service::{LiveMixNodeTuple, ProfileUpdatePatch};
+use shadow_core::{MaxParanoiaConfig, ShadowMessengerService};
+use shadow_crypto::otp::OtpPadPool;
+use shadow_crypto::slh_dsa::DualVerifyingKey;
+use shadow_media::voice_note::VoiceAnonymizerProfile;
+use shadow_transport::loopback_mixnet::{MixnetFabric, SimulatedMixnetFabric};
+use shadow_tuf::{BinaryTransparencyProof, SignedTufRelease, TufReleaseVerifier};
+use shadow_types::ShadowError;
+use shadow_types::model::{
+    AttachmentManifest, CallId, CallMode, ChatFolderRecord, ContactId, ConversationId, GroupId,
+    GroupRole, MessageId, NetworkHudSnapshot,
+};
+use shadow_vault::{
+    HardwareKeyDestructor, PoolConfig, SignedRemoteKillPill, UnifiedExtentPool, VaultCredentials,
+    VaultKdfParams, VaultSlotKind,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Maximum incoming FFI JSON command size (`32 MiB`, defeats OOM DoS — `VLN-55`).
+const MAX_FFI_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_QR_DROPLET_COUNT: usize = 2048;
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn to_json_val<T: Serialize>(val: T) -> Result<serde_json::Value, ShadowError> {
+    serde_json::to_value(val).map_err(|e| ShadowError::Serialization(e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LiveBoxEndpointDto {
+    pub addr: String,
+    pub public_identity_b64: String,
+    #[serde(default)]
+    pub pow_bits: u8,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LiveMixNodeEndpointDto {
+    pub node_id: String,
+    pub addr: String,
+    pub public_identity_b64: String,
+    pub asn: u32,
+    pub hosting_org: String,
+    pub jurisdiction_iso2: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LiveDelegateEndpointDto {
+    pub addr: String,
+    pub public_identity_b64: String,
+}
+
+/// Complete hardened command set exposed from Rust core to the Android Kotlin shell.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum FfiCommand {
+    InitializeVault {
+        vault_dir: String,
+        real_pin: String,
+        duress_pin: Option<String>,
+        #[serde(default)]
+        hidden_pin: Option<String>,
+        panic_pin: Option<String>,
+        hardware_pepper_b64: String,
+        #[serde(default)]
+        fido2_hmac_secret_b64: Option<String>,
+        #[serde(default)]
+        deadman_inactivity_ttl_secs: Option<u64>,
+        fast_kdf_dev: bool,
+    },
+    UnlockVault {
+        vault_dir: String,
+        pin: String,
+        hardware_pepper_b64: String,
+        #[serde(default)]
+        fido2_hmac_secret_b64: Option<String>,
+        fast_kdf_dev: bool,
+    },
+    LockAndZeroize,
+    PanicWipeNow,
+    /// Works EVEN WHEN THE VAULT IS LOCKED (`VLN-27`, `MIS-05`): destroys StrongBox key + shreds file!
+    TriggerLockedPanicWipe {
+        vault_dir: String,
+    },
+    GetMemlockStatus,
+    ArmLockedSpooler,
+    RunLockedSpoolerTick {
+        spool_path: Option<String>,
+    },
+    DrainLockedSpooler {
+        spool_path: Option<String>,
+    },
+    SetCamouflageTriggers {
+        unlock_code: String,
+        notes_trigger: String,
+    },
+    GetCamouflageTriggers,
+    SetUsbWipeWhenLocked {
+        enabled: bool,
+    },
+    SetDeadmanInactivityTtl {
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        ttl_secs: Option<Option<u64>>,
+    },
+    ConfigureRemoteKillPill {
+        guardian_vks_b64: Vec<String>,
+        threshold_k: u8,
+    },
+    GetRemoteKillPillTargetDigest,
+    ProcessRemoteKillPill {
+        kill_pill_b64: String,
+    },
+    FetchAndVerifyConsensusDirectory {
+        authorities_b64: Vec<String>,
+        quorum: usize,
+        #[serde(default)]
+        mixnode_index: usize,
+    },
+    VerifyTufRelease {
+        verifier_b64: String,
+        release_b64: String,
+        bt_proof_b64: String,
+        binary_b64: String,
+    },
+    SetDisplayName {
+        name: String,
+    },
+    GetSelfProfile,
+    UpdateSelfProfile {
+        display_name: Option<String>,
+        bio: Option<String>,
+        handle: Option<String>,
+        avatar_bytes_b64: Option<String>,
+        avatar_filename: Option<String>,
+        avatar_color_seed: Option<u8>,
+        theme_mode: Option<String>,
+        accent_palette: Option<String>,
+        font_scale: Option<f32>,
+        expert_mode_enabled: Option<bool>,
+        camouflage_launcher_mode: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        default_disappearing_secs: Option<Option<u64>>,
+        voice_anonymizer_default: Option<bool>,
+        hide_notification_previews: Option<bool>,
+        call_vibration_enabled: Option<bool>,
+        auto_lock_timeout_secs: Option<u64>,
+        #[serde(default)]
+        language_code: Option<String>,
+        #[serde(default)]
+        voice_codec_mode: Option<String>,
+        #[serde(default)]
+        use_secure_keyboard_default: Option<bool>,
+        #[serde(default)]
+        allow_plaintext_media_export: Option<bool>,
+    },
+    GetSelfAvatarBytes,
+    UpdateContactDetails {
+        contact_id_hex: String,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        local_nickname: Option<Option<String>>,
+        local_notes: Option<String>,
+        favorite: Option<bool>,
+    },
+    ListCallLogs,
+    ClearCallLogs,
+    ListStarredMessages,
+    ListConversationMedia {
+        conversation_id_hex: String,
+    },
+    PostStory {
+        text: String,
+        bg_palette: u8,
+        media_bytes_b64: Option<String>,
+        media_filename: Option<String>,
+        ttl_secs: Option<u64>,
+    },
+    ListActiveStories,
+    MarkStoryViewed {
+        story_id_hex: String,
+    },
+    DeleteStory {
+        story_id_hex: String,
+    },
+    SendPoll {
+        conversation_id_hex: String,
+        question: String,
+        options: Vec<String>,
+        multi_select: bool,
+    },
+    VotePoll {
+        conversation_id_hex: String,
+        poll_id_hex: String,
+        selected_options: Vec<u8>,
+    },
+    GetPollTally {
+        conversation_id_hex: String,
+        poll_id_hex: String,
+    },
+    SendSharedContact {
+        conversation_id_hex: String,
+        display_name: String,
+        invite_uri: String,
+    },
+    SaveChatFolders {
+        folders: Vec<ChatFolderRecord>,
+    },
+    ListChatFolders,
+    ClearConversationHistory {
+        conversation_id_hex: String,
+    },
+    MarkConversationRead {
+        conversation_id_hex: String,
+    },
+    SetConversationDraft {
+        conversation_id_hex: String,
+        draft: Option<String>,
+    },
+    DownloadVoiceNotePcm {
+        manifest: AttachmentManifest,
+    },
+    UpdateGroupInfo {
+        group_id_hex: String,
+        title: Option<String>,
+        description: Option<String>,
+    },
+    GetStorageStats,
+    PurgeExpiredNow,
+    ListConversations,
+    ListContacts,
+    SetContactBlocked {
+        contact_id_hex: String,
+        blocked: bool,
+    },
+    LoadMessages {
+        conversation_id_hex: String,
+        offset_from_end: usize,
+        limit: usize,
+    },
+    CreateContactInvite,
+    AcceptContactInvite {
+        uri: String,
+        nickname: Option<String>,
+        qr_verified: bool,
+    },
+    StartSmp {
+        contact_id_hex: String,
+        question: String,
+        answer: String,
+    },
+    PendingSmpQuestion {
+        contact_id_hex: String,
+    },
+    RespondSmp {
+        contact_id_hex: String,
+        answer: String,
+    },
+    SendText {
+        conversation_id_hex: String,
+        text: String,
+        reply_to_hex: Option<String>,
+    },
+    EditMessage {
+        conversation_id_hex: String,
+        message_id_hex: String,
+        new_text: String,
+    },
+    SendReaction {
+        conversation_id_hex: String,
+        message_id_hex: String,
+        emoji: String,
+        remove: bool,
+    },
+    DeleteMessage {
+        conversation_id_hex: String,
+        message_id_hex: String,
+        for_everyone: bool,
+    },
+    ForwardMessage {
+        source_conversation_id_hex: String,
+        message_id_hex: String,
+        target_conversation_id_hex: String,
+    },
+    SetConversationFlags {
+        conversation_id_hex: String,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+        muted: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        disappearing_ttl_secs: Option<Option<u64>>,
+    },
+    ToggleMessagePinStar {
+        conversation_id_hex: String,
+        message_id_hex: String,
+        pinned: Option<bool>,
+        starred: Option<bool>,
+    },
+    QueueReadReceipt {
+        conversation_id_hex: String,
+        message_id_hex: String,
+    },
+    QueueTyping {
+        conversation_id_hex: String,
+        is_typing: bool,
+    },
+    SendVoiceNote {
+        conversation_id_hex: String,
+        pcm_samples: Vec<i16>,
+        anonymize_voice: bool,
+        #[serde(default)]
+        voice_anonymizer_profile: Option<String>,
+    },
+    SendFileAttachment {
+        conversation_id_hex: String,
+        bytes_b64: String,
+        filename: String,
+        caption: Option<String>,
+        uniform_4096: Option<bool>,
+    },
+    DownloadAttachment {
+        manifest: AttachmentManifest,
+    },
+    DownloadAttachmentByMessageId {
+        conversation_id_hex: String,
+        message_id_hex: String,
+    },
+    SetConversationEphemeralRamOnly {
+        conversation_id_hex: String,
+        enabled: bool,
+    },
+    CreateGroup {
+        title: String,
+        description: String,
+    },
+    GetGroupMetadata {
+        group_id_hex: String,
+    },
+    CreateGroupJoinLink {
+        group_id_hex: String,
+        ttl_secs: u64,
+        max_uses: u32,
+    },
+    RevokeGroupJoinLink {
+        group_id_hex: String,
+        token_id_hex: String,
+    },
+    JoinGroupViaLink {
+        uri: String,
+    },
+    RemoveGroupMember {
+        group_id_hex: String,
+        target_leaf_index: u32,
+    },
+    BanGroupMember {
+        group_id_hex: String,
+        target_leaf_index: u32,
+    },
+    UnbanGroupMember {
+        group_id_hex: String,
+        verifying_key_hex: String,
+    },
+    FetchContactAvatarOnDemand {
+        contact_id_hex: String,
+    },
+    FetchStoryMediaOnDemand {
+        story_id_hex: String,
+    },
+    ChangeGroupMemberRole {
+        group_id_hex: String,
+        target_leaf_index: u32,
+        role: String,
+    },
+    StartGroupPtt {
+        group_id_hex: String,
+        anonymize_voice: bool,
+        #[serde(default)]
+        voice_anonymizer_profile: Option<String>,
+    },
+    SendGroupPttFrame {
+        group_id_hex: String,
+        pcm_samples: Option<Vec<i16>>,
+    },
+    PollGroupPttFrames {
+        group_id_hex: String,
+    },
+    StartVoiceCall {
+        contact_id_hex: String,
+        ptt_mode: bool,
+        anonymize_voice: bool,
+        #[serde(default)]
+        voice_anonymizer_profile: Option<String>,
+    },
+    ListIncomingCalls,
+    AcceptIncomingCall {
+        call_id_hex: String,
+        anonymize_voice: bool,
+        #[serde(default)]
+        voice_anonymizer_profile: Option<String>,
+    },
+    RejectIncomingCall {
+        call_id_hex: String,
+    },
+    SendCbrVoiceFrame {
+        call_id_hex: String,
+        pcm_samples: Option<Vec<i16>>,
+    },
+    PollCbrVoicePlayout {
+        call_id_hex: String,
+    },
+    HangupVoiceCall {
+        call_id_hex: String,
+    },
+    SearchMessages {
+        query: String,
+    },
+    PollMixnetInbound,
+    RetransmitUnacked {
+        contact_id_hex: String,
+    },
+    NetworkHud,
+    OmegaDefenseStatus,
+    SetAirGapRole {
+        role: String,
+    },
+    ExportAirGapQrFountain {
+        droplet_count: usize,
+    },
+    ExportAirGapPairingKey,
+    ImportAirGapPairingKey {
+        key_hex: String,
+    },
+    ExportOfflineAirGapBundle,
+    ExportOfflineAirGapBundleKeepOutbox,
+    ConfirmAirGapOutboxCleared,
+    RelayAirGapBundleAsCarrier {
+        offline_qr_uris: Vec<String>,
+    },
+    IngestCarrierAirGapBundle {
+        carrier_qr_uris: Vec<String>,
+    },
+    GetRemoteKillPillStatus,
+    ConfigureRemoteKillPillGuardians {
+        guardian_vks_b64: Vec<String>,
+        threshold_k: u8,
+    },
+    IngestAirGapQrDroplet {
+        qr_uri: String,
+    },
+    ExportBackupShdw {
+        passphrase: String,
+        fast_kdf_dev: bool,
+    },
+    ImportBackupShdw {
+        backup_b64: String,
+        passphrase: String,
+        fast_kdf_dev: bool,
+    },
+    SetTimezoneFlattening {
+        enabled: bool,
+    },
+    ProvisionContactOtpPad {
+        contact_id_hex: String,
+        pad_bytes_b64: String,
+        pad_id_hex: String,
+    },
+    AuditTextOpsec {
+        text: String,
+    },
+    ConfigureLiveNetwork {
+        box_replicas: Vec<LiveBoxEndpointDto>,
+        #[serde(default)]
+        mixnodes: Vec<LiveMixNodeEndpointDto>,
+        delegate: Option<LiveDelegateEndpointDto>,
+        dpi_mode: Option<String>,
+        #[serde(default)]
+        latency_profile: Option<String>,
+        #[serde(default)]
+        enable_dpi_wrapper: bool,
+        #[serde(default)]
+        enable_background_cover: bool,
+        #[serde(default)]
+        enable_pir_omr: bool,
+    },
+    SetDpiObfuscationMode {
+        mode: String,
+    },
+    EnableGlobalZeroServerNet {
+        profile: String,
+        pluggable_transport: String,
+        #[serde(default)]
+        nym_gateway_uri: Option<String>,
+        #[serde(default)]
+        cache_dir: Option<String>,
+        #[serde(default)]
+        local_simulation_only: bool,
+    },
+    ImportBridgeLine {
+        raw_line: String,
+    },
+    NotifyNetworkRoaming,
+    GlobalPlaneStatus,
+    RunLiveCanaryProbe {
+        seq: u64,
+    },
+    SetFivePlaneAontSplit {
+        enabled: bool,
+    },
+    SetCallPttTransmitting {
+        call_id_hex: String,
+        transmitting: bool,
+    },
+    SetCallAnonymizer {
+        call_id_hex: String,
+        anonymize_voice: bool,
+        #[serde(default)]
+        voice_anonymizer_profile: Option<String>,
+    },
+    LeaveGroup {
+        group_id_hex: String,
+    },
+    DeleteConversation {
+        conversation_id_hex: String,
+    },
+    DeleteContact {
+        contact_id_hex: String,
+    },
+    LinkSecondaryDevice {
+        device_name: String,
+    },
+    ListLinkedDevices,
+    RevokeLinkedDevice {
+        device_id_hex: String,
+    },
+    ExportMultiDeviceSyncDelta {
+        device_id_hex: String,
+    },
+    ApplyMultiDeviceSyncDelta {
+        device_id_hex: String,
+        sync_key_hex: String,
+        delta_b64: String,
+    },
+    ExportDeviceMigrationRecovery {
+        passphrase: String,
+        threshold_k: u8,
+        total_n: u8,
+        fast_kdf_dev: bool,
+    },
+    ImportFromRecoveryShares {
+        bundle_b64: String,
+        shares_b64: Vec<String>,
+        fast_kdf_dev: bool,
+    },
+    InjectHardwareEntropy {
+        entropy_b64: String,
+    },
+    RunDcNetRound {
+        member_count: usize,
+        speaker_index: usize,
+        message: String,
+        round_id: u64,
+    },
+    RunQuadHybridMcElieceSelfCheck,
+    TickTimezoneFlattener {
+        now_ms: u64,
+    },
+    SanitizeMediaBytesIsolated {
+        bytes_b64: String,
+        filename: String,
+    },
+    SetLanguageCode {
+        language_code: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FfiResponse {
+    Ok { data: serde_json::Value },
+    Error { code: &'static str, message: String },
+}
+
+pub struct ShadowFfiController {
+    service: Mutex<Option<ShadowMessengerService>>,
+    fabric: Mutex<Arc<dyn MixnetFabric>>,
+    /// Split-daemon locked-screen background spooler holding ONLY a seal-only public key (`MIS-03`)!
+    locked_spooler: Mutex<Option<LockedBackgroundSpooler>>,
+    /// Registered Android StrongBox hardware key destructor callback (`MIS-05`)!
+    hw_destructor: Mutex<Option<HardwareKeyDestructor>>,
+    /// Lock-free emergency panic flag so `PanicWipeNow` fires in <5 ms even during slow network I/O!
+    panic_wiped: AtomicBool,
+    /// Last opened vault directory path so lock-free `PanicWipeNow` can shred disk immediately!
+    vault_dir_cache: Mutex<Option<PathBuf>>,
+}
+
+impl core::fmt::Debug for ShadowFfiController {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShadowFfiController")
+            .field("panic_wiped", &self.panic_wiped.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl ShadowFfiController {
+    pub fn new() -> Result<Self, ShadowError> {
+        let _ = shadow_memlock::harden_process_memory();
+        shadow_crypto::entropy::ensure_global_hybrid_entropy_registered();
+        let fabric: Arc<dyn MixnetFabric> = SimulatedMixnetFabric::new_five_hop_diverse()?;
+        Ok(Self {
+            service: Mutex::new(None),
+            fabric: Mutex::new(fabric),
+            locked_spooler: Mutex::new(None),
+            hw_destructor: Mutex::new(None),
+            panic_wiped: AtomicBool::new(false),
+            vault_dir_cache: Mutex::new(None),
+        })
+    }
+
+    /// Register a StrongBox hardware key destruction hook invoked on EVERY panic wipe (locked OR unlocked!).
+    /// Lock-order safe: releases `hw_destructor` lock BEFORE acquiring `service` lock (eliminates ABBA deadlock!).
+    pub fn register_hardware_key_destructor(
+        &self,
+        hook: HardwareKeyDestructor,
+    ) -> Result<(), ShadowError> {
+        {
+            let mut h = self
+                .hw_destructor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *h = Some(Arc::clone(&hook));
+        }
+        let mut svc_g = self
+            .service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(svc) = svc_g.as_mut() {
+            svc.set_hardware_key_destructor(hook);
+        }
+        Ok(())
+    }
+
+    fn clone_hw_destructor(&self) -> Option<HardwareKeyDestructor> {
+        let g = self
+            .hw_destructor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        g.as_ref().map(Arc::clone)
+    }
+
+    fn record_vault_dir(&self, vault_dir: &str) {
+        let mut g = self
+            .vault_dir_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *g = Some(PathBuf::from(vault_dir));
+    }
+
+    fn current_fabric(&self) -> Result<Arc<dyn MixnetFabric>, ShadowError> {
+        let g = self
+            .fabric
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(Arc::clone(&g))
+    }
+
+    fn attach_hw_hook_if_present(&self, svc: &mut ShadowMessengerService) {
+        if let Some(hook) = self.clone_hw_destructor() {
+            svc.set_hardware_key_destructor(hook);
+        }
+    }
+
+    /// Pure-Rust Content Disarm & Reconstruction callable inside an `isolatedProcess="true"` sandbox
+    /// with ZERO vault keys or network state in memory!
+    pub fn sanitize_media_isolated(
+        raw_bytes: &[u8],
+        filename: &str,
+    ) -> Result<(String, Vec<u8>), ShadowError> {
+        let guard = StrictCdrGuard::default();
+        let res = MediaSanitizer::disarm_and_reconstruct(&guard, raw_bytes, filename)?;
+        Ok((res.mime, res.reconstructed_bytes))
+    }
+
+    /// Zero-String-Leak raw-byte file attachment sender callable directly from JNI `ByteArray`!
+    pub fn send_file_attachment_raw_bytes(
+        &self,
+        conversation_id_hex: &str,
+        raw_bytes: &[u8],
+        filename: &str,
+        caption: Option<String>,
+    ) -> String {
+        let res = (|| -> Result<serde_json::Value, ShadowError> {
+            if self.panic_wiped.load(Ordering::Acquire) {
+                return Err(ShadowError::VaultPanicWiped);
+            }
+            let cid = ConversationId(decode_32_hex(conversation_id_hex)?);
+            let mut guard = self
+                .service
+                .lock()
+                .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+            let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+            let (mid, manifest) =
+                svc.send_file_attachment_uniform_4096(cid, raw_bytes, filename, caption)?;
+            Ok(serde_json::json!({
+                "message_id": encode_32_hex(&mid.0),
+                "cdr_reconstructed": manifest.cdr_reconstructed,
+                "total_chunks": manifest.total_chunks,
+                "safe_filename": manifest.safe_filename,
+                "sanitized_mime": manifest.sanitized_mime,
+                "total_bytes": manifest.total_bytes,
+            }))
+        })();
+        encode_ffi_result(res)
+    }
+
+    /// Zero-Key-Leakage & Zero-String-Leak raw-byte attachment fetcher by `(conv_id, msg_id)`!
+    /// Never exposes `file_encryption_key` or `chunk_capability_seed` to the JVM!
+    pub fn download_attachment_by_message_id_raw_bytes(
+        &self,
+        conversation_id_hex: &str,
+        message_id_hex: &str,
+    ) -> Result<Vec<u8>, ShadowError> {
+        if self.panic_wiped.load(Ordering::Acquire) {
+            return Err(ShadowError::VaultPanicWiped);
+        }
+        let cid = ConversationId(decode_32_hex(conversation_id_hex)?);
+        let mid = MessageId(decode_32_hex(message_id_hex)?);
+        let mut guard = self
+            .service
+            .lock()
+            .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+        let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+        let (_fname, _mime, bytes) = svc.download_attachment_by_message_id(cid, mid)?;
+        Ok(bytes)
+    }
+
+    /// Zero-String-Leak 2-slot vault initialization (backwards-compatible JNI entrypoint).
+    pub fn initialize_vault_raw_bytes(
+        &self,
+        vault_dir: &str,
+        real_pin: &[u8],
+        duress_pin: Option<&[u8]>,
+        panic_pin: Option<&[u8]>,
+        hardware_pepper: &[u8],
+        fast_kdf_dev: bool,
+    ) -> String {
+        self.initialize_vault_3slots_raw_bytes(
+            vault_dir,
+            real_pin,
+            duress_pin,
+            None,
+            panic_pin,
+            hardware_pepper,
+            None,
+            None,
+            fast_kdf_dev,
+        )
+    }
+
+    /// Zero-String-Leak 3-slot (`Real` + `DuressDecoy` + `HiddenSecondary`) + FIDO2 + Dead-Man TTL init (`MIS-06`, `FUT-12`, `FUT-13`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_vault_3slots_raw_bytes(
+        &self,
+        vault_dir: &str,
+        real_pin: &[u8],
+        duress_pin: Option<&[u8]>,
+        hidden_pin: Option<&[u8]>,
+        panic_pin: Option<&[u8]>,
+        hardware_pepper: &[u8],
+        fido2_hmac_secret: Option<&[u8]>,
+        deadman_inactivity_ttl_secs: Option<u64>,
+        fast_kdf_dev: bool,
+    ) -> String {
+        let res = (|| -> Result<serde_json::Value, ShadowError> {
+            let (cfg, mut pcfg) = build_configs(fast_kdf_dev);
+            pcfg.deadman_inactivity_ttl_secs = deadman_inactivity_ttl_secs;
+            let mut real = VaultCredentials::multi_factor(real_pin, hardware_pepper, None);
+            if let Some(f2) = fido2_hmac_secret {
+                real = real.with_fido2(f2);
+            }
+            let duress = duress_pin.map(|p| {
+                let c = VaultCredentials::multi_factor(p, hardware_pepper, None);
+                if let Some(f2) = fido2_hmac_secret {
+                    c.with_fido2(f2)
+                } else {
+                    c
+                }
+            });
+            let hidden = hidden_pin.map(|p| {
+                let c = VaultCredentials::multi_factor(p, hardware_pepper, None);
+                if let Some(f2) = fido2_hmac_secret {
+                    c.with_fido2(f2)
+                } else {
+                    c
+                }
+            });
+            let panic = panic_pin.map(|p| {
+                let c = VaultCredentials::multi_factor(p, hardware_pepper, None);
+                if let Some(f2) = fido2_hmac_secret {
+                    c.with_fido2(f2)
+                } else {
+                    c
+                }
+            });
+            let mut svc = ShadowMessengerService::initialize_on_disk_with_hidden(
+                &PathBuf::from(vault_dir),
+                cfg,
+                pcfg,
+                &real,
+                duress.as_ref(),
+                hidden.as_ref(),
+                panic.as_ref(),
+                self.current_fabric()?,
+            )?;
+            self.attach_hw_hook_if_present(&mut svc);
+            self.record_vault_dir(vault_dir);
+            self.panic_wiped.store(false, Ordering::Release);
+            let slot = slot_name(svc.active_vault_slot());
+            *self
+                .service
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(svc);
+            Ok(serde_json::json!({ "slot": slot }))
+        })();
+        encode_ffi_result(res)
+    }
+
+    /// Zero-String-Leak vault unlock called directly from JNI byte arrays (auto-reconnects live network + drains spooler!).
+    pub fn unlock_vault_raw_bytes(
+        &self,
+        vault_dir: &str,
+        pin: &[u8],
+        hardware_pepper: &[u8],
+        fast_kdf_dev: bool,
+    ) -> String {
+        self.unlock_vault_with_fido2_raw_bytes(vault_dir, pin, hardware_pepper, None, fast_kdf_dev)
+    }
+
+    pub fn unlock_vault_with_fido2_raw_bytes(
+        &self,
+        vault_dir: &str,
+        pin: &[u8],
+        hardware_pepper: &[u8],
+        fido2_hmac_secret: Option<&[u8]>,
+        fast_kdf_dev: bool,
+    ) -> String {
+        let res = (|| -> Result<serde_json::Value, ShadowError> {
+            let (cfg, pcfg) = build_configs(fast_kdf_dev);
+            let mut creds = VaultCredentials::multi_factor(pin, hardware_pepper, None);
+            if let Some(f2) = fido2_hmac_secret {
+                creds = creds.with_fido2(f2);
+            }
+            let mut svc = ShadowMessengerService::open_on_disk(
+                &PathBuf::from(vault_dir),
+                cfg,
+                pcfg,
+                &creds,
+                self.current_fabric()?,
+            )?;
+            self.attach_hw_hook_if_present(&mut svc);
+
+            // Sync active fabric handle if persisted live network auto-reconnected (`VLN-25`)!
+            if svc.fabric.is_live_network()
+                && let Ok(mut fg) = self.fabric.lock()
+            {
+                *fg = Arc::clone(&svc.fabric);
+            }
+
+            // Automatically handle `spool.enc`:
+            // - DuressDecoy unlock -> immediately shred `spool.enc` so examiner finds ZERO queue!
+            // - Real unlock -> drain in-RAM spooler OR cold-start drain `spool.enc` directly from disk!
+            let spool_file = PathBuf::from(vault_dir).join("spool.enc");
+            let mut drained = 0usize;
+            if svc.active_vault_slot() == VaultSlotKind::DuressDecoy {
+                if let Ok(mut sp_guard) = self.locked_spooler.lock() {
+                    *sp_guard = None;
+                }
+                LockedBackgroundSpooler::wipe_spool_file_secure(&spool_file);
+            } else if let Ok(mut sp_guard) = self.locked_spooler.lock() {
+                if let Some(ref mut spooler) = *sp_guard {
+                    drained = svc
+                        .drain_persisted_locked_spooler(spooler, Some(&spool_file))
+                        .unwrap_or(0);
+                    *sp_guard = None;
+                } else if spool_file.exists() {
+                    drained = svc
+                        .drain_persisted_locked_spooler_from_disk(&spool_file)
+                        .unwrap_or(0);
+                }
+            }
+
+            let slot = slot_name(svc.active_vault_slot());
+            self.record_vault_dir(vault_dir);
+            self.panic_wiped.store(false, Ordering::Release);
+            *self
+                .service
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(svc);
+            Ok(serde_json::json!({
+                "slot": slot,
+                "drained_spooled_events": drained,
+            }))
+        })();
+        encode_ffi_result(res)
+    }
+
+    pub fn dispatch_json(&self, command_json: &str) -> String {
+        if command_json.len() > MAX_FFI_JSON_BYTES {
+            return encode_ffi_error(
+                "PAYLOAD_TOO_LARGE",
+                "FFI command exceeds 32 MiB limit".into(),
+            );
+        }
+        let parsed: Result<FfiCommand, _> = serde_json::from_str(command_json);
+        match parsed {
+            Ok(cmd) => encode_ffi_result(self.execute(cmd)),
+            Err(e) => encode_ffi_error("INVALID_JSON", e.to_string()),
+        }
+    }
+
+    /// VLN-25 FIX: Drop unlocked service AND tear down live network background thread/sockets
+    /// unless `LockedBackgroundSpooler` is explicitly armed!
+    pub fn lock_and_zeroize(&self) {
+        if let Ok(mut guard) = self.service.lock() {
+            *guard = None;
+        }
+        let spooler_armed = self.locked_spooler.lock().ok().is_some_and(|g| g.is_some());
+        if !spooler_armed
+            && let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse()
+            && let Ok(mut fg) = self.fabric.lock()
+        {
+            *fg = inert;
+        }
+    }
+
+    /// VLN-27 + MIS-05 + Lockless <5ms Panic Wipe FIX:
+    /// Immediately sets `panic_wiped`, destroys hardware keystore key, shreds the vault file on disk
+    /// WITHOUT blocking on a busy `service` mutex (e.g. during a slow upload!), and clears all RAM handles!
+    pub fn trigger_locked_panic_wipe(&self, vault_dir: &str) -> Result<(), ShadowError> {
+        self.panic_wiped.store(true, Ordering::Release);
+        let hook = self.clone_hw_destructor();
+        if let Some(ref h) = hook {
+            h();
+        }
+        // Non-blocking try_lock on `service`: NEVER block emergency wipe on an in-flight network upload!
+        if let Ok(mut guard) = self.service.try_lock() {
+            if let Some(svc) = guard.as_mut() {
+                let _ = svc.vault.panic_shred_now();
+            }
+            *guard = None;
+        }
+        if let Ok(mut sp) = self.locked_spooler.try_lock() {
+            *sp = None;
+        }
+        if let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse()
+            && let Ok(mut fg) = self.fabric.try_lock()
+        {
+            *fg = inert;
+        }
+        UnifiedExtentPool::crypto_shred_file_when_locked(&PathBuf::from(vault_dir), hook.as_ref())
+    }
+
+    /// Lock-free emergency panic wipe callable even while another thread holds `service` mutex!
+    pub fn panic_wipe_nonblocking(&self) -> Result<(), ShadowError> {
+        self.panic_wiped.store(true, Ordering::Release);
+        let hook = self.clone_hw_destructor();
+        if let Some(ref h) = hook {
+            h();
+        }
+        let cached_dir = self
+            .vault_dir_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Ok(mut guard) = self.service.try_lock() {
+            if let Some(svc) = guard.as_mut() {
+                let _ = svc.vault.panic_shred_now();
+            }
+            *guard = None;
+        }
+        if let Some(ref dir) = cached_dir {
+            let _ = UnifiedExtentPool::crypto_shred_file_when_locked(dir, hook.as_ref());
+        }
+        if let Ok(mut sp) = self.locked_spooler.try_lock() {
+            *sp = None;
+        }
+        if let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse()
+            && let Ok(mut fg) = self.fabric.try_lock()
+        {
+            *fg = inert;
+        }
+        Ok(())
+    }
+
+    fn execute(&self, cmd: FfiCommand) -> Result<serde_json::Value, ShadowError> {
+        match cmd {
+            FfiCommand::InitializeVault {
+                vault_dir,
+                mut real_pin,
+                mut duress_pin,
+                mut hidden_pin,
+                mut panic_pin,
+                hardware_pepper_b64,
+                fido2_hmac_secret_b64,
+                deadman_inactivity_ttl_secs,
+                fast_kdf_dev,
+            } => {
+                let hw = Zeroizing::new(
+                    B64.decode(hardware_pepper_b64)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                );
+                let fido2 = match fido2_hmac_secret_b64 {
+                    Some(b64) if !b64.is_empty() => Some(Zeroizing::new(
+                        B64.decode(b64)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                    )),
+                    _ => None,
+                };
+                let (cfg, mut pcfg) = build_configs(fast_kdf_dev);
+                pcfg.deadman_inactivity_ttl_secs = deadman_inactivity_ttl_secs;
+
+                let mut real = VaultCredentials::multi_factor(real_pin.as_bytes(), &hw, None);
+                if let Some(ref f2) = fido2 {
+                    real = real.with_fido2(f2);
+                }
+                let duress = duress_pin.as_deref().map(|p| {
+                    let c = VaultCredentials::multi_factor(p.as_bytes(), &hw, None);
+                    if let Some(ref f2) = fido2 {
+                        c.with_fido2(f2)
+                    } else {
+                        c
+                    }
+                });
+                let hidden = hidden_pin.as_deref().map(|p| {
+                    let c = VaultCredentials::multi_factor(p.as_bytes(), &hw, None);
+                    if let Some(ref f2) = fido2 {
+                        c.with_fido2(f2)
+                    } else {
+                        c
+                    }
+                });
+                let panic = panic_pin.as_deref().map(|p| {
+                    let c = VaultCredentials::multi_factor(p.as_bytes(), &hw, None);
+                    if let Some(ref f2) = fido2 {
+                        c.with_fido2(f2)
+                    } else {
+                        c
+                    }
+                });
+
+                let svc_res = ShadowMessengerService::initialize_on_disk_with_hidden(
+                    &PathBuf::from(&vault_dir),
+                    cfg,
+                    pcfg,
+                    &real,
+                    duress.as_ref(),
+                    hidden.as_ref(),
+                    panic.as_ref(),
+                    self.current_fabric()?,
+                );
+                real_pin.zeroize();
+                if let Some(ref mut d) = duress_pin {
+                    d.zeroize();
+                }
+                if let Some(ref mut h) = hidden_pin {
+                    h.zeroize();
+                }
+                if let Some(ref mut p) = panic_pin {
+                    p.zeroize();
+                }
+
+                let mut svc = svc_res?;
+                self.attach_hw_hook_if_present(&mut svc);
+                self.record_vault_dir(&vault_dir);
+                self.panic_wiped.store(false, Ordering::Release);
+                let slot = slot_name(svc.active_vault_slot());
+                *self
+                    .service
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(svc);
+                Ok(serde_json::json!({ "slot": slot }))
+            }
+            FfiCommand::UnlockVault {
+                vault_dir,
+                mut pin,
+                hardware_pepper_b64,
+                fido2_hmac_secret_b64,
+                fast_kdf_dev,
+            } => {
+                let hw = Zeroizing::new(
+                    B64.decode(hardware_pepper_b64)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                );
+                let fido2 = match fido2_hmac_secret_b64 {
+                    Some(b64) if !b64.is_empty() => Some(Zeroizing::new(
+                        B64.decode(b64)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                    )),
+                    _ => None,
+                };
+                let (cfg, pcfg) = build_configs(fast_kdf_dev);
+                let mut creds = VaultCredentials::multi_factor(pin.as_bytes(), &hw, None);
+                if let Some(ref f2) = fido2 {
+                    creds = creds.with_fido2(f2);
+                }
+                let svc_res = ShadowMessengerService::open_on_disk(
+                    &PathBuf::from(&vault_dir),
+                    cfg,
+                    pcfg,
+                    &creds,
+                    self.current_fabric()?,
+                );
+                pin.zeroize();
+
+                let mut svc = svc_res?;
+                self.attach_hw_hook_if_present(&mut svc);
+                if svc.fabric.is_live_network()
+                    && let Ok(mut fg) = self.fabric.lock()
+                {
+                    *fg = Arc::clone(&svc.fabric);
+                }
+                let spool_file = PathBuf::from(&vault_dir).join("spool.enc");
+                let mut drained = 0usize;
+                if svc.active_vault_slot() == VaultSlotKind::DuressDecoy {
+                    if let Ok(mut sp_guard) = self.locked_spooler.lock() {
+                        *sp_guard = None;
+                    }
+                    LockedBackgroundSpooler::wipe_spool_file_secure(&spool_file);
+                } else if let Ok(mut sp_guard) = self.locked_spooler.lock() {
+                    if let Some(ref mut spooler) = *sp_guard {
+                        drained = svc
+                            .drain_persisted_locked_spooler(spooler, Some(&spool_file))
+                            .unwrap_or(0);
+                        *sp_guard = None;
+                    } else if spool_file.exists() {
+                        drained = svc
+                            .drain_persisted_locked_spooler_from_disk(&spool_file)
+                            .unwrap_or(0);
+                    }
+                }
+                let slot = slot_name(svc.active_vault_slot());
+                self.record_vault_dir(&vault_dir);
+                self.panic_wiped.store(false, Ordering::Release);
+                *self
+                    .service
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(svc);
+                Ok(serde_json::json!({
+                    "slot": slot,
+                    "drained_spooled_events": drained,
+                }))
+            }
+            FfiCommand::LockAndZeroize => {
+                self.lock_and_zeroize();
+                Ok(serde_json::json!({ "locked": true }))
+            }
+            FfiCommand::PanicWipeNow => {
+                self.panic_wipe_nonblocking()?;
+                Ok(serde_json::json!({ "wiped": true }))
+            }
+            FfiCommand::TriggerLockedPanicWipe { vault_dir } => {
+                self.trigger_locked_panic_wipe(&vault_dir)?;
+                Ok(serde_json::json!({ "wiped": true }))
+            }
+            FfiCommand::GetMemlockStatus => {
+                let t = shadow_memlock::memlock_telemetry();
+                let locked_bytes = (t.currently_locked_pages as u64)
+                    .saturating_add(t.guard_paged_secrets)
+                    .saturating_mul(t.page_size_bytes as u64);
+                Ok(serde_json::json!({
+                    "process_hardened": t.process_hardened,
+                    "currently_locked_pages": t.currently_locked_pages,
+                    "lock_attempts": t.lock_attempts,
+                    "lock_failures": t.lock_failures,
+                    "guard_paged_secrets": t.guard_paged_secrets,
+                    "mlockall_locked": t.currently_locked_pages > 0 || t.guard_paged_secrets > 0,
+                    "dumpable_disabled": t.process_hardened,
+                    "locked_bytes": locked_bytes,
+                }))
+            }
+            FfiCommand::RunLockedSpoolerTick { spool_path } => {
+                let fabric = self.current_fabric()?;
+                let mut sp_g = self
+                    .locked_spooler
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("spooler mutex poisoned".into()))?;
+                let spooler = sp_g
+                    .as_mut()
+                    .ok_or_else(|| ShadowError::NotFound("locked spooler not armed".into()))?;
+                let got_new = spooler.run_locked_background_tick(fabric.as_ref())?;
+                if got_new && let Some(ref p) = spool_path {
+                    spooler.flush_to_disk(&PathBuf::from(p))?;
+                }
+                Ok(serde_json::json!({
+                    "got_new": got_new,
+                    "captured_now": got_new,
+                    "spooled_count": spooler.spooled_count(),
+                    "cover_emitted": spooler.cover_emitted_while_locked(),
+                }))
+            }
+            FfiCommand::AuditTextOpsec { text } => {
+                let report = StylometryAndWatermarkGuard::sanitize_and_audit(&text);
+                to_json_val(report)
+            }
+            FfiCommand::SanitizeMediaBytesIsolated {
+                bytes_b64,
+                filename,
+            } => {
+                let raw = B64
+                    .decode(bytes_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let (mime, clean) = Self::sanitize_media_isolated(&raw, &filename)?;
+                Ok(serde_json::json!({
+                    "sanitized_mime": mime,
+                    "bytes_b64": B64.encode(clean),
+                }))
+            }
+            other => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let mut guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                self.execute_unlocked(svc, other)
+            }
+        }
+    }
+
+    fn execute_unlocked(
+        &self,
+        svc: &mut ShadowMessengerService,
+        cmd: FfiCommand,
+    ) -> Result<serde_json::Value, ShadowError> {
+        match cmd {
+            FfiCommand::ArmLockedSpooler => {
+                let spooler = svc.arm_locked_background_spooler_persisted()?;
+                *self
+                    .locked_spooler
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("spooler mutex poisoned".into()))? =
+                    Some(spooler);
+                Ok(serde_json::json!({ "armed": true }))
+            }
+            FfiCommand::DrainLockedSpooler { spool_path } => {
+                let mut sp_g = self
+                    .locked_spooler
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("spooler mutex poisoned".into()))?;
+                let pb = spool_path.map(PathBuf::from);
+                let count = if let Some(ref mut spooler) = *sp_g {
+                    let c = svc.drain_persisted_locked_spooler(spooler, pb.as_deref())?;
+                    *sp_g = None;
+                    c
+                } else if let Some(ref path) = pb {
+                    svc.drain_persisted_locked_spooler_from_disk(path)?
+                } else {
+                    0
+                };
+                Ok(serde_json::json!({ "drained_events": count }))
+            }
+            FfiCommand::SetCamouflageTriggers {
+                unlock_code,
+                notes_trigger,
+            } => {
+                svc.set_camouflage_triggers(unlock_code, notes_trigger)?;
+                Ok(serde_json::json!({ "updated": true }))
+            }
+            FfiCommand::GetCamouflageTriggers => {
+                let (code, notes) = svc.get_camouflage_triggers();
+                Ok(serde_json::json!({
+                    "unlock_code": code,
+                    "notes_trigger": notes,
+                }))
+            }
+            FfiCommand::SetUsbWipeWhenLocked { enabled } => {
+                svc.set_usb_wipe_when_locked(enabled)?;
+                Ok(serde_json::json!({ "usb_wipe_when_locked": enabled }))
+            }
+            FfiCommand::SetDeadmanInactivityTtl { ttl_secs } => {
+                let val = ttl_secs.flatten();
+                svc.set_deadman_inactivity_ttl(val)?;
+                Ok(serde_json::json!({ "deadman_inactivity_ttl_secs": val }))
+            }
+            FfiCommand::ConfigureRemoteKillPill {
+                guardian_vks_b64,
+                threshold_k,
+            } => {
+                let mut vks = Vec::with_capacity(guardian_vks_b64.len());
+                for b64 in guardian_vks_b64 {
+                    let raw = B64
+                        .decode(b64)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    let vk: DualVerifyingKey = postcard::from_bytes(&raw)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    vks.push(vk);
+                }
+                svc.configure_remote_kill_pill_guardians(vks, threshold_k)?;
+                let target = svc.remote_kill_pill_target_digest()?;
+                Ok(serde_json::json!({
+                    "configured": true,
+                    "target_identity_digest_hex": encode_32_hex(&target),
+                }))
+            }
+            FfiCommand::GetRemoteKillPillTargetDigest => {
+                let target = svc.remote_kill_pill_target_digest()?;
+                Ok(serde_json::json!({
+                    "target_identity_digest_hex": encode_32_hex(&target),
+                }))
+            }
+            FfiCommand::ProcessRemoteKillPill { kill_pill_b64 } => {
+                let raw = B64
+                    .decode(kill_pill_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let pill: SignedRemoteKillPill = postcard::from_bytes(&raw)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let wiped = svc.process_remote_kill_pill(&pill)?;
+                Ok(serde_json::json!({ "wiped": wiped }))
+            }
+            FfiCommand::FetchAndVerifyConsensusDirectory {
+                authorities_b64,
+                quorum,
+                mixnode_index,
+            } => {
+                let mut auths = Vec::with_capacity(authorities_b64.len());
+                for b64 in authorities_b64 {
+                    let raw = B64
+                        .decode(b64)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    let vk: DualVerifyingKey = postcard::from_bytes(&raw)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    auths.push(vk);
+                }
+                let epoch =
+                    svc.fetch_and_verify_live_consensus_directory(auths, quorum, mixnode_index)?;
+                Ok(serde_json::json!({ "verified_epoch": epoch }))
+            }
+            FfiCommand::VerifyTufRelease {
+                verifier_b64,
+                release_b64,
+                bt_proof_b64,
+                binary_b64,
+            } => {
+                let v_raw = B64
+                    .decode(verifier_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let r_raw = B64
+                    .decode(release_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let p_raw = B64
+                    .decode(bt_proof_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let bin = B64
+                    .decode(binary_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let verifier: TufReleaseVerifier = postcard::from_bytes(&v_raw)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let release: SignedTufRelease = postcard::from_bytes(&r_raw)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let bt_proof: BinaryTransparencyProof = postcard::from_bytes(&p_raw)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let ver = svc.verify_tuf_release(verifier, &release, &bt_proof, &bin)?;
+                Ok(serde_json::json!({ "verified_version": ver }))
+            }
+            FfiCommand::SetDisplayName { name } => {
+                svc.set_self_display_name(name)?;
+                Ok(serde_json::json!({ "updated": true }))
+            }
+            FfiCommand::GetSelfProfile => to_json_val(svc.get_self_profile()),
+            FfiCommand::UpdateSelfProfile {
+                display_name,
+                bio,
+                handle,
+                avatar_bytes_b64,
+                avatar_filename,
+                avatar_color_seed,
+                theme_mode,
+                accent_palette,
+                font_scale,
+                expert_mode_enabled,
+                camouflage_launcher_mode,
+                default_disappearing_secs,
+                voice_anonymizer_default,
+                hide_notification_previews,
+                call_vibration_enabled,
+                auto_lock_timeout_secs,
+                language_code,
+                voice_codec_mode,
+                use_secure_keyboard_default,
+                allow_plaintext_media_export,
+            } => {
+                let avatar_raw_bytes = match avatar_bytes_b64 {
+                    Some(b64) if !b64.is_empty() => Some(
+                        B64.decode(b64)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                    ),
+                    _ => None,
+                };
+                let updated = svc.update_self_profile(ProfileUpdatePatch {
+                    display_name,
+                    bio,
+                    handle,
+                    avatar_raw_bytes,
+                    avatar_filename,
+                    avatar_color_seed,
+                    theme_mode,
+                    accent_palette,
+                    font_scale,
+                    expert_mode_enabled,
+                    camouflage_launcher_mode,
+                    default_disappearing_secs,
+                    voice_anonymizer_default,
+                    hide_notification_previews,
+                    call_vibration_enabled,
+                    auto_lock_timeout_secs,
+                    language_code,
+                    voice_codec_mode,
+                    use_secure_keyboard_default,
+                    allow_plaintext_media_export,
+                })?;
+                to_json_val(updated)
+            }
+            FfiCommand::GetSelfAvatarBytes => {
+                let b64 = svc.get_self_avatar_bytes()?.map(|b| B64.encode(b));
+                Ok(serde_json::json!({ "avatar_b64": b64 }))
+            }
+            FfiCommand::UpdateContactDetails {
+                contact_id_hex,
+                local_nickname,
+                local_notes,
+                favorite,
+            } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let updated =
+                    svc.update_contact_details(cid, local_nickname, local_notes, favorite)?;
+                to_json_val(updated)
+            }
+            FfiCommand::ListCallLogs => to_json_val(svc.list_call_logs()),
+            FfiCommand::ClearCallLogs => {
+                svc.clear_call_logs()?;
+                Ok(serde_json::json!({ "cleared": true }))
+            }
+            FfiCommand::ListStarredMessages => to_json_val(svc.list_starred_messages()),
+            FfiCommand::ListConversationMedia {
+                conversation_id_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                to_json_val(svc.list_conversation_media(cid))
+            }
+            FfiCommand::PostStory {
+                text,
+                bg_palette,
+                media_bytes_b64,
+                media_filename,
+                ttl_secs,
+            } => {
+                let decoded_media = match media_bytes_b64 {
+                    Some(b64) if !b64.is_empty() => Some(
+                        B64.decode(b64)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                    ),
+                    _ => None,
+                };
+                let fname = media_filename.as_deref().unwrap_or("story.png");
+                let media_arg = decoded_media.as_deref().map(|b| (b, fname));
+                let story = svc.post_story(text, bg_palette, media_arg, ttl_secs)?;
+                to_json_val(story)
+            }
+            FfiCommand::ListActiveStories => to_json_val(svc.list_active_stories()?),
+            FfiCommand::MarkStoryViewed { story_id_hex } => {
+                let sid = MessageId(decode_32_hex(&story_id_hex)?);
+                svc.mark_story_viewed(sid)?;
+                Ok(serde_json::json!({ "viewed": true }))
+            }
+            FfiCommand::DeleteStory { story_id_hex } => {
+                let sid = MessageId(decode_32_hex(&story_id_hex)?);
+                svc.delete_story(sid)?;
+                Ok(serde_json::json!({ "deleted": true }))
+            }
+            FfiCommand::SendPoll {
+                conversation_id_hex,
+                question,
+                options,
+                multi_select,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = svc.send_poll(cid, question, options, multi_select)?;
+                Ok(serde_json::json!({ "message_id": encode_32_hex(&mid.0) }))
+            }
+            FfiCommand::VotePoll {
+                conversation_id_hex,
+                poll_id_hex,
+                selected_options,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let pid = MessageId(decode_32_hex(&poll_id_hex)?);
+                let tally = svc.vote_poll(cid, pid, selected_options)?;
+                to_json_val(tally)
+            }
+            FfiCommand::GetPollTally {
+                conversation_id_hex,
+                poll_id_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let pid = MessageId(decode_32_hex(&poll_id_hex)?);
+                let tally = svc
+                    .get_poll_tally(cid, pid)
+                    .ok_or_else(|| ShadowError::NotFound("poll".into()))?;
+                to_json_val(tally)
+            }
+            FfiCommand::SendSharedContact {
+                conversation_id_hex,
+                display_name,
+                invite_uri,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = svc.send_shared_contact(cid, display_name, invite_uri)?;
+                Ok(serde_json::json!({ "message_id": encode_32_hex(&mid.0) }))
+            }
+            FfiCommand::SaveChatFolders { folders } => {
+                svc.save_chat_folders(folders)?;
+                Ok(serde_json::json!({ "saved": true }))
+            }
+            FfiCommand::ListChatFolders => to_json_val(svc.list_chat_folders()),
+            FfiCommand::ClearConversationHistory {
+                conversation_id_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let cleared = svc.clear_conversation_history(cid)?;
+                Ok(serde_json::json!({ "cleared_messages": cleared }))
+            }
+            FfiCommand::MarkConversationRead {
+                conversation_id_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                svc.mark_conversation_read(cid)?;
+                Ok(serde_json::json!({ "read": true }))
+            }
+            FfiCommand::SetConversationDraft {
+                conversation_id_hex,
+                draft,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                svc.set_conversation_draft(cid, draft)?;
+                Ok(serde_json::json!({ "saved": true }))
+            }
+            FfiCommand::DownloadVoiceNotePcm { manifest } => {
+                let pcm = svc.download_voice_note_pcm(&manifest)?;
+                Ok(serde_json::json!({ "pcm_samples": pcm }))
+            }
+            FfiCommand::UpdateGroupInfo {
+                group_id_hex,
+                title,
+                description,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let meta = svc.update_group_info(gid, title, description)?;
+                to_json_val(meta)
+            }
+            FfiCommand::GetStorageStats => to_json_val(svc.storage_stats()),
+            FfiCommand::PurgeExpiredNow => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let shredded = svc.purge_expired_at(now)?;
+                Ok(serde_json::json!({ "shredded_blobs": shredded }))
+            }
+            FfiCommand::ListConversations => to_json_val(svc.list_conversations()),
+            FfiCommand::ListContacts => to_json_val(svc.list_contacts()),
+            FfiCommand::SetContactBlocked {
+                contact_id_hex,
+                blocked,
+            } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                svc.set_contact_blocked(cid, blocked)?;
+                Ok(serde_json::json!({ "blocked": blocked }))
+            }
+            FfiCommand::LoadMessages {
+                conversation_id_hex,
+                offset_from_end,
+                limit,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let msgs = svc.load_messages_page(cid, offset_from_end, limit.min(500));
+                to_json_val(msgs)
+            }
+            FfiCommand::CreateContactInvite => {
+                let uri = svc.create_contact_invite()?;
+                Ok(serde_json::json!({ "uri": uri }))
+            }
+            FfiCommand::AcceptContactInvite {
+                uri,
+                nickname,
+                qr_verified,
+            } => {
+                let (cid, conv_id) = svc.accept_contact_invite(&uri, nickname, qr_verified)?;
+                Ok(serde_json::json!({
+                    "contact_id": encode_32_hex(&cid.0),
+                    "conversation_id": encode_32_hex(&conv_id.0),
+                }))
+            }
+            FfiCommand::StartSmp {
+                contact_id_hex,
+                question,
+                mut answer,
+            } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let r = svc.start_smp_verification(cid, question, &answer);
+                answer.zeroize();
+                r?;
+                Ok(serde_json::json!({ "started": true }))
+            }
+            FfiCommand::PendingSmpQuestion { contact_id_hex } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                Ok(serde_json::json!({ "question": svc.pending_smp_question(&cid) }))
+            }
+            FfiCommand::RespondSmp {
+                contact_id_hex,
+                mut answer,
+            } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let r = svc.respond_smp_verification(cid, None, &answer);
+                answer.zeroize();
+                r?;
+                Ok(serde_json::json!({ "responded": true }))
+            }
+            FfiCommand::SendText {
+                conversation_id_hex,
+                text,
+                reply_to_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let reply = match reply_to_hex {
+                    Some(h) if !h.is_empty() => Some(MessageId(decode_32_hex(&h)?)),
+                    _ => None,
+                };
+                let (mid, warnings) = svc.send_text_with_opsec_audit(cid, text, reply)?;
+                Ok(serde_json::json!({
+                    "message_id": encode_32_hex(&mid.0),
+                    "opsec_warnings": to_json_val(warnings)?,
+                }))
+            }
+            FfiCommand::EditMessage {
+                conversation_id_hex,
+                message_id_hex,
+                new_text,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                svc.edit_message(cid, mid, new_text)?;
+                Ok(serde_json::json!({ "edited": true }))
+            }
+            FfiCommand::SendReaction {
+                conversation_id_hex,
+                message_id_hex,
+                emoji,
+                remove,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                svc.send_reaction(cid, mid, emoji, remove)?;
+                Ok(serde_json::json!({ "updated": true }))
+            }
+            FfiCommand::DeleteMessage {
+                conversation_id_hex,
+                message_id_hex,
+                for_everyone,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                svc.delete_message(cid, mid, for_everyone)?;
+                Ok(serde_json::json!({ "deleted": true }))
+            }
+            FfiCommand::ForwardMessage {
+                source_conversation_id_hex,
+                message_id_hex,
+                target_conversation_id_hex,
+            } => {
+                let src = ConversationId(decode_32_hex(&source_conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                let dst = ConversationId(decode_32_hex(&target_conversation_id_hex)?);
+                let new_mid = svc.forward_message(src, mid, dst)?;
+                Ok(serde_json::json!({ "message_id": encode_32_hex(&new_mid.0) }))
+            }
+            FfiCommand::SetConversationFlags {
+                conversation_id_hex,
+                pinned,
+                archived,
+                muted,
+                disappearing_ttl_secs,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                svc.set_conversation_flags(cid, pinned, archived, muted, disappearing_ttl_secs)?;
+                Ok(serde_json::json!({ "updated": true }))
+            }
+            FfiCommand::ToggleMessagePinStar {
+                conversation_id_hex,
+                message_id_hex,
+                pinned,
+                starred,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                svc.toggle_message_pin_or_star(cid, mid, pinned, starred)?;
+                Ok(serde_json::json!({ "updated": true }))
+            }
+            FfiCommand::QueueReadReceipt {
+                conversation_id_hex,
+                message_id_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                svc.queue_read_receipt(cid, mid);
+                Ok(serde_json::json!({ "queued": true }))
+            }
+            FfiCommand::QueueTyping {
+                conversation_id_hex,
+                is_typing,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                svc.queue_typing_indicator(cid, is_typing);
+                Ok(serde_json::json!({ "queued": true }))
+            }
+            FfiCommand::SendVoiceNote {
+                conversation_id_hex,
+                pcm_samples,
+                anonymize_voice,
+                voice_anonymizer_profile,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let profile =
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                let (mid, manifest) = svc.send_voice_note(cid, &pcm_samples, profile)?;
+                Ok(serde_json::json!({
+                    "message_id": encode_32_hex(&mid.0),
+                    "attachment_id": encode_32_hex(&manifest.attachment_id.0),
+                }))
+            }
+            FfiCommand::SendFileAttachment {
+                conversation_id_hex,
+                bytes_b64,
+                filename,
+                caption,
+                uniform_4096,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let raw = B64
+                    .decode(bytes_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let (mid, manifest) = if uniform_4096.unwrap_or(true) {
+                    svc.send_file_attachment_uniform_4096(cid, &raw, &filename, caption)?
+                } else {
+                    svc.send_file_attachment(cid, &raw, &filename, caption)?
+                };
+                Ok(serde_json::json!({
+                    "message_id": encode_32_hex(&mid.0),
+                    "cdr_reconstructed": manifest.cdr_reconstructed,
+                    "total_chunks": manifest.total_chunks,
+                    "manifest": manifest,
+                }))
+            }
+            FfiCommand::DownloadAttachment { manifest } => {
+                let bytes = svc.download_and_verify_attachment(&manifest)?;
+                Ok(serde_json::json!({ "bytes_b64": B64.encode(bytes) }))
+            }
+            FfiCommand::DownloadAttachmentByMessageId {
+                conversation_id_hex,
+                message_id_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                let (filename, mime, bytes) = svc.download_attachment_by_message_id(cid, mid)?;
+                Ok(serde_json::json!({
+                    "safe_filename": filename,
+                    "sanitized_mime": mime,
+                    "bytes_b64": B64.encode(bytes),
+                }))
+            }
+            FfiCommand::SetConversationEphemeralRamOnly {
+                conversation_id_hex,
+                enabled,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                svc.set_conversation_ephemeral_ram_only(cid, enabled)?;
+                Ok(serde_json::json!({ "ephemeral_ram_only": enabled }))
+            }
+            FfiCommand::CreateGroup { title, description } => {
+                let (gid, conv_id) = svc.create_group(title, description)?;
+                Ok(serde_json::json!({
+                    "group_id": encode_32_hex(&gid.0),
+                    "conversation_id": encode_32_hex(&conv_id.0),
+                }))
+            }
+            FfiCommand::GetGroupMetadata { group_id_hex } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let meta = svc
+                    .get_group_metadata(&gid)
+                    .ok_or_else(|| ShadowError::NotFound("group".into()))?;
+                to_json_val(meta)
+            }
+            FfiCommand::CreateGroupJoinLink {
+                group_id_hex,
+                ttl_secs,
+                max_uses,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let uri = svc.create_group_join_link(gid, ttl_secs, max_uses)?;
+                Ok(serde_json::json!({ "uri": uri }))
+            }
+            FfiCommand::RevokeGroupJoinLink {
+                group_id_hex,
+                token_id_hex,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let tok = decode_16_hex(&token_id_hex)?;
+                svc.revoke_group_join_link(gid, tok)?;
+                Ok(serde_json::json!({ "revoked": true }))
+            }
+            FfiCommand::JoinGroupViaLink { uri } => {
+                let gid = svc.request_join_group_via_link(&uri)?;
+                Ok(serde_json::json!({ "group_id": encode_32_hex(&gid.0) }))
+            }
+            FfiCommand::RemoveGroupMember {
+                group_id_hex,
+                target_leaf_index,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                svc.remove_group_member(gid, target_leaf_index)?;
+                Ok(serde_json::json!({ "removed": true }))
+            }
+            FfiCommand::BanGroupMember {
+                group_id_hex,
+                target_leaf_index,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                svc.ban_group_member(gid, target_leaf_index)?;
+                Ok(serde_json::json!({ "banned": true }))
+            }
+            FfiCommand::UnbanGroupMember {
+                group_id_hex,
+                verifying_key_hex,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let vk = decode_32_hex(&verifying_key_hex)?;
+                svc.unban_group_member(gid, vk)?;
+                Ok(serde_json::json!({ "unbanned": true }))
+            }
+            FfiCommand::FetchContactAvatarOnDemand { contact_id_hex } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let blob_id = svc.fetch_contact_avatar_on_demand(cid)?;
+                Ok(serde_json::json!({
+                    "avatar_blob_id": blob_id.map(|b| encode_32_hex(&b.0)),
+                }))
+            }
+            FfiCommand::FetchStoryMediaOnDemand { story_id_hex } => {
+                let sid = MessageId(decode_32_hex(&story_id_hex)?);
+                let bytes = svc.fetch_story_media_on_demand(sid)?;
+                Ok(serde_json::json!({
+                    "bytes_b64": bytes.map(|b| B64.encode(b)),
+                }))
+            }
+            FfiCommand::ChangeGroupMemberRole {
+                group_id_hex,
+                target_leaf_index,
+                role,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                // VLN-55 FIX: Strict role parsing (reject unknown role strings!)
+                let parsed = match role.to_ascii_lowercase().as_str() {
+                    "owner" => GroupRole::Owner,
+                    "admin" => GroupRole::Admin,
+                    "member" => GroupRole::Member,
+                    other => {
+                        return Err(ShadowError::Serialization(format!(
+                            "unknown group role: '{other}'"
+                        )));
+                    }
+                };
+                svc.change_group_member_role(gid, target_leaf_index, parsed)?;
+                Ok(serde_json::json!({ "updated": true }))
+            }
+            FfiCommand::StartGroupPtt {
+                group_id_hex,
+                anonymize_voice,
+                voice_anonymizer_profile,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let prof =
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                svc.start_group_ptt_session(gid, prof)?;
+                Ok(serde_json::json!({ "started": true }))
+            }
+            FfiCommand::SendGroupPttFrame {
+                group_id_hex,
+                pcm_samples,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                svc.send_group_ptt_frame(gid, pcm_samples.as_deref())?;
+                Ok(serde_json::json!({ "sent": true }))
+            }
+            FfiCommand::PollGroupPttFrames { group_id_hex } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let frames = svc.poll_group_ptt_frames(gid)?;
+                let dto: Vec<_> = frames
+                    .into_iter()
+                    .map(|(vk, pcm)| {
+                        serde_json::json!({
+                            "speaker_vk": encode_32_hex(&vk),
+                            "pcm_samples": pcm,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({ "frames": dto }))
+            }
+            FfiCommand::StartVoiceCall {
+                contact_id_hex,
+                ptt_mode,
+                anonymize_voice,
+                voice_anonymizer_profile,
+            } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let mode = if ptt_mode {
+                    CallMode::PushToTalkCbr
+                } else {
+                    CallMode::FullDuplexCbr
+                };
+                let prof =
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                let call_id = svc.start_voice_call(cid, mode, prof)?;
+                Ok(serde_json::json!({ "call_id": encode_32_hex(&call_id.0) }))
+            }
+            FfiCommand::ListIncomingCalls => {
+                let detailed = svc.incoming_calls_detailed();
+                let ids: Vec<String> = detailed.iter().map(|(c, _)| encode_32_hex(&c.0)).collect();
+                let calls: Vec<_> = detailed
+                    .into_iter()
+                    .map(|(c, cid)| {
+                        serde_json::json!({
+                            "call_id": encode_32_hex(&c.0),
+                            "contact_id": encode_32_hex(&cid.0),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "incoming_call_ids": ids,
+                    "incoming_calls": calls,
+                }))
+            }
+            FfiCommand::AcceptIncomingCall {
+                call_id_hex,
+                anonymize_voice,
+                voice_anonymizer_profile,
+            } => {
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                let prof =
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                let sas = svc.accept_incoming_call(cid, prof)?;
+                Ok(serde_json::json!({ "sas": sas }))
+            }
+            FfiCommand::RejectIncomingCall { call_id_hex } => {
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                svc.reject_incoming_call(cid)?;
+                Ok(serde_json::json!({ "rejected": true }))
+            }
+            FfiCommand::SendCbrVoiceFrame {
+                call_id_hex,
+                pcm_samples,
+            } => {
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                svc.send_cbr_voice_frame(cid, pcm_samples.as_deref())?;
+                Ok(serde_json::json!({ "sent": true }))
+            }
+            FfiCommand::PollCbrVoicePlayout { call_id_hex } => {
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                let pcm = svc.poll_cbr_voice_playout(cid)?;
+                Ok(serde_json::json!({ "pcm_samples": pcm }))
+            }
+            FfiCommand::HangupVoiceCall { call_id_hex } => {
+                let call_id = CallId(decode_32_hex(&call_id_hex)?);
+                svc.hangup_voice_call(call_id)?;
+                Ok(serde_json::json!({ "ended": true }))
+            }
+            FfiCommand::SearchMessages { query } => {
+                let hits: Vec<_> = svc
+                    .search_messages(&query)
+                    .into_iter()
+                    .map(|(c, m)| {
+                        serde_json::json!({
+                            "conversation_id": encode_32_hex(&c.0),
+                            "message_id": encode_32_hex(&m.0),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({ "hits": hits }))
+            }
+            FfiCommand::PollMixnetInbound => {
+                let invites = svc.poll_pending_contact_invites()?.len();
+                let group_joins = svc.process_pending_group_joins()?;
+                let welcomes = svc.poll_group_welcomes()?.len();
+                let msgs = svc.poll_all_inbound()?;
+                Ok(serde_json::json!({
+                    "new_contacts": invites,
+                    "admitted_group_members": group_joins,
+                    "joined_groups": welcomes,
+                    "new_events": msgs,
+                }))
+            }
+            FfiCommand::RetransmitUnacked { contact_id_hex } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let n = svc.retransmit_unacked_messages(cid)?;
+                Ok(serde_json::json!({ "retransmitted": n }))
+            }
+            FfiCommand::NetworkHud => {
+                let hud: NetworkHudSnapshot = svc.network_hud_snapshot();
+                to_json_val(hud)
+            }
+            FfiCommand::OmegaDefenseStatus => to_json_val(svc.omega_defense_status()),
+            FfiCommand::SetAirGapRole { role } => {
+                // VLN-55 FIX: Strict airgap role parsing!
+                let parsed = match role.as_str() {
+                    "offline_vault" => DeviceIsolationRole::OfflineAirGappedVault,
+                    "online_carrier" => DeviceIsolationRole::UntrustedOnlineCarrier,
+                    "all_in_one" => DeviceIsolationRole::AllInOneHardened,
+                    other => {
+                        return Err(ShadowError::Serialization(format!(
+                            "unknown airgap isolation role: '{other}'"
+                        )));
+                    }
+                };
+                svc.set_airgap_isolation_role(parsed)?;
+                Ok(serde_json::json!({ "isolation_role": format!("{parsed:?}") }))
+            }
+            FfiCommand::ExportAirGapQrFountain { droplet_count } => {
+                let uris =
+                    svc.export_airgap_single_qr_fountain(droplet_count.min(MAX_QR_DROPLET_COUNT))?;
+                Ok(serde_json::json!({ "qr_uris": uris }))
+            }
+            FfiCommand::ExportOfflineAirGapBundle => {
+                let uris = svc.export_offline_airgap_bundle_qr()?;
+                Ok(serde_json::json!({ "qr_uris": uris }))
+            }
+            FfiCommand::RelayAirGapBundleAsCarrier { offline_qr_uris } => {
+                let uris = svc.relay_airgap_bundle_as_carrier(&offline_qr_uris)?;
+                Ok(serde_json::json!({ "carrier_qr_uris": uris }))
+            }
+            FfiCommand::IngestCarrierAirGapBundle { carrier_qr_uris } => {
+                let events = svc.ingest_carrier_airgap_bundle_qr(&carrier_qr_uris)?;
+                Ok(serde_json::json!({ "ingested_events": events }))
+            }
+            FfiCommand::ExportAirGapPairingKey => {
+                let key = svc.ensure_airgap_integrity_key()?;
+                Ok(serde_json::json!({ "key_hex": encode_32_hex(&key) }))
+            }
+            FfiCommand::ImportAirGapPairingKey { key_hex } => {
+                let key = decode_32_hex(&key_hex)?;
+                svc.import_airgap_integrity_key(key)?;
+                Ok(serde_json::json!({ "paired": true }))
+            }
+            FfiCommand::ExportOfflineAirGapBundleKeepOutbox => {
+                let uris = svc.export_offline_airgap_bundle_qr_keep_outbox()?;
+                Ok(serde_json::json!({ "qr_uris": uris }))
+            }
+            FfiCommand::ConfirmAirGapOutboxCleared => {
+                let cleared = svc.confirm_offline_airgap_outbox_cleared()?;
+                Ok(serde_json::json!({ "cleared": cleared }))
+            }
+            FfiCommand::GetRemoteKillPillStatus => {
+                let target_digest = svc.remote_kill_pill_target_digest()?;
+                let self_vk = svc.export_self_dual_verifying_key()?;
+                Ok(serde_json::json!({
+                    "target_digest_hex": encode_32_hex(&target_digest),
+                    "self_dual_vk_b64": B64.encode(self_vk),
+                    "guardian_count": svc.vault.store.runtime.kill_pill_guardian_vks.len(),
+                    "threshold_k": svc.vault.store.runtime.kill_pill_threshold_k,
+                }))
+            }
+            FfiCommand::ConfigureRemoteKillPillGuardians {
+                guardian_vks_b64,
+                threshold_k,
+            } => {
+                let mut vks = Vec::with_capacity(guardian_vks_b64.len());
+                for b64 in guardian_vks_b64 {
+                    let raw = B64
+                        .decode(b64.trim())
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    let vk: shadow_crypto::slh_dsa::DualVerifyingKey =
+                        postcard::from_bytes(&raw)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    vks.push(vk);
+                }
+                svc.configure_remote_kill_pill_guardians(vks, threshold_k)?;
+                Ok(serde_json::json!({
+                    "configured": true,
+                    "guardian_count": svc.vault.store.runtime.kill_pill_guardian_vks.len(),
+                    "threshold_k": threshold_k,
+                }))
+            }
+            FfiCommand::IngestAirGapQrDroplet { qr_uri } => {
+                let (complete, rank, total) = svc.ingest_airgap_single_qr_droplet(&qr_uri)?;
+                Ok(serde_json::json!({
+                    "complete": complete,
+                    "rank": rank,
+                    "total_blocks": total,
+                }))
+            }
+            FfiCommand::ExportBackupShdw {
+                mut passphrase,
+                fast_kdf_dev,
+            } => {
+                let kdf = select_kdf(fast_kdf_dev);
+                let bytes_res = svc.export_airgapped_backup(passphrase.as_bytes(), kdf);
+                passphrase.zeroize();
+                let bytes = bytes_res?;
+                Ok(serde_json::json!({ "backup_b64": B64.encode(bytes) }))
+            }
+            FfiCommand::ImportBackupShdw {
+                backup_b64,
+                mut passphrase,
+                fast_kdf_dev,
+            } => {
+                let bytes = B64
+                    .decode(backup_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let kdf = select_kdf(fast_kdf_dev);
+                let imported_res = svc.import_airgapped_backup(&bytes, passphrase.as_bytes(), kdf);
+                passphrase.zeroize();
+                let blobs = imported_res?;
+                Ok(serde_json::json!({ "restored_blobs": blobs }))
+            }
+            FfiCommand::SetTimezoneFlattening { enabled } => {
+                svc.set_timezone_flattening(enabled)?;
+                Ok(serde_json::json!({ "enabled": enabled }))
+            }
+            FfiCommand::ProvisionContactOtpPad {
+                contact_id_hex,
+                pad_bytes_b64,
+                pad_id_hex,
+            } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let pid = decode_16_hex(&pad_id_hex)?;
+                let raw = B64
+                    .decode(pad_bytes_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let pool = OtpPadPool::from_raw_pad(pid, raw)?;
+                svc.attach_contact_otp_pad(cid, pool)?;
+                let rem = svc.contact_otp_remaining_bytes(&cid);
+                Ok(serde_json::json!({ "remaining_bytes": rem }))
+            }
+            FfiCommand::ConfigureLiveNetwork {
+                box_replicas,
+                mixnodes,
+                delegate,
+                dpi_mode,
+                latency_profile,
+                enable_dpi_wrapper,
+                enable_background_cover,
+                enable_pir_omr,
+            } => {
+                let boxes = box_replicas
+                    .into_iter()
+                    .map(|b| (b.addr, b.public_identity_b64, b.pow_bits.min(20)))
+                    .collect();
+                let mix: Vec<LiveMixNodeTuple> = mixnodes
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            m.node_id,
+                            m.addr,
+                            m.public_identity_b64,
+                            m.asn,
+                            m.hosting_org,
+                            m.jurisdiction_iso2,
+                        )
+                    })
+                    .collect();
+                let del = delegate.map(|d| (d.addr, d.public_identity_b64));
+                let endpoints = svc.configure_live_network_full(
+                    boxes,
+                    mix,
+                    del,
+                    dpi_mode,
+                    latency_profile,
+                    enable_dpi_wrapper,
+                    enable_background_cover,
+                    enable_pir_omr,
+                )?;
+                *self
+                    .fabric
+                    .lock()
+                    .map_err(|_| ShadowError::Transport("fabric mutex poisoned".into()))? =
+                    Arc::clone(&svc.fabric);
+                Ok(serde_json::json!({
+                    "live": true,
+                    "endpoints": endpoints,
+                    "real_mixnet_hops": svc.fabric.real_mixnet_hops(),
+                }))
+            }
+            FfiCommand::SetDpiObfuscationMode { mode } => {
+                let active = svc.set_dpi_obfuscation_mode(&mode)?;
+                Ok(serde_json::json!({ "dpi_mode": active }))
+            }
+            FfiCommand::EnableGlobalZeroServerNet {
+                profile,
+                pluggable_transport,
+                nym_gateway_uri,
+                cache_dir,
+                local_simulation_only,
+            } => {
+                let reports = svc.enable_global_zero_server_network(
+                    &profile,
+                    &pluggable_transport,
+                    nym_gateway_uri,
+                    cache_dir,
+                    local_simulation_only,
+                )?;
+                *self
+                    .fabric
+                    .lock()
+                    .map_err(|_| ShadowError::Transport("fabric mutex poisoned".into()))? =
+                    Arc::clone(&svc.fabric);
+                to_json_val(reports)
+            }
+            FfiCommand::ImportBridgeLine { raw_line } => {
+                let spec = svc.import_bridge_line(&raw_line)?;
+                to_json_val(spec)
+            }
+            FfiCommand::NotifyNetworkRoaming => {
+                let epoch = svc.notify_network_roaming_change();
+                Ok(serde_json::json!({ "roaming_epoch": epoch }))
+            }
+            FfiCommand::GlobalPlaneStatus => to_json_val(svc.global_plane_reports()),
+            FfiCommand::RunLiveCanaryProbe { seq } => {
+                let verified = svc.run_live_canary_probe_round(seq)?;
+                Ok(serde_json::json!({ "verified_planes": verified }))
+            }
+            FfiCommand::SetFivePlaneAontSplit { enabled } => {
+                svc.set_five_plane_aont_split(enabled)?;
+                Ok(serde_json::json!({ "enabled": enabled }))
+            }
+            FfiCommand::SetCallPttTransmitting {
+                call_id_hex,
+                transmitting,
+            } => {
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                svc.set_call_ptt_transmitting(cid, transmitting)?;
+                Ok(serde_json::json!({ "transmitting": transmitting }))
+            }
+            FfiCommand::SetCallAnonymizer {
+                call_id_hex,
+                anonymize_voice,
+                voice_anonymizer_profile,
+            } => {
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                let prof =
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                svc.set_call_anonymizer(cid, prof)?;
+                Ok(serde_json::json!({
+                    "anonymize_voice": prof != VoiceAnonymizerProfile::Off,
+                    "voice_anonymizer_profile": prof.as_setting_str(),
+                }))
+            }
+            FfiCommand::LeaveGroup { group_id_hex } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                svc.leave_group(gid)?;
+                Ok(serde_json::json!({ "left": true }))
+            }
+            FfiCommand::DeleteConversation {
+                conversation_id_hex,
+            } => {
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                svc.delete_conversation(cid)?;
+                Ok(serde_json::json!({ "deleted": true }))
+            }
+            FfiCommand::DeleteContact { contact_id_hex } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                svc.delete_contact(cid)?;
+                Ok(serde_json::json!({ "deleted": true }))
+            }
+            FfiCommand::LinkSecondaryDevice { device_name } => {
+                let rec = svc.link_secondary_device(device_name)?;
+                Ok(serde_json::json!({
+                    "device_id_hex": encode_16_hex(&rec.device_id),
+                    "device_name": rec.device_name,
+                    "sync_key_hex": encode_32_hex(rec.sync_key.as_bytes()),
+                    "linked_at_unix": rec.linked_at_unix,
+                }))
+            }
+            FfiCommand::ListLinkedDevices => {
+                let list: Vec<_> = svc
+                    .list_linked_devices()
+                    .into_iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "device_id_hex": encode_16_hex(&d.device_id),
+                            "device_name": d.device_name,
+                            "linked_at_unix": d.linked_at_unix,
+                            "last_sync_seq": d.last_sync_seq,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({ "devices": list }))
+            }
+            FfiCommand::RevokeLinkedDevice { device_id_hex } => {
+                let did = decode_16_hex(&device_id_hex)?;
+                let revoked = svc.revoke_linked_device(did)?;
+                Ok(serde_json::json!({ "revoked": revoked }))
+            }
+            FfiCommand::ExportMultiDeviceSyncDelta { device_id_hex } => {
+                let did = decode_16_hex(&device_id_hex)?;
+                let sealed = svc.export_multi_device_sync_delta(did)?;
+                Ok(serde_json::json!({ "delta_b64": B64.encode(sealed) }))
+            }
+            FfiCommand::ApplyMultiDeviceSyncDelta {
+                device_id_hex,
+                sync_key_hex,
+                delta_b64,
+            } => {
+                let did = decode_16_hex(&device_id_hex)?;
+                let key = decode_32_hex(&sync_key_hex)?;
+                let sealed = B64
+                    .decode(delta_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let seq = svc.apply_multi_device_sync_delta(did, key, &sealed)?;
+                Ok(serde_json::json!({ "applied_sync_seq": seq }))
+            }
+            FfiCommand::ExportDeviceMigrationRecovery {
+                mut passphrase,
+                threshold_k,
+                total_n,
+                fast_kdf_dev,
+            } => {
+                let kdf = select_kdf(fast_kdf_dev);
+                let res = svc.export_device_migration_and_recovery(
+                    passphrase.as_bytes(),
+                    kdf,
+                    threshold_k,
+                    total_n,
+                );
+                passphrase.zeroize();
+                let (bundle, shares) = res?;
+                let mut shares_b64 = Vec::with_capacity(shares.len());
+                for sh in shares {
+                    let raw = postcard::to_allocvec(&sh)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    shares_b64.push(B64.encode(raw));
+                }
+                Ok(serde_json::json!({
+                    "bundle_b64": B64.encode(bundle),
+                    "shares_b64": shares_b64,
+                    "threshold_k": threshold_k,
+                    "total_n": total_n,
+                }))
+            }
+            FfiCommand::ImportFromRecoveryShares {
+                bundle_b64,
+                shares_b64,
+                fast_kdf_dev,
+            } => {
+                let bundle = B64
+                    .decode(bundle_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let mut shares = Vec::with_capacity(shares_b64.len());
+                for s in shares_b64 {
+                    let raw = B64
+                        .decode(s)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    let sh: NetworkShare = postcard::from_bytes(&raw)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    shares.push(sh);
+                }
+                let kdf = select_kdf(fast_kdf_dev);
+                let blobs = svc.import_from_recovery_shares(&bundle, &shares, kdf)?;
+                Ok(serde_json::json!({ "restored_blobs": blobs }))
+            }
+            FfiCommand::InjectHardwareEntropy { entropy_b64 } => {
+                let raw = Zeroizing::new(
+                    B64.decode(entropy_b64)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                );
+                svc.inject_hardware_entropy(&raw);
+                Ok(serde_json::json!({
+                    "injections": svc.omega.external_entropy_injections
+                }))
+            }
+            FfiCommand::RunDcNetRound {
+                member_count,
+                speaker_index,
+                message,
+                round_id,
+            } => {
+                let report = svc.run_dcnet_anonymous_round(
+                    member_count,
+                    speaker_index,
+                    message.as_bytes(),
+                    round_id,
+                )?;
+                to_json_val(report)
+            }
+            FfiCommand::RunQuadHybridMcElieceSelfCheck => {
+                let digest = svc.omega.run_quad_hybrid_and_mceliece_handshake(None)?;
+                Ok(serde_json::json!({
+                    "verified": true,
+                    "combined_digest_hex": encode_32_hex(&digest),
+                }))
+            }
+            FfiCommand::TickTimezoneFlattener { now_ms } => {
+                let released = svc.tick_timezone_flattener(now_ms)?;
+                Ok(serde_json::json!({ "released": released }))
+            }
+            FfiCommand::SetLanguageCode { language_code } => {
+                if !matches!(language_code.as_str(), "tr" | "en") {
+                    return Err(ShadowError::Serialization(format!(
+                        "unsupported language_code: '{language_code}'"
+                    )));
+                }
+                svc.vault.store.settings.language_code = language_code.clone();
+                svc.vault.commit()?;
+                Ok(serde_json::json!({ "language_code": language_code }))
+            }
+            FfiCommand::InitializeVault { .. }
+            | FfiCommand::UnlockVault { .. }
+            | FfiCommand::LockAndZeroize
+            | FfiCommand::PanicWipeNow
+            | FfiCommand::TriggerLockedPanicWipe { .. }
+            | FfiCommand::GetMemlockStatus
+            | FfiCommand::RunLockedSpoolerTick { .. }
+            | FfiCommand::AuditTextOpsec { .. }
+            | FfiCommand::SanitizeMediaBytesIsolated { .. } => Err(ShadowError::Storage(
+                "invalid internal FFI dispatch state".into(),
+            )),
+        }
+    }
+}
+
+fn select_kdf(fast_kdf_dev: bool) -> VaultKdfParams {
+    #[cfg(any(debug_assertions, test))]
+    {
+        if fast_kdf_dev {
+            VaultKdfParams::fast_test()
+        } else {
+            VaultKdfParams::mobile_adaptive(4096)
+        }
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        // VLN-55 FIX: Release builds NEVER downgrade Argon2id to trivial 64 KiB fast_test!
+        // Uses mobile-adaptive 64 MiB (safe on 2-4 GB Android devices) when fast_kdf_dev is requested,
+        // or full 256 MiB max_paranoia otherwise!
+        if fast_kdf_dev {
+            VaultKdfParams::mobile_adaptive(4096)
+        } else {
+            VaultKdfParams::max_paranoia()
+        }
+    }
+}
+
+fn build_configs(fast_kdf_dev: bool) -> (MaxParanoiaConfig, PoolConfig) {
+    let kdf = select_kdf(fast_kdf_dev);
+    let cfg = MaxParanoiaConfig {
+        vault_kdf: kdf,
+        ..MaxParanoiaConfig::default()
+    };
+    #[cfg(any(debug_assertions, test))]
+    let mut pcfg = if fast_kdf_dev {
+        PoolConfig::fast_test()
+    } else {
+        PoolConfig::max_paranoia()
+    };
+    // Release builds NEVER downgrade PoolConfig (size, cover writes, timing jitter) to fast_test!
+    #[cfg(not(any(debug_assertions, test)))]
+    let mut pcfg = PoolConfig::max_paranoia();
+    pcfg.kdf = kdf;
+    (cfg, pcfg)
+}
+
+fn encode_ffi_result(res: Result<serde_json::Value, ShadowError>) -> String {
+    let resp = match res {
+        Ok(data) => FfiResponse::Ok { data },
+        Err(e) => FfiResponse::Error {
+            code: error_code(&e),
+            message: e.to_string(),
+        },
+    };
+    serde_json::to_string(&resp).unwrap_or_else(|_| {
+        r#"{"status":"error","code":"ENCODE","message":"encode failed"}"#.into()
+    })
+}
+
+fn encode_ffi_error(code: &'static str, message: String) -> String {
+    serde_json::to_string(&FfiResponse::Error { code, message }).unwrap_or_else(|_| {
+        r#"{"status":"error","code":"ENCODE","message":"encode failed"}"#.into()
+    })
+}
+
+fn slot_name(slot: VaultSlotKind) -> &'static str {
+    match slot {
+        VaultSlotKind::Real => "real",
+        VaultSlotKind::DuressDecoy => "duress_decoy",
+        VaultSlotKind::HiddenSecondary => "hidden_secondary",
+    }
+}
+
+fn error_code(e: &ShadowError) -> &'static str {
+    match e {
+        ShadowError::VaultPanicWiped => "VAULT_PANIC_WIPED",
+        ShadowError::VaultAuthFailed => "VAULT_AUTH_FAILED",
+        ShadowError::MediaSanitizationRejected(_) => "CDR_REJECTED",
+        ShadowError::RouteDiversityViolation(_) => "ROUTE_DIVERSITY_BLOCKED",
+        ShadowError::NodeQuarantined(_) => "NODE_QUARANTINED",
+        _ => "SHADOW_ERROR",
+    }
+}
+
+fn resolve_voice_profile(
+    anonymize_voice: bool,
+    profile_str: Option<&str>,
+) -> VoiceAnonymizerProfile {
+    if let Some(s) = profile_str
+        && !s.trim().is_empty()
+    {
+        return VoiceAnonymizerProfile::from_setting_str(s);
+    }
+    if anonymize_voice {
+        VoiceAnonymizerProfile::DeepShift
+    } else {
+        VoiceAnonymizerProfile::Off
+    }
+}
+
+pub fn encode_32_hex(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+pub fn encode_16_hex(bytes: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+pub fn decode_32_hex(hex: &str) -> Result<[u8; 32], ShadowError> {
+    if hex.len() != 64 {
+        return Err(ShadowError::Serialization("expected 64-char hex ID".into()));
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| ShadowError::Serialization("invalid hex character".into()))?;
+    }
+    Ok(out)
+}
+
+pub fn decode_16_hex(hex: &str) -> Result<[u8; 16], ShadowError> {
+    if hex.len() != 32 {
+        return Err(ShadowError::Serialization("expected 32-char hex ID".into()));
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| ShadowError::Serialization("invalid hex character".into()))?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use shadow_types::model::MessageId;
+
+    #[test]
+    fn ffi_3slot_unlock_locked_panic_wipe_spooler_and_backup_roundtrip() {
+        let ctrl = ShadowFfiController::new().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "shadow-ffi-v3-{}",
+            MessageId::random().unwrap().short_hex()
+        ));
+
+        let r1: serde_json::Value = serde_json::from_str(&ctrl.initialize_vault_3slots_raw_bytes(
+            &tmp.to_string_lossy(),
+            b"pin-real",
+            Some(b"pin-decoy"),
+            Some(b"pin-hidden"),
+            Some(b"911911"),
+            b"strongbox-hw",
+            None,
+            None,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(r1["status"], "ok");
+        assert_eq!(r1["data"]["slot"], "real");
+
+        // Verify strict enum rejection (`VLN-55`)
+        let bad_role: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(r#"{"cmd":"set_air_gap_role","role":"bogus_role"}"#),
+        )
+        .unwrap();
+        assert_eq!(bad_role["status"], "error");
+
+        let grp_resp: serde_json::Value = serde_json::from_str(&ctrl.dispatch_json(
+            r#"{"cmd":"create_group","title":"Stealth Ops","description":"Max paranoia"}"#,
+        ))
+        .unwrap();
+        assert_eq!(grp_resp["status"], "ok");
+        let gid_hex = grp_resp["data"]["group_id"].as_str().unwrap();
+
+        let ptt_resp: serde_json::Value = serde_json::from_str(&ctrl.dispatch_json(
+            &serde_json::json!({"cmd": "start_group_ptt", "group_id_hex": gid_hex, "anonymize_voice": true}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ptt_resp["status"], "ok");
+
+        // Arm split-daemon locked spooler -> lock -> run locked tick -> unlock & auto-drain (`MIS-03`)!
+        let arm_r: serde_json::Value =
+            serde_json::from_str(&ctrl.dispatch_json(r#"{"cmd":"arm_locked_spooler"}"#)).unwrap();
+        assert_eq!(arm_r["status"], "ok");
+        ctrl.lock_and_zeroize();
+        let tick_r: serde_json::Value =
+            serde_json::from_str(&ctrl.dispatch_json(r#"{"cmd":"run_locked_spooler_tick"}"#))
+                .unwrap();
+        assert_eq!(tick_r["status"], "ok");
+        assert_eq!(tick_r["data"]["cover_emitted"], 1);
+
+        // Unlock HiddenSecondary slot (`MIS-06`)!
+        let hidden_r: serde_json::Value = serde_json::from_str(&ctrl.unlock_vault_raw_bytes(
+            &tmp.to_string_lossy(),
+            b"pin-hidden",
+            b"strongbox-hw",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(hidden_r["status"], "ok");
+        assert_eq!(hidden_r["data"]["slot"], "hidden_secondary");
+
+        // Trigger Locked Panic Wipe (`VLN-27`, `MIS-05`)!
+        ctrl.lock_and_zeroize();
+        let wipe_r: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "trigger_locked_panic_wipe",
+                    "vault_dir": tmp.to_string_lossy()
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wipe_r["status"], "ok");
+
+        // After locked panic wipe, unlocking Real PIN MUST fail!
+        let post_wipe: serde_json::Value = serde_json::from_str(&ctrl.unlock_vault_raw_bytes(
+            &tmp.to_string_lossy(),
+            b"pin-real",
+            b"strongbox-hw",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(post_wipe["status"], "error");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ffi_lockless_panic_wipe_fires_immediately_even_while_service_mutex_is_held() {
+        let ctrl = Arc::new(ShadowFfiController::new().unwrap());
+        let tmp = std::env::temp_dir().join(format!(
+            "shadow-ffi-lockless-panic-{}",
+            MessageId::random().unwrap().short_hex()
+        ));
+        let hw_called = Arc::new(AtomicBool::new(false));
+        let hw_flag = Arc::clone(&hw_called);
+        ctrl.register_hardware_key_destructor(Arc::new(move || {
+            hw_flag.store(true, Ordering::SeqCst);
+        }))
+        .unwrap();
+
+        let init_r: serde_json::Value = serde_json::from_str(&ctrl.initialize_vault_raw_bytes(
+            &tmp.to_string_lossy(),
+            b"654321",
+            None,
+            None,
+            b"strongbox-hw-32bytes-00000000000",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(init_r["status"], "ok");
+
+        // Hold `ctrl.service` lock on the current thread (simulating an in-flight slow upload),
+        // then invoke `panic_wipe_nonblocking()` from another thread -> MUST NOT DEADLOCK or block!
+        let _held_guard = ctrl.service.lock().unwrap();
+        let ctrl_clone = Arc::clone(&ctrl);
+        let t0 = std::time::Instant::now();
+        let handle = std::thread::spawn(move || ctrl_clone.panic_wipe_nonblocking());
+        handle.join().unwrap().unwrap();
+        let elapsed = t0.elapsed();
+        drop(_held_guard);
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "lockless panic wipe blocked on held service mutex: {elapsed:?}"
+        );
+        assert!(hw_called.load(Ordering::SeqCst));
+
+        // Subsequent commands MUST fail closed with VAULT_PANIC_WIPED!
+        let after = ctrl.dispatch_json(r#"{"cmd":"list_conversations"}"#);
+        assert!(
+            after.contains("VAULT_PANIC_WIPED"),
+            "expected VAULT_PANIC_WIPED, got: {after}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

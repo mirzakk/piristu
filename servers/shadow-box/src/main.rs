@@ -1,0 +1,192 @@
+#![forbid(unsafe_code)]
+
+//! `shadow-box` binary entrypoint (zero-log, mlock-hardened, encrypted-persistence,
+//! per-peer-DPI, `SIGTERM`-graceful `PQ-Noise` TCP replica daemon, `VLN-17`/`VLN-48`/`VLN-50` FIXED).
+
+use shadow_box::{
+    BlindedSlotStore, BoxReplicaPeer, DEFAULT_MAX_TOTAL_SLOTS, spawn_shadow_box_listener_with_obfs,
+};
+use shadow_transport::adapters::{PqNoiseEndpointIdentity, PqNoisePublicIdentity};
+use shadow_transport::obfuscation::{build_obfuscator_for_mode, parse_dpi_mode_strict};
+use shadow_types::SecretBytes;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--healthcheck-tcp") {
+        let addr = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("127.0.0.1:9443");
+        let ok = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    let _ = shadow_memlock::harden_process_memory();
+
+    let print_pub_only = args.iter().any(|a| a == "--print-public-id");
+
+    let max_slots = std::env::var("SHADOW_BOX_MAX_SLOTS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_TOTAL_SLOTS);
+    let min_pow = std::env::var("SHADOW_BOX_MIN_POW_BITS")
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(10);
+    let data_dir = std::env::var("SHADOW_BOX_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let identity = match std::env::var("SHADOW_BOX_KEY_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(path) => PqNoiseEndpointIdentity::load_or_generate(&PathBuf::from(path)),
+        None => PqNoiseEndpointIdentity::generate(),
+    };
+    let identity = match identity {
+        Ok(id) => Arc::new(id),
+        Err(e) => {
+            eprintln!("shadow-box fatal identity init: {e}");
+            std::process::exit(1);
+        }
+    };
+    let pub_id = identity.public_identity();
+    if let Ok(pub_out) = std::env::var("SHADOW_BOX_PUB_OUT")
+        && !pub_out.trim().is_empty()
+        && let Err(e) = identity.write_public_id_file(&PathBuf::from(pub_out))
+    {
+        eprintln!("shadow-box warn write pub id file: {e}");
+    }
+    if let Ok(b64) = pub_id.to_b64() {
+        println!("SHADOW_BOX_PUBLIC_ID={b64}");
+        if print_pub_only {
+            return;
+        }
+    }
+
+    let storage_key = SecretBytes::from_array(
+        identity.derive_storage_encryption_key("SHADOW-BOX-DISK-STORAGE-KEY-V2"),
+    );
+    let store = BlindedSlotStore::with_limits_persistence_and_key(
+        max_slots,
+        min_pow,
+        data_dir,
+        Some(storage_key),
+    );
+
+    let dpi_mode = match std::env::var("SHADOW_BOX_DPI_MODE") {
+        Ok(s) if !s.trim().is_empty() => match parse_dpi_mode_strict(&s) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("shadow-box invalid SHADOW_BOX_DPI_MODE: {e}");
+                std::process::exit(1);
+            }
+        },
+        _ => None,
+    };
+
+    let dpi_obfs = dpi_mode.map(|mode| {
+        let obfs_key = pub_id.derive_dpi_key("SHADOW-BOX-DPI-KEY-V2");
+        build_obfuscator_for_mode(mode, obfs_key)
+    });
+
+    // Peer replica links for 2-Server XOR-PIR synchronization (`addr|pub_b64,...`).
+    // Each peer derives its OWN DPI key from `peer_pub` (`VLN-17` FIXED)!
+    let peers_env_opt = std::env::var("SHADOW_BOX_PEERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SHADOW_BOX_REPLICA_PEERS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(peers_env) = peers_env_opt {
+        for entry in peers_env.split(',').filter(|s| !s.trim().is_empty()) {
+            if let Some((addr, b64)) = entry.split_once('|')
+                && let Ok(peer_pub) = PqNoisePublicIdentity::from_b64(b64)
+            {
+                let peer_obfs = dpi_mode.map(|mode| {
+                    let k = peer_pub.derive_dpi_key("SHADOW-BOX-DPI-KEY-V2");
+                    build_obfuscator_for_mode(mode, k)
+                });
+                store
+                    .add_replica_peer(BoxReplicaPeer {
+                        addr: addr.trim().to_string(),
+                        public_identity: peer_pub,
+                        obfuscator: peer_obfs,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    // Periodic silent TTL purge + encrypted disk persistence flush task
+    let purge_store = Arc::clone(&store);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let _ = purge_store.purge_expired().await;
+            let _ = purge_store.flush_to_disk().await;
+        }
+    });
+
+    if std::env::var("SHADOW_BOX_LISTEN").as_deref() == Ok("1") {
+        let bind_addr =
+            std::env::var("SHADOW_BOX_BIND").unwrap_or_else(|_| "127.0.0.1:9443".into());
+        match spawn_shadow_box_listener_with_obfs(
+            &bind_addr,
+            identity,
+            Arc::clone(&store),
+            dpi_obfs,
+        )
+        .await
+        {
+            Ok((addr, handle)) => {
+                println!(
+                    "shadow-box PQ-Noise replica listening on {addr} (max_slots={max_slots}, min_pow={min_pow})"
+                );
+                wait_shutdown_signal().await;
+                handle.abort();
+                let _ = store.flush_to_disk().await;
+            }
+            Err(e) => {
+                eprintln!("shadow-box fatal bind error: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!(
+            "shadow-box PQ-Noise blinded replica ready (set SHADOW_BOX_LISTEN=1 SHADOW_BOX_BIND=127.0.0.1:9443 to serve)."
+        );
+    }
+}
