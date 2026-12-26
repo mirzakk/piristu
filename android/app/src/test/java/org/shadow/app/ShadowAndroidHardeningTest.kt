@@ -8,6 +8,7 @@ import org.junit.Test
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.security.CamouflageMode
+import org.shadow.app.ui.CurrentShadowLang
 
 class ShadowAndroidHardeningTest {
     @Test
@@ -43,8 +44,19 @@ class ShadowAndroidHardeningTest {
     @Test
     fun camouflageModesDefineAllThreeAliases() {
         assertEquals(3, CamouflageMode.entries.size)
-        assertEquals("Piristu", CamouflageMode.SHADOW.label)
-        assertEquals("Hesap Makinesi", CamouflageMode.CALCULATOR.label)
-        assertEquals("Notlar", CamouflageMode.NOTES.label)
+        val prev = CurrentShadowLang
+        try {
+            CurrentShadowLang = "tr"
+            assertEquals("Piristu", CamouflageMode.SHADOW.label)
+            assertEquals("Hesap Makinesi", CamouflageMode.CALCULATOR.label)
+            assertEquals("Notlar", CamouflageMode.NOTES.label)
+
+            CurrentShadowLang = "en"
+            assertEquals("Piristu", CamouflageMode.SHADOW.label)
+            assertEquals("Calculator", CamouflageMode.CALCULATOR.label)
+            assertEquals("Notes", CamouflageMode.NOTES.label)
+        } finally {
+            CurrentShadowLang = prev
+        }
     }
 }
