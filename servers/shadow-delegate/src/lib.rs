@@ -124,6 +124,18 @@ impl DpPrivacyAccountant {
     }
 }
 
+/// Sample a **data-independent** memoryless exponential (Poisson) cover interval (`Exp(base_interval_ms)`).
+/// Sensitivity `Delta = 0` (depends on ZERO client activity, costing `0.0` differential privacy budget)
+/// so DP budget exhaustion NEVER collapses cover timing into a conspicuous rigid constant square wave!
+pub fn sample_data_independent_poisson_ms(base_interval_ms: u64) -> Result<u64, ShadowError> {
+    let base = (base_interval_ms.clamp(100, 60_000)) as f64;
+    let mut rnd = [0u8; 8];
+    fill_hybrid_random(&mut rnd)?;
+    let u = ((u64::from_be_bytes(rnd) >> 11) as f64 + 1.0) / ((1u64 << 53) as f64);
+    let delay_ms = (-(u.ln()) * base).clamp(100.0, 60_000.0);
+    Ok(delay_ms as u64)
+}
+
 /// Sample zero-mean discrete Laplace noise `Lap(0, sensitivity / epsilon)` using hybrid CSPRNG
 /// for `(epsilon, delta)` Differential Privacy cover-rate jitter!
 pub fn sample_dp_laplace_interval_ms(
@@ -716,8 +728,13 @@ impl ObliviousDelegateEngine {
                     .dp_accountant
                     .allocate_step_epsilon(epsilon);
                 if effective_eps <= 0.0 {
-                    // Fail-closed: DP privacy budget exhausted for current window -> emit fixed base interval!
-                    return DelegateResponse::DpIntervalMs(base_interval_ms.clamp(100, 60_000));
+                    // Fail-closed: DP privacy budget exhausted for current window -> emit a
+                    // zero-sensitivity data-independent memoryless Poisson draw (NEVER a flat constant
+                    // unjittered tick that leaks budget exhaustion to network observers!).
+                    return match sample_data_independent_poisson_ms(base_interval_ms) {
+                        Ok(ms) => DelegateResponse::DpIntervalMs(ms),
+                        Err(e) => DelegateResponse::Error(e.to_string()),
+                    };
                 }
                 match sample_dp_laplace_interval_ms(base_interval_ms, 500.0, effective_eps) {
                     Ok(ms) => DelegateResponse::DpIntervalMs(ms),
@@ -998,5 +1015,38 @@ mod tests {
             .unwrap();
         assert!(!is_real);
         box_h.abort();
+    }
+
+    #[tokio::test]
+    async fn dp_budget_exhaustion_falls_back_to_randomized_zero_sensitivity_poisson() {
+        let d = ObliviousDelegateEngine::new(ShaperConfig::default());
+        // Exhaust the 10.0 hourly epsilon budget completely (6 requests * 2.0 eps cap)
+        for _ in 0..8 {
+            let _ = d
+                .handle_request(DelegateRequest::GetDifferentialPrivacyJitterMs {
+                    epsilon: 2.0,
+                    base_interval_ms: 1500,
+                })
+                .await;
+        }
+        // Subsequent exhausted-budget intervals MUST remain randomized (never collapse to flat 1500ms!)
+        let mut samples = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let DelegateResponse::DpIntervalMs(ms) = d
+                .handle_request(DelegateRequest::GetDifferentialPrivacyJitterMs {
+                    epsilon: 1.0,
+                    base_interval_ms: 1500,
+                })
+                .await
+            else {
+                panic!("expected DpIntervalMs");
+            };
+            assert!((100..=60_000).contains(&ms));
+            samples.insert(ms);
+        }
+        assert!(
+            samples.len() >= 4,
+            "exhausted DP budget must not collapse to deterministic constant tick; got {samples:?}"
+        );
     }
 }

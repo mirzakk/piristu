@@ -1,5 +1,6 @@
 package org.shadow.app
 
+import android.content.pm.ApplicationInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -8,9 +9,22 @@ import org.junit.Test
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.security.CamouflageMode
+import org.shadow.app.security.DeviceSecurityShield
 import org.shadow.app.ui.CurrentShadowLang
 
 class ShadowAndroidHardeningTest {
+    @Test
+    fun accessibilityAllowlistRejectsSpoofedAndroidPrefixesAndUserInstalledPackages() {
+        // Sideloaded spyware spoofing "android*" or "com.android.*" MUST be flagged!
+        assertFalse(DeviceSecurityShield.isTrustedSystemAccessibilityService("android.evil.spyware", 0))
+        assertFalse(DeviceSecurityShield.isTrustedSystemAccessibilityService("android.evil.spyware", ApplicationInfo.FLAG_SYSTEM))
+        assertFalse(DeviceSecurityShield.isTrustedSystemAccessibilityService("com.android.fake", 0))
+        assertFalse(DeviceSecurityShield.isTrustedSystemAccessibilityService("com.spy.logger", ApplicationInfo.FLAG_SYSTEM))
+
+        // Only genuine system-image OS packages pass!
+        assertTrue(DeviceSecurityShield.isTrustedSystemAccessibilityService("android", ApplicationInfo.FLAG_SYSTEM))
+        assertTrue(DeviceSecurityShield.isTrustedSystemAccessibilityService("com.android.talkback", ApplicationInfo.FLAG_SYSTEM))
+    }
     @Test
     fun zxingIso18004QrMatrixEncodesShadowInviteAndFountainUris() {
         val invite = "shadow://invite/v1/test-pqxdh-mlkem1024-hqc256-slhdsa-payload"

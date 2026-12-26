@@ -75,7 +75,8 @@ fun dual_prf5(key, key, key, key, otp_pad): key.
 fun dual_prf3(key, key, key): key.
 fun kdf_epoch(key, bitstring): key.
 
-(* 3x256-bit Independent AEAD Cascade: XChaCha20-Poly1305 -> AES-256-GCM -> Ascon-AEAD128 *)
+(* 3-Family Key-Committing AEAD Cascade: 256-bit XChaCha20-Poly1305 -> 256-bit Subkeyed AES-256-GCM
+   -> 128-bit NIST SP 800-232 Ascon-AEAD128 + 256-bit Key-Committing Dual-PRF MAC *)
 fun xchacha_enc(bitstring, key, bitstring): bitstring.
 reduc forall m: bitstring, k: key, ad: bitstring;
   xchacha_dec(xchacha_enc(m, k, ad), k, ad) = m.
@@ -102,15 +103,29 @@ letfun triple_open(ct: bitstring, k: key, ad: bitstring) =
 fun otp_xor(bitstring, otp_pad): bitstring.
 reduc forall m: bitstring, p: otp_pad; otp_unxor(otp_xor(m, p), p) = m.
 
-(* Verifiable (3, 5) AONT+Shamir Threshold Split *)
+(* Verifiable (3, 5) AONT+Shamir Threshold Split — complete C(5, 3) = 10 subset recovery *)
 fun vss_share(bitstring, nonce, nat): bitstring.
 reduc
   forall m: bitstring, r: nonce;
     vss_combine3(vss_share(m, r, 1), vss_share(m, r, 2), vss_share(m, r, 3)) = m;
   forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 2), vss_share(m, r, 4)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 2), vss_share(m, r, 5)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 3), vss_share(m, r, 4)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 3), vss_share(m, r, 5)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 4), vss_share(m, r, 5)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 2), vss_share(m, r, 3), vss_share(m, r, 4)) = m;
+  forall m: bitstring, r: nonce;
     vss_combine3(vss_share(m, r, 2), vss_share(m, r, 3), vss_share(m, r, 5)) = m;
   forall m: bitstring, r: nonce;
-    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 3), vss_share(m, r, 5)) = m.
+    vss_combine3(vss_share(m, r, 2), vss_share(m, r, 4), vss_share(m, r, 5)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 3), vss_share(m, r, 4), vss_share(m, r, 5)) = m.
 
 (* Ristretto255 ZK-SMP Symbolic Algebraic Primitives *)
 fun ristretto_base(): point.

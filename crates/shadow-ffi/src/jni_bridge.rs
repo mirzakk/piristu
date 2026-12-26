@@ -1,13 +1,15 @@
 //! Controlled Android JNI C-ABI Boundary (`jni 0.22.5` — Zero-Defect Hardened).
 //!
-//! ZERO-DEFECT HARDENING (`VLN-29`, `VLN-56`, `VLN-71`, `MIS-05`, `MIS-06`, `PRT-33`, `FFI-01` FIXED):
+//! ZERO-DEFECT HARDENING:
 //! 1. **Panic-Safe `catch_unwind` on EVERY JNI Entrypoint:** Rust panics NEVER unwind across
 //!    `extern "system"` C-ABI boundaries into ART!
-//! 2. **Poison-Resilient `GLOBAL_CONTROLLER` Mutex:** Recovers cleanly via `into_inner()` so an
-//!    unrelated panic can NEVER brick `PanicWipeNow` or `TriggerLockedPanicWipe`!
-//! 3. **Zero-UB `nativeSanitizeMediaFd` (`FFI-01` FIXED):** Rejects `input_fd == output_fd`
-//!    (eliminates double-close UB!), closes any single valid FD when the peer FD is invalid
-//!    (eliminates FD leak!), and wraps both `raw` and `clean` media buffers in `Zeroizing`!
+//! 2. **Fail-Closed Poisoned `GLOBAL_CONTROLLER` Mutex:** If any internal panic poisons the mutex,
+//!    all normal JNI commands fail closed (`POISONED_STATE`) instead of operating on partially
+//!    mutated state; ONLY emergency `panic_wipe_now` / `trigger_locked_panic_wipe` / `lock_vault`
+//!    commands are permitted to recover the lock to shred keys and reset the controller!
+//! 3. **Zero-UB `nativeSanitizeMediaFd`:** Uses symbolic `libc::PR_SET_NO_NEW_PRIVS` &
+//!    `libc::PR_SET_DUMPABLE`, rejects `input_fd == output_fd`, closes single valid FDs on error,
+//!    and wraps both `raw` and `clean` media buffers in `Zeroizing`!
 //! 4. **Zero-String-Leak ByteArray JNI Entrypoints** for Vault 3-slot init, FIDO2 unlock,
 //!    StrongBox Hardware Key Destructor callback, and `ParcelFileDescriptor` CDR streaming.
 
@@ -18,15 +20,36 @@ use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 static GLOBAL_CONTROLLER: Mutex<Option<Arc<ShadowFfiController>>> = Mutex::new(None);
+static CONTROLLER_POISONED: AtomicBool = AtomicBool::new(false);
+
+const POISONED_ERR_JSON: &str = r#"{"status":"error","code":"POISONED_STATE","message":"Rust core mutex poisoned; fail-closed until emergency lock or panic wipe"}"#;
+
+fn is_emergency_wipe_or_lock_cmd(cmd_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(cmd_json) else {
+        return false;
+    };
+    matches!(
+        v.get("cmd").and_then(|c| c.as_str()),
+        Some("panic_wipe_now" | "trigger_locked_panic_wipe" | "lock_vault")
+    )
+}
 
 fn controller() -> Result<Arc<ShadowFfiController>, &'static str> {
-    let mut guard = GLOBAL_CONTROLLER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if CONTROLLER_POISONED.load(Ordering::Acquire) {
+        return Err(POISONED_ERR_JSON);
+    }
+    let mut guard = match GLOBAL_CONTROLLER.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            CONTROLLER_POISONED.store(true, Ordering::Release);
+            return Err(POISONED_ERR_JSON);
+        }
+    };
     if let Some(ref existing) = *guard {
         return Ok(Arc::clone(existing));
     }
@@ -40,6 +63,31 @@ fn controller() -> Result<Arc<ShadowFfiController>, &'static str> {
         Err(_) => {
             Err(r#"{"status":"error","code":"INIT_FAILED","message":"Rust core init failed"}"#)
         }
+    }
+}
+
+fn dispatch_with_poison_guard(cmd_json: &str) -> String {
+    if CONTROLLER_POISONED.load(Ordering::Acquire) {
+        if !is_emergency_wipe_or_lock_cmd(cmd_json) {
+            return POISONED_ERR_JSON.to_string();
+        }
+        let mut guard = GLOBAL_CONTROLLER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reply = if let Some(ref existing) = *guard {
+            existing.dispatch_json(cmd_json)
+        } else {
+            POISONED_ERR_JSON.to_string()
+        };
+        // Drop potentially corrupted controller instance after emergency lock/wipe!
+        *guard = None;
+        GLOBAL_CONTROLLER.clear_poison();
+        CONTROLLER_POISONED.store(false, Ordering::Release);
+        return reply;
+    }
+    match controller() {
+        Ok(ctrl) => ctrl.dispatch_json(cmd_json),
+        Err(err_json) => err_json.to_string(),
     }
 }
 
@@ -77,11 +125,8 @@ pub extern "system" fn Java_org_shadow_app_bridge_ShadowCoreBridge_nativeDispatc
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
         let cmd_str = jstring_to_zeroizing(env, &command_json)?;
-        let reply = catch_unwind(AssertUnwindSafe(|| match controller() {
-            Ok(ctrl) => ctrl.dispatch_json(&cmd_str),
-            Err(err_json) => err_json.to_string(),
-        }))
-        .unwrap_or_else(|_| panic_json_fallback());
+        let reply = catch_unwind(AssertUnwindSafe(|| dispatch_with_poison_guard(&cmd_str)))
+            .unwrap_or_else(|_| panic_json_fallback());
         JString::from_str(env, reply)
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -310,9 +355,8 @@ pub extern "system" fn Java_org_shadow_app_service_IsolatedCdrService_nativeSani
             let _ = shadow_memlock::harden_process_memory();
             #[cfg(any(target_os = "linux", target_os = "android"))]
             unsafe {
-                // PR_SET_NO_NEW_PRIVS = 38; PR_SET_DUMPABLE = 4
-                let _ = libc::prctl(38, 1, 0, 0, 0);
-                let _ = libc::prctl(4, 0, 0, 0, 0);
+                let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
             }
 
             // FFI-01 FIX: Close single valid FD if the other is negative, AND reject identical FDs!

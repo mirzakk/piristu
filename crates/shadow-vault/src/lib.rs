@@ -5,7 +5,7 @@
 //! 1. **Truly Headerless Container (`blob_cache_0.bin`, `VLN-20`):**
 //!    Independent per-superblock nonces & StrongBox-keyed dead-man metadata, 0 identical bytes
 //!    across A/B superblocks, ~7.99+ bits/byte Shannon entropy, optional size jitter.
-//! 2. **3×256-Bit Quantum-Resistant Triple-AEAD Cascade (`XChaCha20 -> Subkeyed AES-256-GCM -> NIST Ascon-AEAD128`).**
+//! 2. **3-Family Key-Committing Triple-AEAD Cascade (`XChaCha20-Poly1305 -> Subkeyed AES-256-GCM -> NIST SP 800-232 Ascon-AEAD128 + 256-bit Dual-PRF Commit MAC`).**
 //! 3. **True Multi-Snapshot Plausible Deniability + 3-Slot (`Real` / `DuressDecoy` / `HiddenSecondary`) (`MIS-06`, `VLN-21`, `VLN-51`).**
 //! 4. **NAND FTL In-Place Wipe + StrongBox Hardware Key Destruction + `PinnedSecret` Refcounted `mlock` (`MIS-05`, `VLN-22`).**
 //! 5. **`k-of-n` Post-Quantum Signed Remote Emergency Kill-Pill (`FUT-13`) & Hardware Dead-Man Inactivity TTL.**

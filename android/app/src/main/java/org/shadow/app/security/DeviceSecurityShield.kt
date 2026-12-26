@@ -5,7 +5,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.hardware.Sensor
+import org.shadow.app.BuildConfig
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
@@ -132,8 +134,25 @@ object DeviceSecurityShield {
             Build.MODEL.contains("Emulator") ||
             Build.MODEL.contains("Android SDK built for")
 
+    /**
+     * NEVER allow `build.prop` / `resetprop` spoofing to disable Root or SELinux checks in Release builds!
+     * Emulator exemption is compiled/permitted strictly in `BuildConfig.DEBUG` builds only.
+     */
+    private fun allowEmulatorBypass(): Boolean = BuildConfig.DEBUG && isEmulatorBuild()
+
+    /**
+     * Strict Accessibility allowlist: only trust packages genuinely residing on the read-only system
+     * image (`FLAG_SYSTEM`, not sideloaded/user-installed!) with exact Android OS package names.
+     * Rejects third-party spoofing such as `"android.evil.spyware"` or user-installed `"com.android.fake"`.
+     */
+    internal fun isTrustedSystemAccessibilityService(pkg: String, appFlags: Int): Boolean {
+        val isSystemImg = (appFlags and ApplicationInfo.FLAG_SYSTEM) != 0
+        if (!isSystemImg) return false
+        return pkg == "android" || pkg.startsWith("com.android.")
+    }
+
     private fun checkRootSignals(): Boolean {
-        if (isEmulatorBuild()) return false
+        if (allowEmulatorBypass()) return false
         val rootPaths = arrayOf(
             "/system/bin/su",
             "/system/xbin/su",
@@ -164,7 +183,7 @@ object DeviceSecurityShield {
     }
 
     private fun checkSelinuxPermissive(): Boolean {
-        if (isEmulatorBuild()) return false
+        if (allowEmulatorBypass()) return false
         return runCatching {
             val enforce = File("/sys/fs/selinux/enforce")
             enforce.exists() && enforce.canRead() && enforce.readText().trim() == "0"
@@ -189,13 +208,41 @@ object DeviceSecurityShield {
                 lines.any { line ->
                     line.contains("frida", ignoreCase = true) ||
                         line.contains("gadget", ignoreCase = true) ||
-                        line.contains("gum-js-loop", ignoreCase = true)
+                        line.contains("gum-js-loop", ignoreCase = true) ||
+                        line.contains("linjector", ignoreCase = true)
                 }
             }
         }.getOrDefault(false)
         if (fridaInMaps) return true
 
-        // NEVER run a blocking socket connect on the Android Main Thread (avoids NetworkOnMainThreadException)!
+        // Inspect all process thread names for Frida Gum/GLib instrumentation threads (port-agnostic!)
+        val fridaThread = runCatching {
+            File("/proc/self/task").listFiles()?.any { tidDir ->
+                val statusFile = File(tidDir, "status")
+                statusFile.exists() && statusFile.useLines { lines ->
+                    val nameLine = lines.firstOrNull { it.startsWith("Name:") } ?: ""
+                    nameLine.contains("gum-js-loop", ignoreCase = true) ||
+                        nameLine.contains("pool-frida", ignoreCase = true) ||
+                        nameLine.contains("gmain", ignoreCase = true) ||
+                        nameLine.contains("frida", ignoreCase = true)
+                }
+            } == true
+        }.getOrDefault(false)
+        if (fridaThread) return true
+
+        // Scan /proc/net/unix for Frida abstract/named sockets (detects custom -l ports too!)
+        val fridaUnixSocket = runCatching {
+            val unixFile = File("/proc/net/unix")
+            unixFile.exists() && unixFile.canRead() && unixFile.useLines { lines ->
+                lines.any { line ->
+                    line.contains("frida", ignoreCase = true) ||
+                        line.contains("linjector", ignoreCase = true)
+                }
+            }
+        }.getOrDefault(false)
+        if (fridaUnixSocket) return true
+
+        // Network probe runs strictly off the Android Main Thread (avoids NetworkOnMainThreadException)
         if (Looper.myLooper() == Looper.getMainLooper()) return false
         return runCatching {
             Socket().use { sock ->
@@ -216,8 +263,10 @@ object DeviceSecurityShield {
             val enabled = am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
                 ?: emptyList()
             for (svc in enabled) {
-                val pkg = svc.resolveInfo?.serviceInfo?.packageName ?: continue
-                if (!pkg.startsWith("com.android.") && !pkg.startsWith("android")) {
+                val svcInfo = svc.resolveInfo?.serviceInfo ?: continue
+                val pkg = svcInfo.packageName ?: continue
+                val flags = svcInfo.applicationInfo?.flags ?: 0
+                if (!isTrustedSystemAccessibilityService(pkg, flags)) {
                     suspiciousA11y.add(pkg)
                 }
             }

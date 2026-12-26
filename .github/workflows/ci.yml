@@ -165,3 +165,28 @@ jobs:
           docker build -f deploy/Dockerfile.shadow-mixnode -t shadow-mixnode:ci .
           docker build -f deploy/Dockerfile.shadow-box -t shadow-box:ci .
           docker build -f deploy/Dockerfile.shadow-delegate -t shadow-delegate:ci .
+
+  live-fuzz-smoke:
+    name: Live LibFuzzer Execution Smoke (Stateful Ratchet, OMR, Wire, CDR, AONT, Vault)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: "fuzz -> fuzz/target"
+      - uses: taiki-e/install-action@cargo-fuzz
+      - name: Execute Real Coverage-Guided LibFuzzer Mutations (ASan) on Core Targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            fuzz_pqxdh_ratchet \
+            fuzz_rlwe_omr \
+            fuzz_wire_envelope \
+            fuzz_cdr_media \
+            fuzz_aont_combine \
+            fuzz_vault_extent; do
+            echo "=== Live LibFuzzer Run: $target ==="
+            cargo fuzz run "$target" -- -max_total_time=8 -max_len=4096
+          done

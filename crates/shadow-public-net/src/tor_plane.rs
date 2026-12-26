@@ -138,6 +138,46 @@ impl EphemeralNostrDeadDrop {
         ])
         .to_string()
     }
+
+    /// Parse a Nostr NIP-01 `["EVENT", sub_id, { kind: 29292, content: "<b64>", ... }]` relay frame
+    /// and extract the embedded `NetworkShare` if it carries a valid 32-byte `exact_tag_hash` prefix.
+    pub fn parse_relay_event_json(
+        frame_json: &str,
+        expected_bucket: &KAnonBucketTag,
+    ) -> Option<Self> {
+        let arr: serde_json::Value = serde_json::from_str(frame_json).ok()?;
+        let items = arr.as_array()?;
+        if items.len() < 3 || items[0].as_str()? != "EVENT" {
+            return None;
+        }
+        let ev = items[2].as_object()?;
+        if ev.get("kind")?.as_u64()? != 29292 {
+            return None;
+        }
+        let content_b64 = ev.get("content")?.as_str()?;
+        if content_b64.len() > 131_072 {
+            return None;
+        }
+        let framed = B64.decode(content_b64).ok()?;
+        if framed.len() < 33 {
+            return None;
+        }
+        let mut exact_tag_hash = [0u8; 32];
+        exact_tag_hash.copy_from_slice(&framed[..32]);
+        let share: NetworkShare = postcard::from_bytes(&framed[32..]).ok()?;
+        let ephemeral_pubkey_hex = ev
+            .get("pubkey")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        Some(Self {
+            bucket: expected_bucket.clone(),
+            exact_tag_hash,
+            ephemeral_pubkey_hex,
+            event_json: frame_json.to_string(),
+            share,
+        })
+    }
 }
 
 /// Shared local bucket store used by offline/loopback tests AND local cache alongside live Tor relays.
@@ -158,6 +198,8 @@ pub struct TorNostrDeadDropPlane {
     circuit_purges: AtomicU64,
     #[cfg(feature = "embedded-tor")]
     live_relay_publishes: Arc<AtomicU64>,
+    #[cfg(feature = "embedded-tor")]
+    live_relay_polls: Arc<AtomicU64>,
     #[cfg(feature = "embedded-tor")]
     arti_client: Arc<
         tokio::sync::Mutex<Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>>,
@@ -213,6 +255,8 @@ impl TorNostrDeadDropPlane {
             #[cfg(feature = "embedded-tor")]
             live_relay_publishes: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "embedded-tor")]
+            live_relay_polls: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "embedded-tor")]
             arti_client: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
@@ -243,6 +287,11 @@ impl TorNostrDeadDropPlane {
     #[cfg(feature = "embedded-tor")]
     pub fn live_relay_publishes(&self) -> u64 {
         self.live_relay_publishes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    pub fn live_relay_polls(&self) -> u64 {
+        self.live_relay_polls.load(Ordering::Relaxed)
     }
 
     pub fn shared_bucket_store(&self) -> Arc<Mutex<BucketStore>> {
@@ -419,7 +468,231 @@ impl TorNostrDeadDropPlane {
         Ok(())
     }
 
-    /// Purge all active Tor circuits immediately on Wi-Fi ↔ 4G/5G roaming!
+    /// Encode a single masked client-to-server RFC 6455 WebSocket Text frame (`opcode = 0x1`).
+    fn encode_ws_client_text_frame(text: &str) -> Result<Vec<u8>, ShadowError> {
+        let payload = text.as_bytes();
+        let mut mask_key = [0u8; 4];
+        fill_hybrid_random(&mut mask_key)?;
+        let mut ws_frame = Vec::with_capacity(14 + payload.len());
+        ws_frame.push(0x81);
+        if payload.len() <= 125 {
+            ws_frame.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= 65_535 {
+            ws_frame.push(0x80 | 126);
+            ws_frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            ws_frame.push(0x80 | 127);
+            ws_frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        ws_frame.extend_from_slice(&mask_key);
+        for (i, &b) in payload.iter().enumerate() {
+            ws_frame.push(b ^ mask_key[i & 3]);
+        }
+        Ok(ws_frame)
+    }
+
+    /// Read one bounded server-to-client RFC 6455 WebSocket text frame (`<= 256 KiB` cap).
+    #[cfg(feature = "embedded-tor")]
+    async fn read_ws_text_frame<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> Result<Option<String>, ShadowError> {
+        use tokio::io::AsyncReadExt;
+        let mut hdr = [0u8; 2];
+        if stream.read_exact(&mut hdr).await.is_err() {
+            return Ok(None);
+        }
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7F;
+        let payload_len: usize = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                let mut ext = [0u8; 2];
+                stream
+                    .read_exact(&mut ext)
+                    .await
+                    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream
+                    .read_exact(&mut ext)
+                    .await
+                    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+                usize::try_from(u64::from_be_bytes(ext))
+                    .map_err(|_| ShadowError::Transport("WS frame length overflow".into()))?
+            }
+            _ => return Ok(None),
+        };
+        if payload_len > 256 * 1024 {
+            return Err(ShadowError::Transport(
+                "Nostr relay WS frame exceeds 256 KiB safety cap".into(),
+            ));
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            stream
+                .read_exact(&mut mask)
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        }
+        let mut body = vec![0u8; payload_len];
+        stream
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        if masked {
+            for (i, b) in body.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+        if opcode == 0x8 {
+            return Ok(None); // Close frame
+        }
+        if opcode != 0x1 {
+            return Ok(Some(String::new()));
+        }
+        Ok(String::from_utf8(body).ok())
+    }
+
+    /// Execute a live `k`-anonymous Nostr `REQ` poll over an isolated Tor stream until `EOSE`.
+    #[cfg(feature = "embedded-tor")]
+    async fn poll_ws_bucket_over_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        stream: &mut S,
+        relay_host: &str,
+        bucket: &KAnonBucketTag,
+    ) -> Result<Vec<EphemeralNostrDeadDrop>, ShadowError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut ws_nonce = [0u8; 16];
+        fill_hybrid_random(&mut ws_nonce)?;
+        let ws_key = B64.encode(ws_nonce);
+        let upgrade_req = format!(
+            "GET / HTTP/1.1\r\nHost: {relay_host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .write_all(upgrade_req.as_bytes())
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        // Read HTTP 101 response header up to \r\n\r\n
+        let mut resp_hdr = Vec::with_capacity(256);
+        let mut b = [0u8; 1];
+        while resp_hdr.len() < 4096 {
+            stream
+                .read_exact(&mut b)
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            resp_hdr.push(b[0]);
+            if resp_hdr.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        if !resp_hdr.starts_with(b"HTTP/1.1 101") {
+            return Err(ShadowError::Transport(
+                "Tor Nostr relay rejected WS upgrade".into(),
+            ));
+        }
+
+        let sub_id = format!("sh_{:02x}{:02x}", ws_nonce[0], ws_nonce[1]);
+        let req_json = EphemeralNostrDeadDrop::build_kanon_req_json(&sub_id, bucket);
+        let req_frame = Self::encode_ws_client_text_frame(&req_json)?;
+        stream
+            .write_all(&req_frame)
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+
+        let mut received = Vec::new();
+        for _ in 0..64 {
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                Self::read_ws_text_frame(stream),
+            )
+            .await;
+            let Ok(Ok(Some(text))) = next else {
+                break;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if text.contains("\"EOSE\"") {
+                break;
+            }
+            if let Some(ev) = EphemeralNostrDeadDrop::parse_relay_event_json(&text, bucket) {
+                received.push(ev);
+            }
+        }
+        let close_json = serde_json::json!(["CLOSE", sub_id]).to_string();
+        if let Ok(cf) = Self::encode_ws_client_text_frame(&close_json) {
+            let _ = stream.write_all(&cf).await;
+            let _ = stream.flush().await;
+        }
+        Ok(received)
+    }
+
+    /// Actively poll configured `.onion` / TLS 1.3 Nostr relays over isolated Tor circuits for a
+    /// `k`-anonymous bucket and populate the local cache for client-side exact tag extraction.
+    #[cfg(feature = "embedded-tor")]
+    pub async fn fetch_live_tor_bucket(&self, bucket: &KAnonBucketTag) -> usize {
+        if self.local_simulation_only {
+            return 0;
+        }
+        let client_opt = { self.arti_client.lock().await.clone() };
+        let Some(client) = client_opt else {
+            return 0;
+        };
+        let endpoints: Vec<(String, u16, bool)> = self
+            .relays
+            .iter()
+            .filter_map(|u| Self::parse_relay_endpoint(u))
+            .collect();
+        let mut ingested = 0usize;
+        for (host, port, use_tls) in endpoints {
+            let isolated = client.isolated_client();
+            let Ok(Ok(tor_stream)) = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                isolated.connect((host.as_str(), port)),
+            )
+            .await
+            else {
+                continue;
+            };
+            let events_res = if use_tls {
+                if let Ok(tls_cfg) =
+                    crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()
+                    && let Ok(sni) = rustls_pki_types::ServerName::try_from(host.clone())
+                    && let Ok(mut tls) = tokio_rustls::TlsConnector::from(tls_cfg)
+                        .connect(sni, tor_stream)
+                        .await
+                {
+                    Self::poll_ws_bucket_over_stream(&mut tls, &host, bucket).await
+                } else {
+                    continue;
+                }
+            } else {
+                let mut plain = tor_stream;
+                Self::poll_ws_bucket_over_stream(&mut plain, &host, bucket).await
+            };
+            if let Ok(events) = events_res {
+                self.live_relay_polls.fetch_add(1, Ordering::Relaxed);
+                let mut buckets = self.local_buckets.lock().unwrap_or_else(|e| e.into_inner());
+                let q = buckets.entry(bucket.bucket_hex.clone()).or_default();
+                for ev in events {
+                    if !q.iter().any(|x| x.exact_tag_hash == ev.exact_tag_hash) {
+                        if q.len() >= 128 {
+                            q.pop_front();
+                        }
+                        q.push_back(ev);
+                        ingested += 1;
+                    }
+                }
+            }
+        }
+        ingested
+    }
     pub fn on_roaming_purge(&self) {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "embedded-tor")]
@@ -535,17 +808,107 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
         let bucket = KAnonBucketTag::derive(target_epoch, self.prefix_bits);
         let exact_tag =
             *dual_prf_combine_parts("SHADOW-TOR-NOSTR-EXACT-TAG-V1", &[&target_epoch.0]).as_bytes();
-        let mut buckets = self.local_buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(q) = buckets.get_mut(&bucket.bucket_hex) else {
-            return Ok(None);
-        };
-        // k-anonymous client-side filter: scan the coarse bucket locally and extract ONLY our exact tag!
-        if let Some(pos) = q.iter().position(|ev| ev.exact_tag_hash == exact_tag)
-            && let Some(matched) = q.remove(pos)
         {
-            self.shares_received.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(matched.share));
+            let mut buckets = self.local_buckets.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(q) = buckets.get_mut(&bucket.bucket_hex)
+                && let Some(pos) = q.iter().position(|ev| ev.exact_tag_hash == exact_tag)
+                && let Some(matched) = q.remove(pos)
+            {
+                self.shares_received.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(matched.share));
+            }
+        }
+
+        // In live mode with an active Tokio runtime and bootstrapped embedded Arti Tor client,
+        // dispatch an asynchronous `k`-anonymous Nostr `REQ` subscription poll over isolated Tor
+        // circuits so newly published remote shares populate the bucket cache!
+        #[cfg(feature = "embedded-tor")]
+        if !self.local_simulation_only
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let arti = Arc::clone(&self.arti_client);
+            let local_buckets = Arc::clone(&self.local_buckets);
+            let polls = Arc::clone(&self.live_relay_polls);
+            let bucket_clone = bucket.clone();
+            let endpoints: Vec<(String, u16, bool)> = self
+                .relays
+                .iter()
+                .filter_map(|u| Self::parse_relay_endpoint(u))
+                .collect();
+            if !endpoints.is_empty() {
+                handle.spawn(async move {
+                    let client_opt = { arti.lock().await.clone() };
+                    let Some(client) = client_opt else {
+                        return;
+                    };
+                    for (host, port, use_tls) in endpoints {
+                        let isolated = client.isolated_client();
+                        let Ok(Ok(tor_stream)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(12),
+                            isolated.connect((host.as_str(), port)),
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let events_res = if use_tls {
+                            if let Ok(tls_cfg) = crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()
+                                && let Ok(sni) = rustls_pki_types::ServerName::try_from(host.clone())
+                                && let Ok(mut tls) = tokio_rustls::TlsConnector::from(tls_cfg)
+                                    .connect(sni, tor_stream)
+                                    .await
+                            {
+                                Self::poll_ws_bucket_over_stream(&mut tls, &host, &bucket_clone).await
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            let mut plain = tor_stream;
+                            Self::poll_ws_bucket_over_stream(&mut plain, &host, &bucket_clone).await
+                        };
+                        if let Ok(events) = events_res {
+                            polls.fetch_add(1, Ordering::Relaxed);
+                            let mut guard = local_buckets.lock().unwrap_or_else(|e| e.into_inner());
+                            let q = guard.entry(bucket_clone.bucket_hex.clone()).or_default();
+                            for ev in events {
+                                if !q.iter().any(|x| x.exact_tag_hash == ev.exact_tag_hash) {
+                                    if q.len() >= 128 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(ev);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nostr_dead_drop_event_roundtrips_through_relay_json_parser() {
+        let epoch = BlindedEpochId([0x42u8; 32]);
+        let share = NetworkShare {
+            share_x: 1,
+            threshold_k: 3,
+            plane_blinded_tag: [0x11u8; 32],
+            y_bytes: vec![0xAB; 128],
+        };
+        let built = EphemeralNostrDeadDrop::build(epoch, share.clone(), 10).unwrap();
+        // Server relays wrap as ["EVENT", "<sub_id>", { ...event... }]
+        let ev_arr: serde_json::Value = serde_json::from_str(&built.event_json).unwrap();
+        let relay_frame = serde_json::json!(["EVENT", "sub_test", ev_arr[1]]).to_string();
+        let parsed =
+            EphemeralNostrDeadDrop::parse_relay_event_json(&relay_frame, &built.bucket).unwrap();
+        assert_eq!(parsed.exact_tag_hash, built.exact_tag_hash);
+        assert_eq!(parsed.share, share);
+        assert_eq!(parsed.ephemeral_pubkey_hex, built.ephemeral_pubkey_hex);
     }
 }

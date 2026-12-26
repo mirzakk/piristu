@@ -10,7 +10,7 @@
 //! 4. Multi-Snapshot T1 vs T2 Evil-Maid Re-Blinding & StrongBox Hardware Key Destruction
 //! 5. 20% Chaos Mixnet Packet Loss + Sliding-Window BACAP (`LOOKAHEAD=16`) + Automatic Retransmission
 //! 6. Coordinated Canceling Byzantine Poisoned Shares (`0xFF` on x=1 & x=4) in 5-Plane VSS AONT
-//! 7. Live Localhost `PQ-Noise` TCP (`shadow-box` x2 + `shadow-delegate`) + Deterministic 2-Server XOR-PIR + N=1024 RLWE-PIR
+//! 7. Live Localhost `PQ-Noise` TCP (`shadow-box` x2 + `shadow-delegate`) + Deterministic 2-Server XOR-PIR + `N=2048` RLWE-PIR
 //! 8. Bidirectional Optical Air-Gap (`OfflineAirGappedVault` <-> `UntrustedOnlineCarrier`) + `LockedBackgroundSpooler`
 //! 9. Uniform `4096 B` File Attachments, Silent Contact Blocking, Rotating Call Epochs & Group CBR PTT
 //! 10. `m-of-n` Post-Quantum Directory Consensus & TUF Merkle Binary Transparency Anti-Backdoor Proof
@@ -486,7 +486,7 @@ async fn red_team_7_10_live_pq_noise_tcp_servers_xor_pir_rlwe_pir_directory_and_
         ));
     }
 
-    // Deterministic 2-Server XOR-PIR + Live Single-Server N=1024 RLWE-PIR over PQ-Noise TCP!
+    // Deterministic 2-Server XOR-PIR + Live Single-Server N=2048 RLWE-PIR over PQ-Noise TCP!
     let pair = ItPirClient::build_query_pair(4, 1).unwrap();
     let BoxResponse::PirBytes(pa) = send_box_request_pq_noise(
         &mut cli_a,

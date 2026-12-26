@@ -1,4 +1,4 @@
-//! Unified Headerless 16 KiB 3×256-Bit Triple-AEAD Cascade Extent Pool — **Vault v5 (`SHADOW-Ω APEX`)**.
+//! Unified Headerless 16 KiB 3-Family Key-Committing Triple-AEAD Cascade Extent Pool — **Vault v5 (`SHADOW-Ω APEX`)**.
 //!
 //! PHASE 1 FORENSIC ARMOR GUARANTEES:
 //! 1. **Rotating Per-Write `sb_nonce` + Blinded `slot_salt`s (Zero `T1⊕T2` Reuse, Zero Identical Bytes):**
@@ -48,7 +48,7 @@ pub const POOL_BLOCK_BYTES: usize = 16 * 1024;
 /// Single unified headerless container filename (eliminates obvious `vault.hdr` forensic signature!).
 pub const UNIFIED_CONTAINER_FILENAME: &str = "blob_cache_0.bin";
 
-/// Usable plaintext payload bytes inside a single 16 KiB 3×256-bit triple-cascade block:
+/// Usable plaintext payload bytes inside a single 16 KiB 3-family key-committing triple-cascade block:
 /// `16384 - TRIPLE_CASCADE_OVERHEAD (144) - 8 (next_block_idx u64) - 4 (used_len u32) = 16228 bytes`.
 pub const BLOCK_PAYLOAD_CAPACITY: usize = POOL_BLOCK_BYTES - TRIPLE_CASCADE_OVERHEAD - 12;
 
@@ -307,7 +307,7 @@ enum PoolBackend {
     },
 }
 
-/// Unified single-file headerless 16 KiB 3×256-bit forensic storage container (Vault v5).
+/// Unified single-file headerless 16 KiB 3-family key-committing forensic storage container (Vault v5).
 pub struct UnifiedExtentPool {
     config: PoolConfig,
     backend: PoolBackend,

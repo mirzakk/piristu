@@ -5,8 +5,10 @@
    1. A real outer-AEAD sealed `4096 B` WireEnvelope (DM / Handshake / Group) wrapped in a
       5-hop constant-size PQ-Sphinx packet is observationally indistinguishable from a
       Poisson cover packet to a global passive adversary observing all wire channels!
-   2. A 3-member DC-Net round where Alice speaks vs. Bob speaks produces observationally
-      indistinguishable wire submissions!
+   2. A 3-member DC-Net round with algebraic pairwise XOR-pad cancellation (`dc_aggregate3`)
+      where Alice speaks vs. Bob speaks produces observationally indistinguishable per-member
+      submissions AND an identical combined broadcast output `dc_msg`, EVEN WHEN the 3rd member
+      (Carol) is corrupt and her pairwise keys `(k_ac, k_bc)` are leaked to the attacker!
    ============================================================================= *)
 
 free c_wire: channel.
@@ -15,11 +17,33 @@ free c_dcnet: channel.
 type key.
 type nonce.
 
+const zero_slot: bitstring.
+
 fun aead_enc(bitstring, key, nonce): bitstring.
 reduc forall m: bitstring, k: key, n: nonce;
   aead_dec(aead_enc(m, k, n), k, n) = m.
 
 fun pad4096(bitstring): bitstring.
+
+(* Algebraic 3-party DC-Net pairwise pad blinding and XOR-cancellation aggregation:
+   Each member blinds their slot (`msg` or `zero_slot`) with two pairwise one-time pads.
+   Summing all three shares cancels `(p_ab, p_ac, p_bc)` and recovers `msg` identically
+   regardless of whether Alice or Bob spoke! *)
+fun dc_pad(key, nonce): bitstring.
+fun dc_share(bitstring, bitstring, bitstring): bitstring.
+reduc
+  forall m: bitstring, pab: bitstring, pac: bitstring, pbc: bitstring;
+    dc_aggregate3(
+      dc_share(m, pab, pac),
+      dc_share(zero_slot, pab, pbc),
+      dc_share(zero_slot, pac, pbc)
+    ) = m;
+  forall m: bitstring, pab: bitstring, pac: bitstring, pbc: bitstring;
+    dc_aggregate3(
+      dc_share(zero_slot, pab, pac),
+      dc_share(m, pab, pbc),
+      dc_share(zero_slot, pac, pbc)
+    ) = m.
 
 (* Observational equivalence of uniform 4096 B real vs cover cells *)
 let UniformWireEquivalence(k_outer: key, real_msg: bitstring, cover_dummy: bitstring) =
@@ -27,15 +51,18 @@ let UniformWireEquivalence(k_outer: key, real_msg: bitstring, cover_dummy: bitst
   let cell = aead_enc(choice[pad4096(real_msg), pad4096(cover_dummy)], k_outer, n) in
   out(c_wire, cell).
 
-(* Observational equivalence of DC-Net sender anonymity (Alice speaks vs Bob speaks) *)
+(* Observational equivalence of DC-Net sender anonymity (Alice speaks vs Bob speaks)
+   with explicit XOR-cancellation broadcast publication AND corrupt 3rd member Carol! *)
 let DcNetSenderAnonymity(k_ab: key, k_ac: key, k_bc: key, msg: bitstring) =
-  new n1: nonce;
-  new n2: nonce;
-  new n3: nonce;
-  let sub_alice = aead_enc(choice[msg, pad4096(msg)], k_ab, n1) in
-  let sub_bob   = aead_enc(choice[pad4096(msg), msg], k_bc, n2) in
-  let sub_carol = aead_enc(pad4096(msg), k_ac, n3) in
-  out(c_dcnet, (sub_alice, sub_bob, sub_carol)).
+  new round_id: nonce;
+  let p_ab = dc_pad(k_ab, round_id) in
+  let p_ac = dc_pad(k_ac, round_id) in
+  let p_bc = dc_pad(k_bc, round_id) in
+  let sub_alice = dc_share(choice[msg, zero_slot], p_ab, p_ac) in
+  let sub_bob   = dc_share(choice[zero_slot, msg], p_ab, p_bc) in
+  let sub_carol = dc_share(zero_slot, p_ac, p_bc) in
+  let broadcast = dc_aggregate3(sub_alice, sub_bob, sub_carol) in
+  out(c_dcnet, (round_id, sub_alice, sub_bob, sub_carol, broadcast)).
 
 process
   new k_outer: key;
@@ -45,6 +72,8 @@ process
   new real_msg: bitstring;
   new cover_dummy: bitstring;
   new dc_msg: bitstring;
+  (* Corrupt 3rd party Carol leaks her pairwise keys (k_ac, k_bc) to the adversary! *)
+  out(c_dcnet, (k_ac, k_bc));
   (
     !UniformWireEquivalence(k_outer, real_msg, cover_dummy)
     | !DcNetSenderAnonymity(k_ab, k_ac, k_bc, dc_msg)

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Unified SHADOW-Ω Subsystem Coordinator (Zero-Panic, 100% Honest Live Telemetry, Verifiable
-//! 5-Plane VSS, Bidirectional Air-Gap, N=1024 128-bit PQ RLWE-OMR, Privacy-Preserving DC-Net Ring,
+//! 5-Plane VSS, Bidirectional Air-Gap, `N=2048` 128-bit+ PQ RLWE-PIR & Compact `1312 B` OMR, Privacy-Preserving DC-Net Ring,
 //! m-of-n Directory, PQ TUF Binary Transparency, Category-5 Classic McEliece 6688128f + HQC-256 +
 //! ML-KEM-1024, Role-Bound Encrypted Mutual OTP Sync, LoRa RS-FEC + KISS + Ping-Pong Bloom Mesh,
 //! Advancing Stegozoa WebRTC, Asymmetric Conjure Refraction, External Hardware Entropy).

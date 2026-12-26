@@ -6,7 +6,7 @@
 //! - Layer 1: Anti-DPI Obfuscation (AmneziaWG / QUIC-MASQUE / WebTunnel / Snowflake + LoRa RS-FEC + Blackout DTN)
 //! - Layer 2: Real 5-Hop Constant-Size PQ-Sphinx Mixnet (`shadow-mixnode`) + `m-of-n` Directory + Diversity/Canary
 //! - Layer 3: Continuous Constant-Rate Poisson Shaper (`AsyncPoissonDriver`) + Zero-Leak Bundled Piggybacker
-//! - Layer 4: Deadlock-Free Sliding-Window BACAP (`64`) + Signed Blinded Invites + XOR-PIR + N=1024 RLWE-OMR + Groove
+//! - Layer 4: Deadlock-Free Sliding-Window BACAP (`64`) + Signed Blinded Invites + XOR-PIR + `N=2048` RLWE-PIR / Compact `1312 B` PQ-OMR + Groove
 //! - Layer 5: Quad-PQXDH + Continuous Transactional SPQR + RFC 9420 TreeKEM PQ-MLS + Ristretto255 ZK-SMP + Mutual OTP
 //! - Layer 6: Truly Headerless 3-Slot `blob_cache_0.bin` Plausible-Deniability Vault + StrongBox Shred + Locked Spooler
 //! - Layer 7: Multi-Format Pure-Rust CDR + Non-Rigid Anti-PRNU + MP4 Scrubber + Uniform 4096B Files + LPC-McAdams Voice

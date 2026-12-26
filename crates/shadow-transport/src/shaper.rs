@@ -38,13 +38,39 @@ pub struct ShaperConfig {
     pub max_queue_depth: usize,
 }
 
-impl Default for ShaperConfig {
-    fn default() -> Self {
+impl ShaperConfig {
+    /// Maximum continuous cover stream (`1,500 ms` mean interval; ~57,600 packets/day -> ~22.9 GB/month
+    /// over 13,248 B 5-hop PQ-Sphinx cells). Intended for plugged-in / Wi-Fi / desktop / delegate nodes.
+    pub fn max_paranoia() -> Self {
         Self {
             mean_interval_ms: 1500,
             mandatory_loop_cover_every_n: 3,
             max_queue_depth: 256,
         }
+    }
+
+    /// Cellular & battery-aware Android Doze-friendly Poisson cover profile (`15,000 ms` mean interval;
+    /// ~5,760 packets/day -> ~2.3 GB/month over 13,248 B PQ-Sphinx cells, 10× lower radio wakeups).
+    /// Pair with `shadow-delegate` for continuous 24/7 high-rate cover while the handset sleeps.
+    pub fn mobile_balanced() -> Self {
+        Self {
+            mean_interval_ms: 15_000,
+            mandatory_loop_cover_every_n: 3,
+            max_queue_depth: 256,
+        }
+    }
+
+    /// Estimate monthly wire bandwidth (bytes/30 days) for a given wire packet size (`4096` or `13248`).
+    pub fn estimated_monthly_wire_bytes(&self, packet_bytes: usize) -> u64 {
+        let interval = self.mean_interval_ms.max(100);
+        let packets_per_month = (30u64 * 86_400 * 1000) / interval;
+        packets_per_month.saturating_mul(packet_bytes as u64)
+    }
+}
+
+impl Default for ShaperConfig {
+    fn default() -> Self {
+        Self::max_paranoia()
     }
 }
 

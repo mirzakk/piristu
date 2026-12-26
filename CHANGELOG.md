@@ -4,6 +4,27 @@ All notable changes to **Piristu** (`SHADOW-Ω`) will be documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-26
+
+### Fixed & Hardened (Deep Audit Remediation)
+- **Solved Ring-LWE OMR Clue Bandwidth Paradox (`shadow-omr`):** Split OMR clues onto a dedicated NewHope-1024 ring (`CLUE_N = 1024, CLUE_Q = 12_289`, >200-bit PQ Core-SVP) with Kyber-style `10-bit`/`4-bit` compression, shrinking each `OmrClue` from `11,776 B` down to **`1,312 B`** (`3.12×` smaller than a `4,096 B` cell — `656 KiB` vs. `2,048 KiB` for 512 slots!) while keeping Phase-2 Homomorphic PIR at full `N = 2048, Q = 8_380_417` (`< 96 KiB` queries).
+- **Extract-then-Expand `KMAC256` Keying (`shadow-crypto::dual_prf`):** Fixed `dual_prf_combine_parts` so `NIST SP 800-185 KMAC256` is always keyed by a secret 256-bit Keccak PRK extracted from all input parts, with `domain_context` placed in KMAC's customization slot.
+- **MDS `GF(256)` Cauchy Erasure Coding for SPQR (`shadow-crypto::ratchet`):** Appended `+3` Cauchy erasure parity shards to every Hybrid `ML-KEM-1024 + HQC-256` SPQR key/ciphertext transfer so dropping up to 3 mixnet packets never stalls Post-Quantum PCS healing.
+- **Formal ProVerif Model Completeness (`specs/formal/*.pv`):**
+  - `pake_weaksecret_model.pv`: Replaced dead `mb` input with an authentic 2-party `PqPakeAlice ↔ PqPakeBob` hybrid DH + ML-KEM exchange where both sides bind `(ma, mb, ct_kem)` into `k_pake`.
+  - `anonymity_diff_model.pv`: Modeled explicit 3-party DC-Net pairwise XOR-pad cancellation (`dc_aggregate3`) with combined broadcast output and corrupt 3rd member Carol.
+  - `protocol_model.pv`: Expanded `(3, 5)` VSS reduction to all `C(5, 3) = 10` subset triples.
+- **Android Security Shield & JNI Hardening (`DeviceSecurityShield.kt`, `jni_bridge.rs`):**
+  - Restricted emulator bypass strictly to `BuildConfig.DEBUG` (Release builds always enforce Root & SELinux checks against `resetprop` spoofing).
+  - Added port-agnostic Frida thread (`/proc/self/task/*/status`) and Unix socket (`/proc/net/unix`) scanning.
+  - Hardened Accessibility allowlist to require `ApplicationInfo.FLAG_SYSTEM` alongside exact `android` / `com.android.` prefixes.
+  - Replaced raw `prctl` integers (`38`/`4`) with `libc::PR_SET_NO_NEW_PRIVS` / `libc::PR_SET_DUMPABLE` and converted `GLOBAL_CONTROLLER` poisoned-mutex handling to fail-closed (`POISONED_STATE`) for normal commands while preserving emergency `panic_wipe_now` / `lock_vault` recovery.
+- **Delegate DP Exhaustion Timing Fix (`shadow-delegate`):** Exhausted DP privacy windows now fall back to a zero-sensitivity data-independent memoryless Poisson draw instead of collapsing to a flat unjittered constant interval.
+- **Live LibFuzzer CI Execution & Stateful Ratchet Fuzzer (`.github/workflows/ci.yml`, `fuzz_pqxdh_ratchet.rs`):** Upgraded `fuzz_pqxdh_ratchet` to a multi-step stateful Alice ↔ Bob invariant driver and added a 6th CI job executing real AddressSanitizer `cargo fuzz run` coverage-guided mutations on every push/PR.
+- **Live Tor Nostr `REQ` Polling (`shadow-public-net::tor_plane`):** Wired `TorNostrDeadDropPlane::poll_share` to spawn live Tor-routed Nostr `REQ` bucket polling alongside `send_share` publishing.
+- **Drift-Tolerant Anti-ENF & Mobile Cover Profiles (`shadow-media`, `shadow-transport`):** Expanded Anti-ENF to 27 drift-tolerant harmonics (50–800 Hz, `Q <= 28`) and added `ShaperConfig::mobile_balanced()` (`15 s`, ~`2.3 GB/mo`) alongside `ShaperConfig::max_paranoia()`.
+- **100% Documentation & Comment Hygiene:** Eliminated stale `N=1024`, `348864f`, `KeccakSponge256`, `220 B` airgap, and `3×256-bit` AEAD drift across code comments and Markdown docs; clarified Triple-Hybrid default vs. opt-in Ultra McEliece/OTP, BEP-44 UDP public IP exposure warning, full-stack vs. custom Anti-DPI framing wrappers, MP4 container-only scrubbing, and `StylometryNeutralizer` scope.
+
 ## [1.0.1] - 2026-12-26
 
 ### Added

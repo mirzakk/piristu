@@ -189,7 +189,7 @@ pub enum BoxRequest {
     PirSnapshotQuery {
         query: ItPirQuery,
     },
-    /// Zero-Trust Single-Server 128-bit PQ Ring-LWE (`N=1024`) Homomorphic PIR query.
+    /// Zero-Trust Single-Server 128-bit+ PQ Ring-LWE (`N=2048`) Homomorphic PIR query.
     SingleServerRlwePirQuery {
         bucket_offset: usize,
         bucket_limit: usize,
@@ -1430,7 +1430,7 @@ mod tests {
         let recovered = ItPirClient::combine_responses(&ra, &rb).unwrap();
         assert_eq!(recovered, envs[3].1);
 
-        // Zero-Trust Single-Server N=1024 128-bit PQ Ring-LWE PIR over live PQ-Noise TCP!
+        // Zero-Trust Single-Server N=2048 128-bit+ PQ Ring-LWE PIR over live PQ-Noise TCP!
         let sk = RlweSecretKey::generate().unwrap();
         let rlwe_q = sk.build_single_server_pir_query(5, 2).unwrap();
         let BoxResponse::RlwePirResponse(hom) = send_box_request_pq_noise(

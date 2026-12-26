@@ -4,10 +4,16 @@
 //! - Uses **standardized NIST SP 800-185 `KMAC256`** (`tiny-keccak`) paired with `BLAKE3`
 //!   (`derive_key` / `keyed_hash`) with strict `u64` length framing on every input and explicit
 //!   `Zeroizing` stack buffers.
+//! - `dual_prf_combine_parts` performs an independent **Keccak Extract-then-Expand** step: first
+//!   extracting a uniform 256-bit secret PRK via `SHA3-256` across all length-framed input parts,
+//!   then keying `NIST SP 800-185 KMAC256(key = prk, customization = domain_context)` — ensuring
+//!   KMAC256 is ALWAYS keyed by secret entropy (never by a public domain label) and remains 100%
+//!   cryptographically independent of the `BLAKE3` branch!
 //! - Provides `dual_prf_nested_combine(ctx, k1, k2)` implementing the formal Dual-PRF combiner
 //!   `PRF_1(k1, ctx || k2) ⊕ PRF_2(k2, ctx || k1)` (secure if EITHER `k1` OR `k2` is secret AND
 //!   if EITHER `BLAKE3` OR `KMAC256` remains a PRF).
 
+use sha3::{Digest, Sha3_256};
 use shadow_types::SecretBytes;
 use tiny_keccak::{Hasher as _, Kmac};
 use zeroize::{Zeroize, Zeroizing};
@@ -18,23 +24,35 @@ pub fn dual_prf_derive_32(domain_context: &str, ikm: &[u8]) -> SecretBytes<32> {
 }
 
 /// Multi-input Dual-PRF combiner binding multiple independent cryptographic secrets & transcript
-/// with strict `u64` length framing on BOTH `BLAKE3` and `KMAC256` + stack zeroization.
+/// with strict `u64` length framing on BOTH `BLAKE3` and Extract-then-Expand `KMAC256` + stack zeroization.
 pub fn dual_prf_combine_parts(domain_context: &str, parts: &[&[u8]]) -> SecretBytes<32> {
     let mut b3 = blake3::Hasher::new_derive_key(domain_context);
     b3.update(&(parts.len() as u64).to_be_bytes());
 
-    let mut kmac = Kmac::v256(
-        domain_context.as_bytes(),
-        b"SHADOW-OMEGA-DUAL-PRF-KMAC256-v3",
-    );
+    // Branch 2 (Pure Keccak): Extract a secret 256-bit PRK from all input parts first so KMAC256's
+    // key parameter is ALWAYS secret entropy and `domain_context` occupies KMAC's customization slot!
+    let mut sha3_extract = Sha3_256::new();
+    sha3_extract.update(b"SHADOW-OMEGA-DUAL-PRF-KMAC-EXTRACT-v4:");
+    sha3_extract.update((domain_context.len() as u64).to_be_bytes());
+    sha3_extract.update(domain_context.as_bytes());
+    sha3_extract.update((parts.len() as u64).to_be_bytes());
+    for part in parts {
+        let len_be = (part.len() as u64).to_be_bytes();
+        b3.update(&len_be);
+        b3.update(part);
+        sha3_extract.update(len_be);
+        sha3_extract.update(part);
+    }
+    let kmac_prk = Zeroizing::new(<[u8; 32]>::from(sha3_extract.finalize()));
+
+    let mut kmac = Kmac::v256(&*kmac_prk, domain_context.as_bytes());
+    kmac.update(b"SHADOW-OMEGA-DUAL-PRF-KMAC256-EXPAND-v4:");
     kmac.update(&(domain_context.len() as u64).to_be_bytes());
     kmac.update(domain_context.as_bytes());
     kmac.update(&(parts.len() as u64).to_be_bytes());
 
     for part in parts {
         let len_be = (part.len() as u64).to_be_bytes();
-        b3.update(&len_be);
-        b3.update(part);
         kmac.update(&len_be);
         kmac.update(part);
     }

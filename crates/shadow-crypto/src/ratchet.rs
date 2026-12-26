@@ -45,8 +45,12 @@ const MAX_RETAINED_SPQR_EPOCHS: usize = 2;
 const MAX_SPQR_TOTAL_CHUNKS: u16 = 64;
 
 /// Chunk size for Hybrid `ML-KEM-1024 + HQC-256` SPQR fragments (`1536 B` fits inside 1 uniform `4096 B` cell,
-/// completing PK in 6 msgs and CT in 11 msgs!).
+/// completing PK in 6 systematic chunks and CT in 11 systematic chunks, plus 3 GF(256) Cauchy parity chunks!).
 pub const SPQR_CHUNK_BYTES: usize = 1536;
+
+/// Number of MDS GF(256) Cauchy erasure parity chunks appended to every SPQR PK/CT transmission.
+/// Tolerates up to 3 dropped mixnet packets per PQ key/ciphertext transfer without stalling PCS!
+pub const SPQR_ERASURE_PARITY_CHUNKS: u16 = 3;
 
 /// Automatic continuous SPQR Post-Quantum PCS rotation cadence (messages per epoch).
 pub const SPQR_ROTATE_EVERY_N_MESSAGES: u32 = 8;
@@ -938,7 +942,10 @@ impl TripleRatchetState {
         }
         if chunk.total_chunks == 0
             || chunk.total_chunks > MAX_SPQR_TOTAL_CHUNKS
-            || chunk.chunk_index >= chunk.total_chunks
+            || chunk.chunk_index
+                >= chunk
+                    .total_chunks
+                    .saturating_add(SPQR_ERASURE_PARITY_CHUNKS)
             || chunk.fragment.len() > SPQR_CHUNK_BYTES
         {
             return Err(ShadowError::Crypto("malformed SPQR chunk bounds"));
@@ -978,13 +985,9 @@ impl TripleRatchetState {
                 self.inbound_spqr_pk_buf
                     .entry(chunk.chunk_index)
                     .or_insert(chunk.fragment);
-                if self.inbound_spqr_pk_buf.len() == usize::from(chunk.total_chunks) {
-                    let mut full_pk = Vec::new();
-                    for i in 0..chunk.total_chunks {
-                        if let Some(part) = self.inbound_spqr_pk_buf.get(&i) {
-                            full_pk.extend_from_slice(part);
-                        }
-                    }
+                if self.inbound_spqr_pk_buf.len() >= usize::from(chunk.total_chunks) {
+                    let full_pk =
+                        reconstruct_spqr_erasure(&self.inbound_spqr_pk_buf, chunk.total_chunks)?;
                     self.inbound_spqr_pk_buf.clear();
                     self.inbound_spqr_pk_total = None;
 
@@ -1025,13 +1028,9 @@ impl TripleRatchetState {
                 self.inbound_spqr_ct_buf
                     .entry(chunk.chunk_index)
                     .or_insert(chunk.fragment);
-                if self.inbound_spqr_ct_buf.len() == usize::from(chunk.total_chunks) {
-                    let mut full_ct = Vec::new();
-                    for i in 0..chunk.total_chunks {
-                        if let Some(part) = self.inbound_spqr_ct_buf.get(&i) {
-                            full_ct.extend_from_slice(part);
-                        }
-                    }
+                if self.inbound_spqr_ct_buf.len() >= usize::from(chunk.total_chunks) {
+                    let full_ct =
+                        reconstruct_spqr_erasure(&self.inbound_spqr_ct_buf, chunk.total_chunks)?;
                     self.inbound_spqr_ct_buf.clear();
                     self.inbound_spqr_ct_total = None;
 
@@ -1271,18 +1270,183 @@ fn combine_triple_mk(mk_dr: &SecretBytes<32>, spqr_key: &SecretBytes<32>) -> Sec
     )
 }
 
+fn spqr_gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        let mask = (b & 1).wrapping_neg();
+        p ^= a & mask;
+        let hi = (a >> 7) & 1;
+        a <<= 1;
+        a ^= 0x1b & hi.wrapping_neg();
+        b >>= 1;
+    }
+    p
+}
+
+fn spqr_gf256_inv(a: u8) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    let mut res = 1u8;
+    let mut base = a;
+    let mut exp = 254u8;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            res = spqr_gf256_mul(res, base);
+        }
+        base = spqr_gf256_mul(base, base);
+        exp >>= 1;
+    }
+    res
+}
+
+/// Cauchy matrix entry `C[parity_row][col] = 1 / ((128 + parity_row) ^ col)` in `GF(2^8)`.
+/// Every square submatrix of a Cauchy matrix over `GF(2^8)` is provably invertible (MDS property!).
+fn spqr_cauchy_coeff(parity_row: usize, col: usize) -> u8 {
+    let x = 128u8.wrapping_add(parity_row as u8);
+    let y = col as u8;
+    spqr_gf256_inv(x ^ y)
+}
+
+/// Split `data` into `k` systematic chunks PLUS `SPQR_ERASURE_PARITY_CHUNKS` MDS GF(256) Cauchy parity chunks.
+/// Receiving ANY `k` out of `k + 3` chunks recovers `data` bit-for-bit without mixnet packet-loss stalls!
 fn chunk_bytes(epoch: u64, kind: SpqrChunkKind, data: &[u8]) -> Vec<SpqrChunk> {
-    let total = data.len().div_ceil(SPQR_CHUNK_BYTES) as u16;
-    data.chunks(SPQR_CHUNK_BYTES)
+    let mut framed = Vec::with_capacity(4 + data.len());
+    framed.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    framed.extend_from_slice(data);
+
+    let k = framed.len().div_ceil(SPQR_CHUNK_BYTES).max(1);
+    let shard_len = framed.len().div_ceil(k);
+    framed.resize(k * shard_len, 0u8);
+
+    let mut shards: Vec<Vec<u8>> = framed.chunks(shard_len).map(|s| s.to_vec()).collect();
+    let p_count = usize::from(SPQR_ERASURE_PARITY_CHUNKS);
+    for r in 0..p_count {
+        let mut parity = vec![0u8; shard_len];
+        for (c, src) in shards.iter().take(k).enumerate() {
+            let coeff = spqr_cauchy_coeff(r, c);
+            for (dst_b, &src_b) in parity.iter_mut().zip(src.iter()) {
+                *dst_b ^= spqr_gf256_mul(coeff, src_b);
+            }
+        }
+        shards.push(parity);
+    }
+
+    shards
+        .into_iter()
         .enumerate()
-        .map(|(idx, slice)| SpqrChunk {
+        .map(|(idx, fragment)| SpqrChunk {
             epoch,
             kind,
             chunk_index: idx as u16,
-            total_chunks: total,
-            fragment: slice.to_vec(),
+            total_chunks: k as u16,
+            fragment,
         })
         .collect()
+}
+
+/// Reconstruct original SPQR payload from ANY `k = total_chunks` systematic and/or GF(256) Cauchy parity chunks!
+fn reconstruct_spqr_erasure(
+    buf: &BTreeMap<u16, Vec<u8>>,
+    total_chunks: u16,
+) -> Result<Vec<u8>, ShadowError> {
+    let k = usize::from(total_chunks);
+    if k == 0 || buf.len() < k {
+        return Err(ShadowError::Crypto("insufficient SPQR erasure chunks"));
+    }
+
+    // Fast path: all `k` systematic chunks `0..k` are present directly!
+    let all_systematic = (0..total_chunks).all(|i| buf.contains_key(&i));
+    let raw_framed = if all_systematic {
+        let mut out = Vec::new();
+        for i in 0..total_chunks {
+            if let Some(part) = buf.get(&i) {
+                out.extend_from_slice(part);
+            }
+        }
+        out
+    } else {
+        let selected: Vec<(u16, &Vec<u8>)> = buf.iter().take(k).map(|(&i, v)| (i, v)).collect();
+        let shard_len = selected[0].1.len();
+        if shard_len == 0 || selected.iter().any(|(_, v)| v.len() != shard_len) {
+            return Err(ShadowError::Crypto(
+                "inconsistent SPQR erasure chunk lengths",
+            ));
+        }
+
+        // Build `k × k` encoding matrix + RHS shards and invert via GF(256) Gauss-Jordan elimination
+        let mut mat: Vec<Vec<u8>> = Vec::with_capacity(k);
+        let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(k);
+        for &(chunk_idx, frag) in &selected {
+            let idx = usize::from(chunk_idx);
+            let mut row = vec![0u8; k];
+            if idx < k {
+                row[idx] = 1;
+            } else {
+                let p_row = idx - k;
+                for (c, cell) in row.iter_mut().enumerate() {
+                    *cell = spqr_cauchy_coeff(p_row, c);
+                }
+            }
+            mat.push(row);
+            rhs.push(frag.clone());
+        }
+
+        for col in 0..k {
+            let pivot_row = (col..k)
+                .find(|&r| mat[r][col] != 0)
+                .ok_or(ShadowError::Crypto("singular SPQR GF(256) erasure matrix"))?;
+            if pivot_row != col {
+                mat.swap(col, pivot_row);
+                rhs.swap(col, pivot_row);
+            }
+            let inv_piv = spqr_gf256_inv(mat[col][col]);
+            for cell in mat[col].iter_mut().take(k).skip(col) {
+                *cell = spqr_gf256_mul(*cell, inv_piv);
+            }
+            for b in &mut rhs[col] {
+                *b = spqr_gf256_mul(*b, inv_piv);
+            }
+            let piv_row = mat[col].clone();
+            let piv_rhs = rhs[col].clone();
+            for r in 0..k {
+                if r == col {
+                    continue;
+                }
+                let factor = mat[r][col];
+                if factor != 0 {
+                    for (cell, &piv_val) in mat[r].iter_mut().zip(piv_row.iter()).take(k).skip(col)
+                    {
+                        *cell ^= spqr_gf256_mul(factor, piv_val);
+                    }
+                    for (dst, &src) in rhs[r].iter_mut().zip(piv_rhs.iter()) {
+                        *dst ^= spqr_gf256_mul(factor, src);
+                    }
+                }
+            }
+        }
+
+        let mut assembled = Vec::with_capacity(k * shard_len);
+        for shard in rhs {
+            assembled.extend_from_slice(&shard);
+        }
+        assembled
+    };
+
+    if raw_framed.len() < 4 {
+        return Err(ShadowError::Crypto("truncated SPQR framed payload"));
+    }
+    let orig_len =
+        u32::from_be_bytes([raw_framed[0], raw_framed[1], raw_framed[2], raw_framed[3]]) as usize;
+    if 4usize
+        .checked_add(orig_len)
+        .is_none_or(|end| end > raw_framed.len())
+    {
+        return Err(ShadowError::Crypto(
+            "invalid SPQR erasure payload length header",
+        ));
+    }
+    Ok(raw_framed[4..4 + orig_len].to_vec())
 }
 
 #[cfg(test)]
@@ -1435,6 +1599,84 @@ mod tests {
         assert_eq!(
             joiner.decrypt_message(&r2, aad).unwrap(),
             b"inviter-post-dh-2"
+        );
+    }
+
+    #[test]
+    fn spqr_gf256_cauchy_erasure_recovers_full_pq_epoch_despite_dropped_packets() {
+        // Direct erasure roundtrip dropping 3 systematic shards out of 11!
+        let sample = vec![0x5Au8; 16_000];
+        let chunks = chunk_bytes(1, SpqrChunkKind::Ciphertext, &sample);
+        let k = chunks[0].total_chunks;
+        assert_eq!(chunks.len(), usize::from(k + SPQR_ERASURE_PARITY_CHUNKS));
+
+        let mut received = BTreeMap::new();
+        for ch in chunks {
+            // Drop systematic chunks 0, 4, and 9 -> rely on all 3 Cauchy parity chunks!
+            if matches!(ch.chunk_index, 0 | 4 | 9) {
+                continue;
+            }
+            received.insert(ch.chunk_index, ch.fragment);
+        }
+        let recovered = reconstruct_spqr_erasure(&received, k).unwrap();
+        assert_eq!(recovered, sample);
+
+        // End-to-end ratchet test: drop 2 packets during PK transfer AND 2 packets during CT transfer!
+        let alice_id = ConversationIdentityKeypair::generate().unwrap();
+        let mut bob_pre = ResponderPrekeyState::generate(true).unwrap();
+        let (init_msg, a_sec) = initiate_pqxdh(&alice_id, &bob_pre.bundle).unwrap();
+        let b_sec = respond_pqxdh(&mut bob_pre, &init_msg).unwrap();
+        let aad = &a_sec.transcript_hash;
+
+        let mut alice = TripleRatchetState::init_initiator_from_pqxdh(
+            &a_sec,
+            bob_pre.bundle.signed_prekey_hybrid.x25519,
+            &alice_id.verifying_key,
+            &bob_pre.bundle.identity_verifying_key,
+        )
+        .unwrap();
+        let bob_spk_exp = bob_pre.signed_prekey.export_for_vault();
+        let mut bob = TripleRatchetState::init_responder_from_pqxdh(
+            &b_sec,
+            bob_spk_exp.x25519_secret,
+            bob_spk_exp.public.x25519,
+            &bob_pre.bundle.identity_verifying_key,
+            &alice_id.verifying_key,
+        );
+
+        alice.start_spqr_epoch().unwrap();
+        // Send 9 packets (6 systematic + 3 parity) and permanently drop packets #1 and #4!
+        for i in 0..9 {
+            let p = alice
+                .encrypt_message(format!("pk-loss-{i}").as_bytes(), aad)
+                .unwrap();
+            if i == 1 || i == 4 {
+                continue; // Permanently lost in mixnet!
+            }
+            let pt = bob.decrypt_message(&p, aad).unwrap();
+            assert_eq!(pt, format!("pk-loss-{i}").as_bytes());
+        }
+        assert_eq!(
+            bob.spqr_epoch(),
+            1,
+            "Bob must recover SPQR PK via GF(256) erasure parity despite 2 lost packets"
+        );
+
+        // Bob sends 14 CT packets (11 systematic + 3 parity); permanently drop packets #2 and #7!
+        for i in 0..14 {
+            let p = bob
+                .encrypt_message(format!("ct-loss-{i}").as_bytes(), aad)
+                .unwrap();
+            if i == 2 || i == 7 {
+                continue; // Permanently lost in mixnet!
+            }
+            let pt = alice.decrypt_message(&p, aad).unwrap();
+            assert_eq!(pt, format!("ct-loss-{i}").as_bytes());
+        }
+        assert_eq!(
+            alice.spqr_epoch(),
+            1,
+            "Alice must recover SPQR CT via GF(256) erasure parity despite 2 lost packets"
         );
     }
 }

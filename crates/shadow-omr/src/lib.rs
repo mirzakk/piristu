@@ -2,21 +2,21 @@
 
 //! Hardened Zero-Trust Single-Server Post-Quantum Ring-LWE Oblivious Message Retrieval (`shadow-omr`).
 //!
-//! ZERO-DEFECT HARDENING (`VLN-15`, `VLN-42`, `VLN-66`, `PRT-34` FIXED):
-//! 1. **Compact 23-Bit Packed Wire Encoding (`VLN-15`):**
-//!    `RlwePoly` serializes `1024 * 23 bits = 2944 bytes` (3× smaller than `Vec<i64>`!),
-//!    enforcing exact length validation BEFORE allocation!
-//! 2. **Precomputed NTT Twiddle Tables + Constant-Time Barrett Reduction (`VLN-15`, `VLN-42`):**
-//!    Eliminates variable-time 64-bit `rem_euclid(Q)` divisions and eliminates per-call twiddle
-//!    recomputation via `OnceLock<NttTables>` (~10× faster + constant-time arithmetic!).
-//! 3. **Constant-Time `encrypt_selector_bit` & `decode_bit_ct` (`VLN-42`):**
-//!    Zero secret-dependent branches; uses `subtle::ConditionallySelectable` + `ZeroizeOnDrop` on `RlwePoly`.
-//! 4. **64-Bit Verification Clues (`PRT-34`):**
-//!    Embeds 64 verification bits in the existing 1024 ring slots (`2^-64` false-positive rate, zero extra bytes!).
-//! 5. **Strict Key Validation & Fixed-Cap Constant-Count Batching (`VLN-66`):**
-//!    `OmrPublicKey::generate_clue` validates exact `N=1024` dimensions; `oblivious_retrieve_fixed_cap`
-//!    ALWAYS issues EXACTLY `fixed_queries` PIR queries (deferring overflow to the next round) so the
-//!    server learns ZERO bits about match count `K`!
+//! DUAL-RING ARCHITECTURE (Solves the OMR Clue Bandwidth Paradox while preserving 128-bit+ PQ PIR!):
+//! 1. **Compact Post-Quantum OMR Clue Ring (`CLUE_N = 1024`, `CLUE_Q = 12_289`, > 200-bit PQ Core-SVP):**
+//!    - Because OMR clue detection performs zero homomorphic multiplication and verifies only
+//!      `OMR_CLUE_CHECK_BITS = 64` slots (`2^-64` false-positive rate), `OmrClue` uses NewHope-1024
+//!      ring parameters with Kyber-style RLWE compression (`d_u = 10` bits on `c0` = `1,280 B`,
+//!      `d_v = 4` bits on `c1[0..64]` = `32 B`) -> **exact `1,312 B` per clue (`3.12×` smaller than
+//!      a `4,096 B` raw cell!)**. For a 512-slot bucket, Phase-1 clue download drops from `5.75 MiB`
+//!      down to **`656 KiB`** (genuine > 3× bandwidth reduction over downloading raw cells!).
+//! 2. **128-bit+ PQ Homomorphic Single-Server PIR Ring (`N = 2048`, `Q = 8_380_417`, `PACKED_POLY_BYTES = 5,888 B`):**
+//!    - Precomputed `OnceLock` NTT twiddle tables + constant-time Barrett reduction (zero divisions!).
+//!    - Seed-compressed 2D Matrix PIR keeps full 512-slot queries strictly **`< 96 KiB`** with a
+//!      `148.8×` worst-case homomorphic noise margin (`6σ ≈ 14,078 << Q/4 = 2,095,104`).
+//! 3. **Constant-Time Arithmetic & Fixed-Cap Batching:**
+//!    - Zero secret-dependent branches (`subtle::ConditionallySelectable`), `ZeroizeOnDrop` on all
+//!      secret polynomials, strict length validation before allocation, and constant-count PIR batching.
 
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 use subtle::{Choice, ConditionallySelectable};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Standardized 128-bit+ PQ Core-SVP Ring-LWE dimension (`N = 2048` -> 256 bytes per polynomial!).
+/// Standardized 128-bit+ PQ Core-SVP Ring-LWE dimension for Homomorphic PIR (`N = 2048` -> 256 bytes/poly).
 pub const N: usize = 2048;
 /// NIST FIPS 204 prime `q = 2^23 - 2^13 + 1 = 8_380_417` (`q - 1 = 1023 * 2^13`; `2*N = 4096` divides `q - 1`!).
 pub const Q: i64 = 8_380_417;
@@ -36,11 +36,30 @@ pub const PACKED_POLY_BYTES: usize = (N * 23) / 8;
 const RLWE_ERROR_CBD_ETA: usize = 21;
 /// Scaling factor for binary message coefficients (`Q / 2 = 4_190_208`).
 const DELTA: i64 = Q / 2;
-/// Number of clue verification bits embedded in the 1024 ring slots (`2^-64` FP rate — `PRT-34`).
+/// Number of clue verification bits embedded in the compact clue ring (`2^-64` FP rate).
 pub const OMR_CLUE_CHECK_BITS: usize = 64;
 /// Maximum homomorphic bucket size keeping worst-case noise `<< Q/4 (2_095_104)`.
 pub const MAX_HOMOMORPHIC_BUCKET_SLOTS: usize = 512;
 const PRIMITIVE_ROOT_MOD_Q: i64 = 5;
+
+/// Compact NewHope-1024 Ring-LWE dimension for OMR clues (> 200-bit PQ Core-SVP security!).
+pub const CLUE_N: usize = 1024;
+/// NTT-friendly prime `q_clue = 12_289` (`q_clue - 1 = 3 * 2^12`, so `2 * CLUE_N = 2048` divides `q_clue - 1`).
+pub const CLUE_Q: i64 = 12_289;
+/// Primitive root modulo `12_289`.
+const CLUE_PRIMITIVE_ROOT: i64 = 11;
+/// Scaling factor for clue check bits (`CLUE_Q / 2 = 6_144`).
+const CLUE_DELTA: i64 = CLUE_Q / 2;
+/// Centered Binomial error parameter `eta = 8` (`sigma = 2.0`, > 200-bit PQ Core-SVP for `N=1024, q=12289`).
+const CLUE_ERROR_CBD_ETA: usize = 8;
+/// Packed 14-bit representation for `CLUE_N = 1024` public-key coefficients (`1024 * 14 / 8 = 1,792 B`).
+pub const CLUE_PACKED_PK_BYTES: usize = (CLUE_N * 14) / 8;
+/// Compressed `d_u = 10`-bit representation for `c0` (`1024 * 10 / 8 = 1,280 B`).
+pub const OMR_CLUE_C0_BYTES: usize = (CLUE_N * 10) / 8;
+/// Compressed `d_v = 4`-bit representation for `c1[0..64]` (`64 * 4 / 8 = 32 B`).
+pub const OMR_CLUE_C1_HEAD_BYTES: usize = (OMR_CLUE_CHECK_BITS * 4) / 8;
+/// Total wire payload size of one compact PQ `OmrClue` (`1,280 + 32 = 1,312 B`, > 3× smaller than `4,096 B` cell!).
+pub const OMR_CLUE_TOTAL_BYTES: usize = OMR_CLUE_C0_BYTES + OMR_CLUE_C1_HEAD_BYTES;
 
 /// Constant-time Barrett reduction modulo `Q = 8_380_417` for any `x in [0, Q^2)` (`VLN-42`).
 /// Uses `mu = floor(2^46 / Q) = 8_396_807` (zero hardware division instruction!).
@@ -169,8 +188,8 @@ fn mod_pow_init(mut base: i64, mut exp: u64) -> i64 {
     res
 }
 
-/// Polynomial in `R_q = Z_8380417[x] / (x^1024 + 1)` with `ZeroizeOnDrop` (`VLN-42`)
-/// and compact 23-bit packed wire serialization (`2944 B` instead of `8192+ B` — `VLN-15`!).
+/// Polynomial in `R_q = Z_8380417[x] / (x^2048 + 1)` with `ZeroizeOnDrop`
+/// and compact 23-bit packed wire serialization (`5888 B` instead of `16384+ B`).
 #[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct RlwePoly(pub Vec<i64>);
 
@@ -181,7 +200,7 @@ impl Default for RlwePoly {
 }
 
 impl RlwePoly {
-    /// Pack `1024` coefficients in `[0, Q)` into exact `2944` bytes (23 bits/coeff).
+    /// Pack `2048` coefficients in `[0, Q)` into exact `5888` bytes (23 bits/coeff).
     pub fn pack_23bit(&self) -> Result<Vec<u8>, ShadowError> {
         self.validate()?;
         let mut out = vec![0u8; PACKED_POLY_BYTES];
@@ -202,7 +221,7 @@ impl RlwePoly {
         Ok(out)
     }
 
-    /// Unpack exact `2944` bytes into `1024` coefficients strictly verified `< Q`.
+    /// Unpack exact `5888` bytes into `2048` coefficients strictly verified `< Q`.
     pub fn unpack_23bit(bytes: &[u8]) -> Result<Self, ShadowError> {
         if bytes.len() != PACKED_POLY_BYTES {
             return Err(ShadowError::Mailbox(format!(
@@ -277,8 +296,8 @@ impl RlwePoly {
         )
     }
 
-    /// Fast `O(N log N)` Negacyclic Polynomial Multiplication in `Z_q[x] / (x^1024 + 1)` via precomputed NTT!
-    /// Zeroizes temporary NTT buffers (`VLN-42`).
+    /// Fast `O(N log N)` Negacyclic Polynomial Multiplication in `Z_q[x] / (x^2048 + 1)` via precomputed NTT!
+    /// Zeroizes temporary NTT buffers.
     pub fn mul_negacyclic(&self, other: &Self) -> Self {
         if self.0.len() != N || other.0.len() != N {
             return Self::default();
@@ -342,45 +361,287 @@ impl<'de> Deserialize<'de> for RlwePoly {
     }
 }
 
-/// Single RLWE ciphertext `(a, b = a*s + e + DELTA*m) in R_q^2` (~5.8 KiB packed!).
+/// Single RLWE ciphertext `(a, b = a*s + e + DELTA*m) in R_q^2` (`11,776 B` packed for `N = 2048`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RlweCiphertext {
     pub a: RlwePoly,
     pub b: RlwePoly,
 }
 
-/// Public RLWE key `(pk_a, pk_b = pk_a * s + e)` allowing senders to generate oblivious OMR clues!
+/// Compact polynomial in `R_{12289} = Z_{12289}[x] / (x^1024 + 1)` used for >200-bit PQ OMR clues.
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct CluePoly(pub Vec<i64>);
+
+impl Default for CluePoly {
+    fn default() -> Self {
+        Self(vec![0i64; CLUE_N])
+    }
+}
+
+impl CluePoly {
+    /// Validate exact compact clue ring dimension `CLUE_N = 1024` and coefficients in `[0, CLUE_Q)`.
+    pub fn validate(&self) -> Result<(), ShadowError> {
+        if self.0.len() != CLUE_N {
+            return Err(ShadowError::Mailbox(format!(
+                "invalid OMR clue polynomial dimension: expected {CLUE_N}, got {}",
+                self.0.len()
+            )));
+        }
+        if !self.0.iter().all(|&c| (0..CLUE_Q).contains(&c)) {
+            return Err(ShadowError::Mailbox(
+                "OMR clue polynomial contains out-of-range coefficient outside [0, CLUE_Q)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pack `1024` coefficients in `[0, 12289)` into exact `1,792` bytes (14 bits/coeff).
+    pub fn pack_14bit(&self) -> Result<Vec<u8>, ShadowError> {
+        self.validate()?;
+        let mut out = vec![0u8; CLUE_PACKED_PK_BYTES];
+        let mut bit_pos = 0usize;
+        for &raw_c in &self.0 {
+            let c = clue_normalize_ct(raw_c) as u32;
+            let byte_idx = bit_pos / 8;
+            let bit_off = bit_pos % 8;
+            let shifted = c << bit_off;
+            out[byte_idx] |= (shifted & 0xFF) as u8;
+            out[byte_idx + 1] |= ((shifted >> 8) & 0xFF) as u8;
+            if byte_idx + 2 < CLUE_PACKED_PK_BYTES {
+                out[byte_idx + 2] |= ((shifted >> 16) & 0xFF) as u8;
+            }
+            bit_pos += 14;
+        }
+        Ok(out)
+    }
+
+    /// Unpack exact `1,792` bytes into `1024` coefficients strictly verified `< CLUE_Q`.
+    pub fn unpack_14bit(bytes: &[u8]) -> Result<Self, ShadowError> {
+        if bytes.len() != CLUE_PACKED_PK_BYTES {
+            return Err(ShadowError::Mailbox(format!(
+                "invalid packed OMR clue poly byte len: expected {CLUE_PACKED_PK_BYTES}, got {}",
+                bytes.len()
+            )));
+        }
+        let mut coeffs = Vec::with_capacity(CLUE_N);
+        let mut bit_pos = 0usize;
+        for _ in 0..CLUE_N {
+            let byte_idx = bit_pos / 8;
+            let bit_off = bit_pos % 8;
+            let b0 = bytes[byte_idx] as u32;
+            let b1 = bytes[byte_idx + 1] as u32;
+            let b2 = if byte_idx + 2 < CLUE_PACKED_PK_BYTES {
+                bytes[byte_idx + 2] as u32
+            } else {
+                0
+            };
+            let word = b0 | (b1 << 8) | (b2 << 16);
+            let val = ((word >> bit_off) & 0x3FFF) as i64;
+            if val >= CLUE_Q {
+                return Err(ShadowError::Mailbox(
+                    "OMR clue packed coefficient >= CLUE_Q".into(),
+                ));
+            }
+            coeffs.push(val);
+            bit_pos += 14;
+        }
+        Ok(Self(coeffs))
+    }
+
+    /// Compress all `1024` coefficients to `d_u = 10` bits (`1,280 B`, Kyber-style RLWE rounding).
+    pub fn compress_10bit(&self) -> Result<Vec<u8>, ShadowError> {
+        self.validate()?;
+        let mut out = vec![0u8; OMR_CLUE_C0_BYTES];
+        for (group_idx, chunk) in self.0.as_chunks::<4>().0.iter().enumerate() {
+            let c0 = clue_compress_ct(clue_normalize_ct(chunk[0]), 10);
+            let c1 = clue_compress_ct(clue_normalize_ct(chunk[1]), 10);
+            let c2 = clue_compress_ct(clue_normalize_ct(chunk[2]), 10);
+            let c3 = clue_compress_ct(clue_normalize_ct(chunk[3]), 10);
+            let base = group_idx * 5;
+            out[base] = (c0 & 0xFF) as u8;
+            out[base + 1] = (((c0 >> 8) & 0x03) | ((c1 & 0x3F) << 2)) as u8;
+            out[base + 2] = (((c1 >> 6) & 0x0F) | ((c2 & 0x0F) << 4)) as u8;
+            out[base + 3] = (((c2 >> 4) & 0x3F) | ((c3 & 0x03) << 6)) as u8;
+            out[base + 4] = ((c3 >> 2) & 0xFF) as u8;
+        }
+        Ok(out)
+    }
+
+    /// Decompress `1,280` bytes of 10-bit compressed coefficients back into `R_{12289}`.
+    pub fn decompress_10bit(bytes: &[u8]) -> Result<Self, ShadowError> {
+        if bytes.len() != OMR_CLUE_C0_BYTES {
+            return Err(ShadowError::Mailbox(format!(
+                "invalid compressed OMR clue c0 len: expected {OMR_CLUE_C0_BYTES}, got {}",
+                bytes.len()
+            )));
+        }
+        let mut coeffs = Vec::with_capacity(CLUE_N);
+        for chunk in bytes.as_chunks::<5>().0 {
+            let b0 = u16::from(chunk[0]);
+            let b1 = u16::from(chunk[1]);
+            let b2 = u16::from(chunk[2]);
+            let b3 = u16::from(chunk[3]);
+            let b4 = u16::from(chunk[4]);
+            let c0 = b0 | ((b1 & 0x03) << 8);
+            let c1 = (b1 >> 2) | ((b2 & 0x0F) << 6);
+            let c2 = (b2 >> 4) | ((b3 & 0x3F) << 4);
+            let c3 = (b3 >> 6) | (b4 << 2);
+            coeffs.push(clue_decompress_ct(c0, 10));
+            coeffs.push(clue_decompress_ct(c1, 10));
+            coeffs.push(clue_decompress_ct(c2, 10));
+            coeffs.push(clue_decompress_ct(c3, 10));
+        }
+        Ok(Self(coeffs))
+    }
+
+    pub fn add(&self, other: &Self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .zip(other.0.iter())
+                .map(|(&a, &b)| clue_mod_add_ct(clue_normalize_ct(a), clue_normalize_ct(b)))
+                .collect(),
+        )
+    }
+
+    pub fn mul_negacyclic(&self, other: &Self) -> Self {
+        if self.0.len() != CLUE_N || other.0.len() != CLUE_N {
+            return Self::default();
+        }
+        let a_ntt = Zeroizing::new(clue_forward_negacyclic_ntt(&self.0));
+        let b_ntt = Zeroizing::new(clue_forward_negacyclic_ntt(&other.0));
+        let prod_ntt: Zeroizing<Vec<i64>> = Zeroizing::new(
+            a_ntt
+                .iter()
+                .zip(b_ntt.iter())
+                .map(|(&x, &y)| clue_mod_mul_ct(x, y))
+                .collect(),
+        );
+        Self(clue_inverse_negacyclic_ntt(&prod_ntt))
+    }
+}
+
+impl Serialize for CluePoly {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let packed = self.pack_14bit().map_err(serde::ser::Error::custom)?;
+        serializer.serialize_bytes(&packed)
+    }
+}
+
+impl<'de> Deserialize<'de> for CluePoly {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PackedCluePolyVisitor;
+        impl<'de> Visitor<'de> for PackedCluePolyVisitor {
+            type Value = CluePoly;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                write!(
+                    f,
+                    "exact {CLUE_PACKED_PK_BYTES} bytes of 14-bit packed OMR clue coefficients"
+                )
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                CluePoly::unpack_14bit(v).map_err(E::custom)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if let Some(hint) = seq.size_hint()
+                    && hint != CLUE_PACKED_PK_BYTES
+                {
+                    return Err(de::Error::custom("packed OMR clue poly length mismatch"));
+                }
+                let mut buf = Vec::with_capacity(CLUE_PACKED_PK_BYTES);
+                while let Some(b) = seq.next_element::<u8>()? {
+                    if buf.len() >= CLUE_PACKED_PK_BYTES {
+                        return Err(de::Error::custom("packed OMR clue poly buffer overflow"));
+                    }
+                    buf.push(b);
+                }
+                CluePoly::unpack_14bit(&buf).map_err(de::Error::custom)
+            }
+        }
+        deserializer.deserialize_bytes(PackedCluePolyVisitor)
+    }
+}
+
+fn deserialize_exact_bytes<'de, D, const LEN: usize>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ExactBytesVisitor<const LEN: usize>;
+    impl<'de, const LEN: usize> Visitor<'de> for ExactBytesVisitor<LEN> {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "exact {LEN} bytes")
+        }
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            if v.len() != LEN {
+                return Err(de::Error::custom("byte length mismatch"));
+            }
+            Ok(v.to_vec())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if let Some(hint) = seq.size_hint()
+                && hint != LEN
+            {
+                return Err(de::Error::custom("byte length mismatch"));
+            }
+            let mut buf = Vec::with_capacity(LEN);
+            while let Some(b) = seq.next_element::<u8>()? {
+                if buf.len() >= LEN {
+                    return Err(de::Error::custom("byte buffer overflow"));
+                }
+                buf.push(b);
+            }
+            if buf.len() != LEN {
+                return Err(de::Error::custom("truncated exact byte array"));
+            }
+            Ok(buf)
+        }
+    }
+    deserializer.deserialize_bytes(ExactBytesVisitor::<LEN>)
+}
+
+/// Compact Public RLWE Key `(pk_a_seed, pk_b = expand(pk_a_seed) * s_clue + e)` (`1,824 B` packed)
+/// allowing senders to generate `1,312 B` oblivious OMR clues (> 200-bit PQ security)!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmrPublicKey {
-    pub pk_a: RlwePoly,
-    pub pk_b: RlwePoly,
+    pub pk_a_seed: [u8; 32],
+    pub pk_b: CluePoly,
 }
 
-/// Indistinguishable post-quantum RLWE Clue attached to every bulletin-board post for OMR scanning!
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Compact Post-Quantum Ring-LWE OMR Clue (`1,312 B` total — `3.12×` smaller than `4,096 B` cell!):
+/// - `c0_packed`: 10-bit compressed `c0 in R_{12289}` (`1,280 B`)
+/// - `c1_head_packed`: 4-bit compressed `c1[0..64]` carrying all 64 check bits (`32 B`, `2^-64` FP rate)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmrClue {
-    pub c0: RlwePoly,
-    pub c1: RlwePoly,
+    #[serde(deserialize_with = "deserialize_exact_bytes::<_, OMR_CLUE_C0_BYTES>")]
+    pub c0_packed: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_exact_bytes::<_, OMR_CLUE_C1_HEAD_BYTES>")]
+    pub c1_head_packed: Vec<u8>,
 }
 
-/// Bulletin-board entry pairing an oblivious `OmrClue` with an encrypted fixed-size cell payload.
+/// Bulletin-board entry pairing an oblivious `OmrClue` (`1,312 B`) with an encrypted fixed-size cell payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmrBoardEntry {
     pub clue: OmrClue,
     pub payload: Vec<u8>,
 }
 
-/// Secret RLWE key (`ZeroizeOnDrop`) held strictly on the client device!
+/// Secret RLWE keys (`ZeroizeOnDrop`) held strictly on the client device:
+/// - `s`: `N = 2048, Q = 8_380_417` secret for 128-bit+ PQ Homomorphic Single-Server PIR
+/// - `s_clue`: `CLUE_N = 1024, CLUE_Q = 12_289` secret for > 200-bit PQ compact `1,312 B` OMR clues
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct RlweSecretKey {
     s: RlwePoly,
+    s_clue: CluePoly,
 }
 
 impl core::fmt::Debug for RlweSecretKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RlweSecretKey")
-            .field("ring_dim", &N)
-            .field("modulus_q", &Q)
+            .field("pir_ring_dim", &N)
+            .field("pir_modulus_q", &Q)
+            .field("clue_ring_dim", &CLUE_N)
+            .field("clue_modulus_q", &CLUE_Q)
             .finish()
     }
 }
@@ -522,31 +783,47 @@ pub struct SingleServerLatticePirResponse {
 }
 
 impl RlweSecretKey {
-    /// Generate a fresh 128-bit PQ ternary secret key `s in {-1, 0, 1}^1024`.
+    /// Generate fresh 128-bit+ PQ PIR (`N=2048`) and >200-bit PQ OMR clue (`N=1024`) ternary secret keys.
     pub fn generate() -> Result<Self, ShadowError> {
         Ok(Self {
             s: sample_cbd_poly(1)?,
+            s_clue: sample_clue_cbd_poly(1)?,
         })
     }
 
-    /// Derive the corresponding public RLWE key allowing senders to attach oblivious `OmrClue`s.
+    /// Derive the corresponding compact public RLWE key allowing senders to attach `1,312 B` oblivious `OmrClue`s.
     pub fn public_key(&self) -> Result<OmrPublicKey, ShadowError> {
-        let pk_a = sample_uniform_poly()?;
-        let e = sample_cbd_poly(RLWE_ERROR_CBD_ETA)?;
-        let pk_b = pk_a.mul_negacyclic(&self.s).add(&e);
-        Ok(OmrPublicKey { pk_a, pk_b })
+        let mut pk_a_seed = [0u8; 32];
+        fill_hybrid_random(&mut pk_a_seed)?;
+        let pk_a = expand_clue_uniform_poly_from_seed(&pk_a_seed);
+        let e = sample_clue_cbd_poly(CLUE_ERROR_CBD_ETA)?;
+        let pk_b = pk_a.mul_negacyclic(&self.s_clue).add(&e);
+        Ok(OmrPublicKey { pk_a_seed, pk_b })
     }
 
-    /// Check whether an `OmrClue` on the bulletin board is addressed to THIS recipient
-    /// using all `OMR_CLUE_CHECK_BITS = 64` verification bits (`2^-64` FP rate — `PRT-34`!).
+    /// Check whether a compact `1,312 B` `OmrClue` on the bulletin board is addressed to THIS recipient
+    /// using all `OMR_CLUE_CHECK_BITS = 64` verification bits (`2^-64` FP rate, constant-time!).
     pub fn detect_clue(&self, clue: &OmrClue) -> bool {
-        if clue.c0.validate().is_err() || clue.c1.validate().is_err() {
+        if clue.c0_packed.len() != OMR_CLUE_C0_BYTES
+            || clue.c1_head_packed.len() != OMR_CLUE_C1_HEAD_BYTES
+        {
             return false;
         }
-        let d = clue.c1.sub(&clue.c0.mul_negacyclic(&self.s));
+        let Ok(c0) = CluePoly::decompress_10bit(&clue.c0_packed) else {
+            return false;
+        };
+        let prod = c0.mul_negacyclic(&self.s_clue);
         let mut all_ones = Choice::from(1u8);
-        for &c in d.0.iter().take(OMR_CLUE_CHECK_BITS) {
-            let bit = decode_bit_ct(c);
+        for i in 0..OMR_CLUE_CHECK_BITS {
+            let packed_byte = clue.c1_head_packed[i / 2];
+            let nibble = if (i & 1) == 0 {
+                u16::from(packed_byte & 0x0F)
+            } else {
+                u16::from(packed_byte >> 4)
+            };
+            let c1_i = clue_decompress_ct(nibble, 4);
+            let d_i = clue_mod_sub_ct(c1_i, prod.0[i]);
+            let bit = decode_clue_bit_ct(d_i);
             all_ones &= bit;
         }
         bool::from(all_ones)
@@ -739,28 +1016,45 @@ impl RlweSecretKey {
 }
 
 impl OmrPublicKey {
-    /// Sender generates an indistinguishable `N=1024` RLWE `OmrClue` with 64 verification bits (`PRT-34`, `VLN-66`)!
+    /// Sender generates an indistinguishable `1,312 B` compact PQ Ring-LWE `OmrClue`
+    /// (`CLUE_N = 1024, CLUE_Q = 12_289`, 64 check bits, `2^-64` FP rate, `3.12×` smaller than `4,096 B` cell!).
     pub fn generate_clue(&self) -> Result<OmrClue, ShadowError> {
-        // VLN-66 FIX: Validate key dimensions BEFORE multiplying so malformed keys NEVER leak small noise!
-        self.pk_a.validate()?;
+        // Validate public key dimensions BEFORE multiplying so malformed keys NEVER leak small noise!
         self.pk_b.validate()?;
-        let r = sample_cbd_poly(1)?;
-        let e0 = sample_cbd_poly(RLWE_ERROR_CBD_ETA)?;
-        let e1 = sample_cbd_poly(RLWE_ERROR_CBD_ETA)?;
+        let pk_a = expand_clue_uniform_poly_from_seed(&self.pk_a_seed);
+        let r = sample_clue_cbd_poly(1)?;
+        let e0 = sample_clue_cbd_poly(CLUE_ERROR_CBD_ETA)?;
+        let e1 = sample_clue_cbd_poly(CLUE_ERROR_CBD_ETA)?;
 
-        let c0 = self.pk_a.mul_negacyclic(&r).add(&e0);
-        let mut c1 = self.pk_b.mul_negacyclic(&r).add(&e1);
-        for coeff in c1.0.iter_mut().take(OMR_CLUE_CHECK_BITS) {
-            *coeff = mod_add_ct(*coeff, DELTA);
+        let c0 = pk_a.mul_negacyclic(&r).add(&e0);
+        let c1_full = self.pk_b.mul_negacyclic(&r).add(&e1);
+
+        let c0_packed = c0.compress_10bit()?;
+        let mut c1_head_packed = vec![0u8; OMR_CLUE_C1_HEAD_BYTES];
+        for i in 0..OMR_CLUE_CHECK_BITS {
+            let shifted = clue_mod_add_ct(c1_full.0[i], CLUE_DELTA);
+            let nibble = (clue_compress_ct(shifted, 4) & 0x0F) as u8;
+            if (i & 1) == 0 {
+                c1_head_packed[i / 2] |= nibble;
+            } else {
+                c1_head_packed[i / 2] |= nibble << 4;
+            }
         }
-        Ok(OmrClue { c0, c1 })
+        Ok(OmrClue {
+            c0_packed,
+            c1_head_packed,
+        })
     }
 
-    /// Generate a uniform random decoy clue (for cover bulletin-board posts).
+    /// Generate a uniform random `1,312 B` decoy clue (indistinguishable from real clues under Ring-LWE).
     pub fn generate_dummy_clue() -> Result<OmrClue, ShadowError> {
+        let mut c0_packed = vec![0u8; OMR_CLUE_C0_BYTES];
+        let mut c1_head_packed = vec![0u8; OMR_CLUE_C1_HEAD_BYTES];
+        fill_hybrid_random(&mut c0_packed)?;
+        fill_hybrid_random(&mut c1_head_packed)?;
         Ok(OmrClue {
-            c0: sample_uniform_poly()?,
-            c1: sample_uniform_poly()?,
+            c0_packed,
+            c1_head_packed,
         })
     }
 }
@@ -963,6 +1257,263 @@ fn inverse_negacyclic_ntt(ntt_vals: &[i64]) -> Vec<i64> {
     out
 }
 
+// ============================================================================
+// Compact OMR Clue Ring (`CLUE_N = 1024`, `CLUE_Q = 12_289`) Constant-Time NTT
+// ============================================================================
+
+#[inline(always)]
+fn clue_barrett_reduce_u64(x: u64) -> i64 {
+    const Q_U64: u64 = CLUE_Q as u64;
+    const MU: u64 = (1u64 << 32) / Q_U64;
+    let q_hat = (x.wrapping_mul(MU)) >> 32;
+    let mut r = x.wrapping_sub(q_hat.wrapping_mul(Q_U64)) as i64;
+    let ge_q = Choice::from((((r - CLUE_Q) >> 63) & 1) as u8 ^ 1);
+    r = i64::conditional_select(&r, &(r - CLUE_Q), ge_q);
+    let ge_q2 = Choice::from((((r - CLUE_Q) >> 63) & 1) as u8 ^ 1);
+    r = i64::conditional_select(&r, &(r - CLUE_Q), ge_q2);
+    let lt_0 = Choice::from(((r >> 63) & 1) as u8);
+    i64::conditional_select(&r, &(r + CLUE_Q), lt_0)
+}
+
+#[inline(always)]
+fn clue_mod_add_ct(a: i64, b: i64) -> i64 {
+    let s = a + b;
+    let ge = Choice::from((((s - CLUE_Q) >> 63) & 1) as u8 ^ 1);
+    i64::conditional_select(&s, &(s - CLUE_Q), ge)
+}
+
+#[inline(always)]
+fn clue_mod_sub_ct(a: i64, b: i64) -> i64 {
+    let d = a - b;
+    let neg = Choice::from(((d >> 63) & 1) as u8);
+    i64::conditional_select(&d, &(d + CLUE_Q), neg)
+}
+
+#[inline(always)]
+fn clue_mod_mul_ct(a: i64, b: i64) -> i64 {
+    clue_barrett_reduce_u64((a as u64).wrapping_mul(b as u64))
+}
+
+#[inline(always)]
+fn clue_normalize_ct(c: i64) -> i64 {
+    const SHIFT: i64 = 4096 * CLUE_Q;
+    clue_barrett_reduce_u64(c.wrapping_add(SHIFT) as u64)
+}
+
+/// Constant-time Kyber-style RLWE compression: `round((2^d / CLUE_Q) * x) mod 2^d` (zero division!).
+#[inline(always)]
+fn clue_compress_ct(x: i64, d: u32) -> u16 {
+    const INV_Q_SHIFT40: u128 = (1u128 << 40).div_ceil(CLUE_Q as u128);
+    let num = ((x as u64) << d) + ((CLUE_Q as u64) / 2);
+    let q_res = (((num as u128) * INV_Q_SHIFT40) >> 40) as u64;
+    (q_res & ((1u64 << d) - 1)) as u16
+}
+
+/// Constant-time Kyber-style RLWE decompression: `round((CLUE_Q / 2^d) * y)`.
+#[inline(always)]
+fn clue_decompress_ct(y: u16, d: u32) -> i64 {
+    (((u64::from(y) * (CLUE_Q as u64)) + (1u64 << (d - 1))) >> d) as i64
+}
+
+/// Branchless constant-time clue bit decode mod `CLUE_Q = 12_289`.
+#[inline(always)]
+fn decode_clue_bit_ct(coeff: i64) -> Choice {
+    let c = clue_normalize_ct(coeff);
+    let q_minus_c = CLUE_Q - c;
+    let c_lt_qc = Choice::from((((c - q_minus_c) >> 63) & 1) as u8);
+    let dist_zero = i64::conditional_select(&q_minus_c, &c, c_lt_qc);
+    let d_signed = c - CLUE_DELTA;
+    let d_neg = Choice::from(((d_signed >> 63) & 1) as u8);
+    let dist_delta = i64::conditional_select(&d_signed, &(-d_signed), d_neg);
+    let diff = dist_delta - dist_zero;
+    Choice::from(((diff >> 63) & 1) as u8)
+}
+
+struct ClueNttTables {
+    bitrev: [usize; CLUE_N],
+    psi_pows: [i64; CLUE_N],
+    psi_inv_pows: [i64; CLUE_N],
+    fwd_stage_roots: Vec<Vec<i64>>,
+    inv_stage_roots: Vec<Vec<i64>>,
+    inv_n: i64,
+}
+
+static CLUE_NTT_TABLES: OnceLock<ClueNttTables> = OnceLock::new();
+
+fn clue_mod_pow_init(mut base: i64, mut exp: u64) -> i64 {
+    let mut res = 1i64;
+    base = base.rem_euclid(CLUE_Q);
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            res = clue_mod_mul_ct(res, base);
+        }
+        base = clue_mod_mul_ct(base, base);
+        exp >>= 1;
+    }
+    res
+}
+
+fn clue_ntt_tables() -> &'static ClueNttTables {
+    CLUE_NTT_TABLES.get_or_init(|| {
+        let mut bitrev = [0usize; CLUE_N];
+        let mut j = 0usize;
+        for slot in &mut bitrev {
+            *slot = j;
+            let mut bit = CLUE_N >> 1;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+        }
+        let psi = clue_mod_pow_init(
+            CLUE_PRIMITIVE_ROOT,
+            ((CLUE_Q - 1) / (2 * CLUE_N as i64)) as u64,
+        );
+        let psi_inv = clue_mod_pow_init(psi, (CLUE_Q - 2) as u64);
+        let mut psi_pows = [0i64; CLUE_N];
+        let mut psi_inv_pows = [0i64; CLUE_N];
+        let mut p = 1i64;
+        let mut pi = 1i64;
+        for i in 0..CLUE_N {
+            psi_pows[i] = p;
+            psi_inv_pows[i] = pi;
+            p = clue_mod_mul_ct(p, psi);
+            pi = clue_mod_mul_ct(pi, psi_inv);
+        }
+        let omega_n = clue_mod_mul_ct(psi, psi);
+        let omega_inv = clue_mod_pow_init(omega_n, (CLUE_Q - 2) as u64);
+        let mut fwd_stage_roots = Vec::new();
+        let mut inv_stage_roots = Vec::new();
+        let mut len = 2usize;
+        while len <= CLUE_N {
+            let half = len / 2;
+            let wlen_f = clue_mod_pow_init(omega_n, (CLUE_N / len) as u64);
+            let wlen_i = clue_mod_pow_init(omega_inv, (CLUE_N / len) as u64);
+            let mut rf = Vec::with_capacity(half);
+            let mut ri = Vec::with_capacity(half);
+            let mut wf = 1i64;
+            let mut wi = 1i64;
+            for _ in 0..half {
+                rf.push(wf);
+                ri.push(wi);
+                wf = clue_mod_mul_ct(wf, wlen_f);
+                wi = clue_mod_mul_ct(wi, wlen_i);
+            }
+            fwd_stage_roots.push(rf);
+            inv_stage_roots.push(ri);
+            len <<= 1;
+        }
+        let inv_n = clue_mod_pow_init(CLUE_N as i64, (CLUE_Q - 2) as u64);
+        ClueNttTables {
+            bitrev,
+            psi_pows,
+            psi_inv_pows,
+            fwd_stage_roots,
+            inv_stage_roots,
+            inv_n,
+        }
+    })
+}
+
+fn clue_ntt_inplace(a: &mut [i64], invert: bool) {
+    let tbl = clue_ntt_tables();
+    for (i, &j) in tbl.bitrev.iter().enumerate().take(CLUE_N) {
+        if i < j {
+            a.swap(i, j);
+        }
+    }
+    let stages = if invert {
+        &tbl.inv_stage_roots
+    } else {
+        &tbl.fwd_stage_roots
+    };
+    let mut len = 2usize;
+    for stage_roots in stages {
+        let half = len / 2;
+        for start in (0..CLUE_N).step_by(len) {
+            for (k, &w) in stage_roots.iter().enumerate() {
+                let u = a[start + k];
+                let v = clue_mod_mul_ct(a[start + k + half], w);
+                a[start + k] = clue_mod_add_ct(u, v);
+                a[start + k + half] = clue_mod_sub_ct(u, v);
+            }
+        }
+        len <<= 1;
+    }
+    if invert {
+        for x in a.iter_mut() {
+            *x = clue_mod_mul_ct(*x, tbl.inv_n);
+        }
+    }
+}
+
+fn clue_forward_negacyclic_ntt(poly: &[i64]) -> Vec<i64> {
+    let tbl = clue_ntt_tables();
+    let mut out = vec![0i64; CLUE_N];
+    for i in 0..CLUE_N {
+        out[i] = clue_mod_mul_ct(clue_normalize_ct(poly[i]), tbl.psi_pows[i]);
+    }
+    clue_ntt_inplace(&mut out, false);
+    out
+}
+
+fn clue_inverse_negacyclic_ntt(ntt_vals: &[i64]) -> Vec<i64> {
+    let tbl = clue_ntt_tables();
+    let mut out = ntt_vals.to_vec();
+    clue_ntt_inplace(&mut out, true);
+    for (i, x) in out.iter_mut().enumerate() {
+        *x = clue_mod_mul_ct(*x, tbl.psi_inv_pows[i]);
+    }
+    out
+}
+
+fn expand_clue_uniform_poly_from_seed(seed: &[u8; 32]) -> CluePoly {
+    let mut h = blake3::Hasher::new_keyed(seed);
+    h.update(b"SHADOW-OMR-CLUE-PK-A-V4");
+    let mut xof = h.finalize_xof();
+    let mut coeffs = Vec::with_capacity(CLUE_N);
+    let mut raw = [0u8; 256];
+    while coeffs.len() < CLUE_N {
+        xof.fill(&mut raw);
+        for chunk in raw.as_chunks::<2>().0 {
+            let v = i64::from(u16::from_be_bytes(*chunk) & 0x3FFF);
+            if v < CLUE_Q {
+                coeffs.push(v);
+                if coeffs.len() == CLUE_N {
+                    break;
+                }
+            }
+        }
+    }
+    CluePoly(coeffs)
+}
+
+fn sample_clue_cbd_poly(eta: usize) -> Result<CluePoly, ShadowError> {
+    let bits_per_coeff = eta * 2;
+    let total_bytes = (CLUE_N * bits_per_coeff).div_ceil(8);
+    let mut raw = Zeroizing::new(vec![0u8; total_bytes]);
+    fill_hybrid_random(&mut raw)?;
+    let mut coeffs = Vec::with_capacity(CLUE_N);
+    let mut bit_pos = 0usize;
+    for _ in 0..CLUE_N {
+        let mut a = 0i64;
+        let mut c = 0i64;
+        for _ in 0..eta {
+            let b = (raw[bit_pos / 8] >> (bit_pos % 8)) & 1;
+            a += i64::from(b);
+            bit_pos += 1;
+        }
+        for _ in 0..eta {
+            let b = (raw[bit_pos / 8] >> (bit_pos % 8)) & 1;
+            c += i64::from(b);
+            bit_pos += 1;
+        }
+        coeffs.push(clue_mod_sub_ct(a, c));
+    }
+    Ok(CluePoly(coeffs))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -972,7 +1523,7 @@ mod tests {
     fn packed_23bit_rlwe_poly_compresses_3x_and_roundtrips_exactly() {
         let poly = sample_uniform_poly().unwrap();
         let packed = poly.pack_23bit().unwrap();
-        assert_eq!(packed.len(), PACKED_POLY_BYTES); // 2944 B vs 8192+ B!
+        assert_eq!(packed.len(), PACKED_POLY_BYTES); // 5888 B vs 16384+ B!
         let unpacked = RlwePoly::unpack_23bit(&packed).unwrap();
         assert_eq!(poly, unpacked);
     }
@@ -987,7 +1538,16 @@ mod tests {
         assert_eq!(prod.0[0], Q - 1);
         assert!(prod.0[1..].iter().all(|&c| c == 0));
 
-        // Out-of-range coefficient MUST fail `validate()` (`FAZ 5`)!
+        // Verify exact negacyclic NTT in compact clue ring Z_12289[x]/(x^1024 + 1)
+        let mut ca = CluePoly::default();
+        let mut cb = CluePoly::default();
+        ca.0[CLUE_N - 1] = 1;
+        cb.0[1] = 1;
+        let cprod = ca.mul_negacyclic(&cb);
+        assert_eq!(cprod.0[0], CLUE_Q - 1);
+        assert!(cprod.0[1..].iter().all(|&c| c == 0));
+
+        // Out-of-range coefficient MUST fail `validate()`!
         let mut bad = RlwePoly::default();
         bad.0[5] = Q + 7;
         assert!(bad.validate().is_err());
@@ -1015,18 +1575,42 @@ mod tests {
     }
 
     #[test]
-    fn pq_128bit_n1024_omr_64bit_clue_and_fixed_cap_batching_work_cleanly() {
+    fn compact_pq_omr_clue_beats_raw_4096b_cell_by_over_3x_and_fixed_cap_works() {
         let alice_sk = RlweSecretKey::generate().unwrap();
         let alice_pk = alice_sk.public_key().unwrap();
         let bob_sk = RlweSecretKey::generate().unwrap();
         let bob_pk = bob_sk.public_key().unwrap();
 
-        // Malformed public key dimension MUST be rejected (`VLN-66`)!
+        // Malformed public key dimension MUST be rejected!
         let bad_pk = OmrPublicKey {
-            pk_a: RlwePoly(vec![1; 10]),
-            pk_b: RlwePoly(vec![1; 10]),
+            pk_a_seed: [0u8; 32],
+            pk_b: CluePoly(vec![1; 10]),
         };
         assert!(bad_pk.generate_clue().is_err());
+
+        // Verify compact wire size solves the 11,776 B bandwidth paradox (>3x smaller than 4,096 B cell!)
+        let sample_clue = alice_pk.generate_clue().unwrap();
+        let clue_wire = postcard::to_allocvec(&sample_clue).unwrap();
+        assert_eq!(
+            sample_clue.c0_packed.len() + sample_clue.c1_head_packed.len(),
+            OMR_CLUE_TOTAL_BYTES
+        );
+        assert!(
+            clue_wire.len() < 1_360,
+            "compact PQ OmrClue must be >3x smaller than 4,096 B raw cell, got {} B",
+            clue_wire.len()
+        );
+        // 512 clues = ~658 KiB vs 2,048 KiB raw cells -> >3x genuine savings!
+        assert!(clue_wire.len() * 512 < 700 * 1024);
+
+        // Stress-test 32 independent clues (0 false negatives, 0 false positives)
+        for _ in 0..32 {
+            let c_a = alice_pk.generate_clue().unwrap();
+            assert!(alice_sk.detect_clue(&c_a));
+            assert!(!bob_sk.detect_clue(&c_a));
+            let c_d = OmrPublicKey::generate_dummy_clue().unwrap();
+            assert!(!alice_sk.detect_clue(&c_d));
+        }
 
         let mut board = Vec::new();
         for i in 0..16u8 {
@@ -1039,7 +1623,7 @@ mod tests {
             };
             let mut payload = vec![i.wrapping_mul(19); 256];
             if i == 9 {
-                let secret = b"N=1024-Q=8380417-128bit-PQ-OMR-Zero-Trust-Payload!";
+                let secret = b"N=2048-PIR-and-Compact-1312B-PQ-OMR-Clue-Zero-Trust!";
                 payload[..secret.len()].copy_from_slice(secret);
             }
             board.push(OmrBoardEntry { clue, payload });
@@ -1049,7 +1633,7 @@ mod tests {
         let (found, deferred) = alice_sk.oblivious_retrieve_fixed_cap(&board, 2).unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(deferred, vec![14]);
-        assert!(found[1].starts_with(b"N=1024-Q=8380417-128bit-PQ-OMR-Zero-Trust-Payload!"));
+        assert!(found[1].starts_with(b"N=2048-PIR-and-Compact-1312B-PQ-OMR-Clue-Zero-Trust!"));
         assert!(!alice_sk.detect_clue(&board[3].clue));
     }
 }

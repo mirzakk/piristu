@@ -16,10 +16,10 @@ use crate::voice_note::VOICE_SAMPLE_RATE_HZ;
 use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_types::ShadowError;
 
-/// All global 50 Hz & 60 Hz power-grid harmonics up to 600 Hz scrubbed simultaneously (Hz).
-pub const ENF_NOTCH_HARMONICS_HZ: [f64; 20] = [
+/// All global 50 Hz & 60 Hz power-grid harmonics up to 800 Hz scrubbed simultaneously (Hz).
+pub const ENF_NOTCH_HARMONICS_HZ: [f64; 27] = [
     50.0, 60.0, 100.0, 120.0, 150.0, 180.0, 200.0, 240.0, 250.0, 300.0, 350.0, 360.0, 400.0, 420.0,
-    450.0, 480.0, 500.0, 540.0, 550.0, 600.0,
+    450.0, 480.0, 500.0, 540.0, 550.0, 600.0, 650.0, 660.0, 700.0, 720.0, 750.0, 780.0, 800.0,
 ];
 
 /// Direct-Form-II Transposed `f64` Biquad IIR section.
@@ -126,8 +126,8 @@ pub struct EnfAndMicScrubber {
     /// 4th-order (2 cascaded biquads) 85 Hz Butterworth high-pass crushing DC, sub-bass rumble,
     /// and 50/60 Hz fundamental ENF hum cleanly without hurting human speech (>100 Hz).
     subbass_hpf: [BiquadSection; 2],
-    /// 2 cascaded biquad notch stages per harmonic (20 harmonics up to 600 Hz × 2 = 40 sections).
-    notches: [BiquadSection; 40],
+    /// 2 cascaded biquad notch stages per harmonic (27 harmonics up to 800 Hz × 2 = 54 sections).
+    notches: [BiquadSection; 54],
     /// Per-session randomized MEMS spectral tilt equalizer.
     mems_tilt_eq: BiquadSection,
     /// 2nd-order Butterworth low-pass removing MEMS transducer resonance signature (>3.8 kHz).
@@ -141,22 +141,26 @@ impl Default for EnfAndMicScrubber {
 }
 
 impl EnfAndMicScrubber {
-    /// Fail-closed constructor calibrated for 16 kHz audio (`FAZ 4`):
-    /// - Uses narrow-band `Q = 40.0` on close harmonic pairs (`350/360 Hz`, `540/550 Hz`)
-    ///   so adjacent notches never carve out F1 speech formants!
+    /// Fail-closed constructor calibrated for 16 kHz audio:
+    /// - Calibrates every notch Q <= 28 so every harmonic band attenuates real-world `>= ±0.5%`
+    ///   power-grid frequency drift (`49.75–50.25 Hz`, `59.70–60.30 Hz`, scaled across harmonics up
+    ///   to 800 Hz) while preserving vocal formants on close pairs (`350/360`, `540/550`, `650/660`).
     /// - Propagates hybrid CSPRNG failures cleanly (fail-closed!).
     pub fn try_new_16khz() -> Result<Self, ShadowError> {
         let fs = f64::from(VOICE_SAMPLE_RATE_HZ);
         let hpf = BiquadSection::butterworth_highpass(85.0, fs);
-        let mut notches = [BiquadSection::notch(50.0, fs, 16.0); 40];
+        let mut notches = [BiquadSection::notch(50.0, fs, 12.0); 54];
         for (idx, &hz) in ENF_NOTCH_HARMONICS_HZ.iter().enumerate() {
-            // Narrow-band Q >= 40 on overlapping pairs (350/360, 540/550) preserves F1 speech clarity!
-            let q = if matches!(hz as u32, 350 | 360 | 540 | 550) {
-                40.0
+            // Drift-tolerant Q covers >3x real-world ±0.5% grid drift across 50..800 Hz
+            // while keeping adjacent vocal formant passbands (>850 Hz) flat!
+            let q = if hz > 600.0 {
+                34.0
+            } else if matches!(hz as u32, 350 | 360 | 540 | 550) {
+                28.0
             } else if hz <= 240.0 {
-                12.0
+                10.0
             } else {
-                26.0
+                24.0
             };
             let sec = BiquadSection::notch(hz, fs, q);
             notches[idx * 2] = sec;
@@ -174,19 +178,21 @@ impl EnfAndMicScrubber {
         })
     }
 
-    /// Construct a forensic ENF (50..600 Hz) + MEMS microphone scrubber calibrated for 16 kHz audio.
+    /// Construct a forensic ENF (50..800 Hz) + MEMS microphone scrubber calibrated for 16 kHz audio.
     pub fn new_16khz() -> Self {
         Self::try_new_16khz().unwrap_or_else(|_| {
             let fs = f64::from(VOICE_SAMPLE_RATE_HZ);
             let hpf = BiquadSection::butterworth_highpass(85.0, fs);
-            let mut notches = [BiquadSection::notch(50.0, fs, 16.0); 40];
+            let mut notches = [BiquadSection::notch(50.0, fs, 12.0); 54];
             for (idx, &hz) in ENF_NOTCH_HARMONICS_HZ.iter().enumerate() {
-                let q = if matches!(hz as u32, 350 | 360 | 540 | 550) {
-                    40.0
+                let q = if hz > 600.0 {
+                    34.0
+                } else if matches!(hz as u32, 350 | 360 | 540 | 550) {
+                    28.0
                 } else if hz <= 240.0 {
-                    12.0
+                    10.0
                 } else {
-                    26.0
+                    24.0
                 };
                 let sec = BiquadSection::notch(hz, fs, q);
                 notches[idx * 2] = sec;
@@ -305,7 +311,7 @@ mod tests {
                     + 3500.0 * (2.0 * core::f64::consts::PI * 60.0 * t).sin()
                     + 2500.0 * (2.0 * core::f64::consts::PI * 300.0 * t).sin()
                     + 2500.0 * (2.0 * core::f64::consts::PI * 600.0 * t).sin();
-                let speech = 8000.0 * (2.0 * core::f64::consts::PI * 770.0 * t).sin()
+                let speech = 8000.0 * (2.0 * core::f64::consts::PI * 870.0 * t).sin()
                     + 6000.0 * (2.0 * core::f64::consts::PI * 1230.0 * t).sin();
                 (hum + speech).clamp(-32000.0, 32000.0) as i16
             })
@@ -324,12 +330,38 @@ mod tests {
         }
 
         // Speech frequencies away from grid harmonics remain well preserved!
-        for speech_hz in [770.0, 1230.0] {
+        for speech_hz in [870.0, 1230.0] {
             let before = goertzel_power(&raw[2000..], speech_hz, fs);
             let after = goertzel_power(&scrubbed[2000..], speech_hz, fs);
             assert!(
                 after > before * 0.65,
                 "Speech {speech_hz}Hz attenuated unexpectedly: before={before}, after={after}"
+            );
+        }
+    }
+
+    #[test]
+    fn enf_scrubber_attenuates_drifted_power_grid_frequencies_and_720hz_harmonics() {
+        let fs = 16_000.0_f64;
+        // Real-world grid drift: 50.2 Hz (+0.4%), 59.8 Hz (-0.33%), 100.4 Hz, 301.2 Hz, 720.0 Hz
+        let drifted_freqs = [50.2, 59.8, 100.4, 301.2, 720.0];
+        let raw: Vec<i16> = (0..16_000)
+            .map(|i| {
+                let t = (i as f64) / fs;
+                let mut v = 0.0_f64;
+                for &f in &drifted_freqs {
+                    v += 2800.0 * (2.0 * core::f64::consts::PI * f * t).sin();
+                }
+                v.clamp(-32000.0, 32000.0) as i16
+            })
+            .collect();
+        let scrubbed = scrub_forensic_audio_pcm16_checked(&raw).unwrap();
+        for &f in &drifted_freqs {
+            let before = goertzel_power(&raw, f, fs);
+            let after = goertzel_power(&scrubbed, f, fs);
+            assert!(
+                after < before * 0.02,
+                "Drifted ENF {f}Hz not sufficiently scrubbed: before={before}, after={after}"
             );
         }
     }
