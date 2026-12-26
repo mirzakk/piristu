@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --workspace --all-targets --locked
-          CARGO_PROFILE_RELEASE_LTO=thin cargo test --workspace --release --locked
+          CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 cargo test --workspace --release --locked
 
       - name: Check all 30 LibFuzzer Targets Compile Cleanly
         shell: bash
@@ -85,11 +85,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ocaml-nox build-essential
+          sudo apt-get install -y ocaml build-essential
           curl -fsSL https://proverif.inria.fr/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
           echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif2.05.tar.gz" | sha256sum -c -
           tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
-          (cd /tmp/proverif2.05 && ./build)
+          (cd /tmp/proverif2.05 && ./build -nointeract)
           PROVERIF=/tmp/proverif2.05/proverif
           for pv in specs/formal/protocol_model.pv specs/formal/pake_weaksecret_model.pv specs/formal/anonymity_diff_model.pv; do
             echo "=== ProVerif: $pv ==="
