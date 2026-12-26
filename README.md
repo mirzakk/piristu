@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/mirzakk/piristu/actions/workflows/ci.yml"><img src="https://github.com/mirzakk/piristu/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/mirzakk/piristu/releases/latest"><img src="https://img.shields.io/github/v/release/mirzakk/piristu?label=release&color=00b4d8" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Non--Commercial%20Personal%20Only%20(PNPL--1.0)-crimson.svg" alt="License: Piristu Non-Commercial Personal Use Only (PNPL-1.0)" /></a>
   <img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg" alt="Rust 2024 Edition" />
   <img src="https://img.shields.io/badge/unsafe__code-forbid%20(19%2F21)-brightgreen.svg" alt="Forbid Unsafe Code" />
@@ -22,10 +23,14 @@
   <a href="#architecture-overview">Architecture</a> ·
   <a href="#four-security-pillars">Security Pillars</a> ·
   <a href="#comparison">Comparison</a> ·
+  <a href="#verified-releases">Downloads</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="#verification--audits">Verification</a> ·
   <a href="SECURITY.md">Security Policy</a>
 </p>
+
+> [!IMPORTANT]
+> **Source-Available · Personal Non-Commercial Use Only (`PNPL-1.0`):** Piristu is published for individual privacy protection and independent security auditing. All commercial, corporate, SaaS/hosted-relay, enterprise, government/defense, relicensing, and commercial AI/ML training uses are **strictly prohibited** without prior written authorization from the author. See [LICENSE](LICENSE), [IP_AND_PATENTS.md](IP_AND_PATENTS.md), and [NOTICE](NOTICE).
 
 ---
 
@@ -129,6 +134,21 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete 21-crate dependency map 
 
 ---
 
+## Verified Releases
+
+Prebuilt reproducible CI artifacts (3-ABI Android APKs + Linux `x86_64` hardened daemon binaries + `SHA256SUMS.txt`) are published on **[GitHub Releases](https://github.com/mirzakk/piristu/releases/latest)**:
+
+```bash
+# Download release assets and verify exact SHA-256 checksums
+sha256sum -c SHA256SUMS.txt
+```
+
+- `piristu-v1.0.0-android-release-unsigned.apk` — R8-hardened, 3-ABI stripped, bit-for-bit reproducible Release APK (sign with your own Android keystore via `apksigner` or verify against your own local build)
+- `piristu-v1.0.0-android-debug.apk` — Directly installable Android Debug build for testing & evaluation
+- `piristu-v1.0.0-daemons-linux-x86_64.tar.gz` — Prebuilt `shadow-mixnode`, `shadow-box`, and `shadow-delegate` Linux `x86_64` binaries
+
+---
+
 ## Build from Source
 
 ### Prerequisites
@@ -219,4 +239,5 @@ Every push and pull request is verified automatically by [.github/workflows/ci.y
 - **Security Vulnerabilities:** Please **never** open public issues for security bugs. Report privately via [GitHub Security Advisories](https://github.com/mirzakk/piristu/security/advisories/new) following [SECURITY.md](SECURITY.md).
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).
 - **Changelog:** Release history is tracked in [CHANGELOG.md](CHANGELOG.md).
-- **License & IP Protection:** Licensed under the **[Piristu Proprietary Non-Commercial Personal Use & Full IP Reservation License v1.0 (PNPL-1.0)](LICENSE)** (see also [IP_AND_PATENTS.md](IP_AND_PATENTS.md)) — **strictly for individual personal non-commercial use; all copyrights, moral rights, trade secrets, trademarks, and patent rights are strictly reserved**, and all commercial, corporate, SaaS, enterprise, government, and commercial AI training uses are prohibited without prior written authorization from the author. Third-party dependencies retain their own open-source licenses.
+- **Citation:** Academic and security-audit citation metadata are provided in [CITATION.cff](CITATION.cff).
+- **License & IP Protection:** Licensed under the **[Piristu Proprietary Non-Commercial Personal Use & Full IP Reservation License v1.0 (PNPL-1.0)](LICENSE)** (see also [IP_AND_PATENTS.md](IP_AND_PATENTS.md) and [NOTICE](NOTICE)) — **strictly for individual personal non-commercial use; all copyrights, moral rights, trade secrets, trademarks, and patent rights are strictly reserved**, and all commercial, corporate, SaaS, enterprise, government, and commercial AI training uses are prohibited without prior written authorization from the author. Third-party dependencies retain their own open-source licenses.

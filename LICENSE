@@ -62,8 +62,8 @@ Mandatory Conditions:
      and relicense as part of Piristu, while remaining subject to this License
      for all other recipients.
   3. You MUST NOT redistribute copies, forks, compiled binaries, or derivative
-     works publicly or privately to facilitate Commercial Use or without prior
-     written permission from the Licensor while this repository is private.
+     works to facilitate Commercial Use, bypass this License, or imply official
+     Piristu endorsement without prior written permission from the Licensor.
 
 ================================================================================
 4. STRICT PATENT RIGHTS RESERVATION & ANTI-LITIGATION CLAUSE
@@ -85,12 +85,12 @@ Mandatory Conditions:
      cross-claim, or counterclaim alleging that Piristu (or any component
      thereof) directly or contributorily infringes any patent, ALL rights
      granted to you under this License terminate IMMEDIATELY and AUTOMATICALLY.
-  d) CONFIDENTIALITY & NOVELTY PRESERVATION (PRIVATE REPOSITORY): While this
-     repository is maintained as private, any authorized viewer owes a strict
-     duty of confidentiality and MUST NOT publicly disclose, publish, mirror,
-     leak, or redistribute any code, protocol architecture, or specification,
-     so as to preserve all trade-secret protections and international patent
-     novelty rights of the Licensor.
+  d) PUBLIC SOURCE-AVAILABLE RESERVATION & PRIOR ART PROTECTION: Making this
+     source code publicly inspectable for transparency and security auditing
+     does NOT place the Software in the public domain, does NOT waive any
+     copyright, moral, trademark, or patent right of the Licensor, and
+     establishes public prior art barring third parties from patenting Piristu's
+     original architecture or protocol compositions against the Licensor.
 
 ================================================================================
 5. STRICTLY PROHIBITED USES (ZERO COMMERCIAL USE)

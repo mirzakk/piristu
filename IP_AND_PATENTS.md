@@ -20,7 +20,7 @@ No permission is granted for commercial reproduction, redistribution, sublicensi
 - **All Patent Rights Strictly Reserved:** No express, implied, or estoppel-based patent license is granted for any commercial use, hosted service, enterprise integration, or competing derivative work.
 - **No Patenting by Recipients:** Inspecting or compiling this repository does not entitle any third party to file patent, utility-model, or design applications covering Piristu's architecture, multi-network splitting, protocol orchestration, or derivative improvements.
 - **Defensive Patent Retaliation:** Any entity or individual asserting a patent claim against Piristu immediately and automatically loses all rights under [LICENSE](LICENSE).
-- **Important Legal Note on Formal Patent Grants:** A software license protects *copyright* and *reserves/restricts patent rights contractually*, but **registered patent exclusivity is granted solely by statutory patent offices** (e.g., **TÜRKPATENT**, **EPO**, **USPTO**, **WIPO PCT**). Maintaining this repository as **Private** preserves **absolute patent novelty** and **trade-secret status** prior to any formal patent filing. Do **not** publish confidential inventive claims publicly before filing with a patent office.
+- **Public Source-Available Transparency & Prior Art:** Public availability of this source code enables independent cryptographic auditing and establishes public prior art preventing third parties from patenting Piristu's original architecture against the author, while **granting zero commercial rights and zero implied patent licenses**. Statutory registered patent grants remain governed by national/international patent offices (e.g., **TÜRKPATENT**, **EPO**, **USPTO**, **WIPO PCT**).
 
 ---
 
