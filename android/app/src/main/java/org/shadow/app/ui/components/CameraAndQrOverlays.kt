@@ -1,5 +1,7 @@
 package org.shadow.app.ui.components
 
+import org.shadow.app.ui.trEnNow
+
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -157,9 +159,9 @@ fun QrCodeScannerOverlay(
                                             val (got, total) = multipartAssembler.progress()
                                             previewView.post {
                                                 multipartStatus = if (assembled != null) {
-                                                    "Tamamlandı!"
+                                                    trEnNow("Tamamlandı!", "Complete!")
                                                 } else {
-                                                    "PQ-QR taranıyor: $got / $total"
+                                                    trEnNow("PQ-QR taranıyor: $got / $total", "Scanning PQ-QR: $got / $total")
                                                 }
                                             }
                                             if (assembled != null && deliveredOnce.compareAndSet(false, true)) {
@@ -195,9 +197,9 @@ fun QrCodeScannerOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("Kamera izni gerekli", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(trEnNow("Kamera izni gerekli", "Camera permission required"), color = Color.White, fontWeight = FontWeight.Bold)
                 Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
-                    Text("Kamera İzni Ver")
+                    Text(trEnNow("Kamera İzni Ver", "Grant Camera Permission"))
                 }
             }
         }
@@ -219,7 +221,7 @@ fun QrCodeScannerOverlay(
                 }
             }
             IconButton(onClick = onDismiss) {
-                Icon(Icons.Rounded.Close, contentDescription = "Kapat", tint = Color.White)
+                Icon(Icons.Rounded.Close, contentDescription = trEnNow("Kapat", "Close"), tint = Color.White)
             }
         }
     }
@@ -337,7 +339,7 @@ fun RamCameraRedactionOverlay(
                         .padding(bottom = 36.dp)
                         .size(72.dp),
                 ) {
-                    Icon(Icons.Rounded.CameraAlt, contentDescription = "Çek", modifier = Modifier.size(32.dp))
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = trEnNow("Çek", "Capture"), modifier = Modifier.size(32.dp))
                 }
             }
         } else {
@@ -378,7 +380,7 @@ fun RamCameraRedactionOverlay(
             ) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
-                    contentDescription = "Sansürlenecek fotoğraf",
+                    contentDescription = trEnNow("Sansürlenecek fotoğraf", "Photo to redact"),
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -422,7 +424,7 @@ fun RamCameraRedactionOverlay(
                     }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Yeniden Çek")
+                        Text(trEnNow("Yeniden Çek", "Retake"))
                     }
                     Button(
                         onClick = {
@@ -443,7 +445,7 @@ fun RamCameraRedactionOverlay(
                                 } else {
                                     android.widget.Toast.makeText(
                                         context,
-                                        "Fotoğraf CDR güvenlik taramasından geçemedi",
+                                        trEnNow("Fotoğraf CDR güvenlik taramasından geçemedi", "Photo failed isolated CDR security sanitization"),
                                         android.widget.Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -453,7 +455,7 @@ fun RamCameraRedactionOverlay(
                     ) {
                         Icon(Icons.Rounded.Check, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Temizle & Gönder")
+                        Text(trEnNow("Temizle & Gönder", "Sanitize & Send"))
                     }
                 }
             }
@@ -469,12 +471,12 @@ fun RamCameraRedactionOverlay(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = if (capturedBitmap == null) "RAM Kamera (Galeriye Kaydetmez)" else "Yüzleri kapatmak için parmağınızla çizin",
+                text = if (capturedBitmap == null) trEnNow("RAM Kamera (Galeriye Kaydetmez)", "RAM Camera (Never saves to Gallery)") else trEnNow("Yüzleri kapatmak için parmağınızla çizin", "Draw with your finger to redact faces"),
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
             )
             IconButton(onClick = onDismiss) {
-                Icon(Icons.Rounded.Close, contentDescription = "Kapat", tint = Color.White)
+                Icon(Icons.Rounded.Close, contentDescription = trEnNow("Kapat", "Close"), tint = Color.White)
             }
         }
     }

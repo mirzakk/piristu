@@ -1,5 +1,7 @@
 package org.shadow.app.ui.camouflage
 
+import org.shadow.app.ui.trEnNow
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -276,18 +278,18 @@ fun DecoyNotesScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Notlar", color = MaterialTheme.colorScheme.onBackground, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            Text(trEnNow("Notlar", "Notes"), color = MaterialTheme.colorScheme.onBackground, fontSize = 24.sp, fontWeight = FontWeight.Bold)
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                label = { Text("Notlarda ara...") },
+                label = { Text(trEnNow("Notlarda ara...", "Search notes...")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
-                label = { Text(if (editingIndex != null) "Notu düzenle..." else "Yeni not ekle...") },
+                label = { Text(if (editingIndex != null) trEnNow("Notu düzenle...", "Edit note...") else trEnNow("Yeni not ekle...", "Add new note...")) },
                 modifier = Modifier.fillMaxWidth()
             )
             Button(
@@ -310,7 +312,7 @@ fun DecoyNotesScreen(
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(if (editingIndex != null) "Güncelle" else "Kaydet")
+                Text(if (editingIndex != null) trEnNow("Güncelle", "Update") else trEnNow("Kaydet", "Save"))
             }
             Spacer(modifier = Modifier.height(4.dp))
             val visibleIndexed = notes.mapIndexed { i, n -> i to n }
@@ -335,7 +337,7 @@ fun DecoyNotesScreen(
                                 editingIndex = origIdx
                                 draft = note
                             }) {
-                                Icon(Icons.Rounded.Edit, contentDescription = "Düzenle", tint = MaterialTheme.colorScheme.primary)
+                                Icon(Icons.Rounded.Edit, contentDescription = trEnNow("Düzenle", "Edit"), tint = MaterialTheme.colorScheme.primary)
                             }
                             IconButton(onClick = {
                                 if (origIdx in notes.indices) {
@@ -343,7 +345,7 @@ fun DecoyNotesScreen(
                                     AppCamouflageManager.saveDecoyNotes(context, notes.toList())
                                 }
                             }) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Sil", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = trEnNow("Sil", "Delete"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }

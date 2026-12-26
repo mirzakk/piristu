@@ -1,5 +1,7 @@
 package org.shadow.app.ui.vault
 
+import org.shadow.app.ui.trEnNow
+
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -133,7 +135,11 @@ private class ZeroizablePinBuffer(private val capacity: Int = 64) {
     }
 }
 
-private val QuickBioPresets = listOf("Müsait", "Meşgul", "Toplantıda", "Available")
+private fun quickBioPresets(): List<String> = listOf(
+    trEnNow("Müsait", "Available"),
+    trEnNow("Meşgul", "Busy"),
+    trEnNow("Toplantıda", "In a meeting"),
+)
 private val AvatarSwatchColors = listOf(
     Color(0xFF0EA5E9),
     Color(0xFF10B981),
@@ -166,7 +172,7 @@ fun OnboardingWizardScreen(
     var pinPadShuffle by remember { mutableIntStateOf(0) }
 
     var displayName by remember { mutableStateOf("") }
-    var bio by remember { mutableStateOf("Müsait") }
+    var bio by remember { mutableStateOf(trEnNow("Müsait", "Available")) }
     var avatarSeed by remember { mutableIntStateOf(0) }
     var avatarBytes by remember { mutableStateOf<ByteArray?>(null) }
     var avatarFilename by remember { mutableStateOf<String?>(null) }
@@ -192,7 +198,7 @@ fun OnboardingWizardScreen(
                         avatarBytes = clean
                         avatarFilename = "profil.png"
                     } else {
-                        android.widget.Toast.makeText(context, "Profil görseli CDR taramasından geçemedi", android.widget.Toast.LENGTH_SHORT).show()
+                        android.widget.Toast.makeText(context, trEnNow("Profil görseli CDR taramasından geçemedi", "Profile image failed isolated CDR security check"), android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -305,7 +311,7 @@ fun OnboardingWizardScreen(
                             )
                             Text(
                                 text = trEn(
-                                    "Telefon numarası veya e-posta gerekmez. Sohbetleriniz otomatik olarak gizli tutulur.",
+                                    trEnNow("Telefon numarası veya e-posta gerekmez. Sohbetleriniz otomatik olarak gizli tutulur.", "No phone number or email required. Your chats stay private automatically."),
                                     "No phone number or email required. Your chats stay private automatically."
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -400,7 +406,7 @@ fun OnboardingWizardScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                QuickBioPresets.take(3).forEach { preset ->
+                                quickBioPresets().forEach { preset ->
                                     FilterChip(
                                         selected = bio == preset,
                                         onClick = { bio = preset },
@@ -412,7 +418,7 @@ fun OnboardingWizardScreen(
                             if (restoreShdwB64 != null) {
                                 Text(
                                     text = trEn(
-                                        "✓ .shdw yedeği seçildi — kurulum tamamlanınca otomatik geri yüklenecek",
+                                        trEnNow("✓ .shdw yedeği seçildi — kurulum tamamlanınca otomatik geri yüklenecek", "✓ .shdw backup selected — will restore automatically after setup"),
                                         "✓ .shdw backup attached — will restore automatically after PIN setup"
                                     ),
                                     color = MaterialTheme.colorScheme.primary,
@@ -592,7 +598,7 @@ fun OnboardingWizardScreen(
                                                 } else {
                                                     localPinError = trEnLang(
                                                         lang,
-                                                        "PIN kodları eşleşmedi, lütfen tekrar deneyin.",
+                                                        trEnNow("PIN kodları eşleşmedi, lütfen tekrar deneyin.", "PINs do not match, please try again."),
                                                         "PINs did not match. Please try again."
                                                     )
                                                     confirmPinBuf.clear()
@@ -632,7 +638,7 @@ fun OnboardingWizardScreen(
                             )
                             Text(
                                 text = trEn(
-                                    "Mesajlarınız, sesli aramalarınız ve dosyalarınız cihazınızda otomatik olarak uçtan uca korunur.",
+                                    trEnNow("Mesajlarınız, sesli aramalarınız ve dosyalarınız cihazınızda otomatik olarak uçtan uca korunur.", "Your messages, voice calls, and files are end-to-end protected automatically."),
                                     "Messages, calls, and files are end-to-end protected automatically on your device."
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -671,7 +677,7 @@ fun OnboardingWizardScreen(
                                                 )
                                                 Text(
                                                     trEn(
-                                                        "Yem Hesap, Gizli 3. Bölme veya Acil Sıfırlama PIN'i ekle",
+                                                        trEnNow("Yem Hesap, Gizli 3. Bölme veya Acil Sıfırlama PIN'i ekle", "Add Decoy, Hidden 3rd Slot, or Emergency Panic Wipe PIN"),
                                                         "Optional Duress Decoy, Hidden 3rd Compartment, or Panic Wipe PIN"
                                                     ),
                                                     style = MaterialTheme.typography.bodySmall,
@@ -778,7 +784,7 @@ fun OnboardingWizardScreen(
                                     if (sameDuress || sameHidden || samePanic) {
                                         localPinError = trEnLang(
                                             lang,
-                                            "Yem, Gizli 3. ve Acil İmha PIN'leri ana kilit veya birbirleriyle aynı olamaz!",
+                                            trEnNow("Yem, Gizli 3. ve Acil İmha PIN'leri ana kilit veya birbirleriyle aynı olamaz!", "Decoy, Hidden 3rd, and Panic Wipe PINs cannot match the main lock or each other!"),
                                             "Duress, Hidden 3rd, and Panic PINs must be distinct from the main lock and each other!"
                                         )
                                         return@Button
@@ -809,8 +815,8 @@ fun OnboardingWizardScreen(
                                     hiddenPinLen = 0
                                     emergencyPinLen = 0
                                     val draft = OnboardingProfileDraft(
-                                        displayName = displayName.trim().ifBlank { "Kullanıcı" },
-                                        bio = bio.trim().ifBlank { "Müsait" },
+                                        displayName = displayName.trim().ifBlank { trEnNow("Kullanıcı", "User") },
+                                        bio = bio.trim().ifBlank { trEnNow("Müsait", "Available") },
                                         avatarColorSeed = avatarSeed,
                                         avatarBytes = avatarBytes,
                                         avatarFilename = avatarFilename,

@@ -1,5 +1,7 @@
 package org.shadow.app.ui.stories
 
+import org.shadow.app.ui.trEnNow
+
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
@@ -132,7 +134,7 @@ fun StoriesScreen(
                         draftPhotoBytes = clean
                         showComposer = true
                     } else {
-                        android.widget.Toast.makeText(context, "Görsel CDR taramasından geçemedi", android.widget.Toast.LENGTH_SHORT).show()
+                        android.widget.Toast.makeText(context, trEnNow("Görsel CDR taramasından geçemedi", "Image failed isolated CDR security check"), android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -216,12 +218,12 @@ fun StoriesScreen(
                             ShadowAvatar(name = current.authorName, size = 38.dp)
                             Column {
                                 Text(
-                                    text = if (current.isSelf) "Durumum" else current.authorName,
+                                    text = if (current.isSelf) trEnNow("Durumum", "My Status") else current.authorName,
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
                                 )
                                 Text(
-                                    text = formatTimeLabel(current.createdAtUnix).ifBlank { "Az önce" },
+                                    text = formatTimeLabel(current.createdAtUnix).ifBlank { trEnNow("Az önce", "Just now") },
                                     color = Color.White.copy(alpha = 0.8f),
                                     fontSize = 12.sp,
                                 )
@@ -233,11 +235,11 @@ fun StoriesScreen(
                                     onDeleteStory(current.storyIdHex)
                                     viewerList = emptyList()
                                 }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Sil", tint = Color.White)
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = trEnNow("Sil", "Delete"), tint = Color.White)
                                 }
                             }
                             IconButton(onClick = { viewerList = emptyList() }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Kapat", tint = Color.White)
+                                Icon(Icons.Rounded.Close, contentDescription = trEnNow("Kapat", "Close"), tint = Color.White)
                             }
                         }
                     }
@@ -268,7 +270,7 @@ fun StoriesScreen(
                             if (bmp != null) {
                                 Image(
                                     bitmap = bmp.asImageBitmap(),
-                                    contentDescription = "Durum Fotoğrafı",
+                                    contentDescription = trEnNow("Durum Fotoğrafı", "Status Photo"),
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -281,7 +283,7 @@ fun StoriesScreen(
                                     color = Color.White.copy(alpha = 0.16f),
                                 ) {
                                     Text(
-                                        text = "📷 Şifreli Fotoğraf Yükleniyor...",
+                                        text = trEnNow("📷 Şifreli Fotoğraf Yükleniyor...", "📷 Loading Encrypted Photo..."),
                                         color = Color.White,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -330,7 +332,7 @@ fun StoriesScreen(
                             OutlinedTextField(
                                 value = replyInput,
                                 onValueChange = { replyInput = it },
-                                placeholder = { Text("Yanıt yaz...", color = Color.White.copy(alpha = 0.7f)) },
+                                placeholder = { Text(trEnNow("Yanıt yaz...", "Write a reply..."), color = Color.White.copy(alpha = 0.7f)) },
                                 singleLine = true,
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f),
@@ -344,7 +346,7 @@ fun StoriesScreen(
                                     }
                                 },
                             ) {
-                                Icon(Icons.Rounded.Send, contentDescription = "Yanıtla", tint = Color.White)
+                                Icon(Icons.Rounded.Send, contentDescription = trEnNow("Yanıtla", "Reply"), tint = Color.White)
                             }
                         }
                     }
@@ -366,7 +368,7 @@ fun StoriesScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("Durum", fontWeight = FontWeight.Bold) },
+                title = { Text(trEnNow("Durum", "Status"), fontWeight = FontWeight.Bold) },
             )
         },
         floatingActionButton = {
@@ -392,7 +394,7 @@ fun StoriesScreen(
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     shape = CircleShape,
                 ) {
-                    Icon(Icons.Rounded.CameraAlt, contentDescription = "Fotoğraflı durum")
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = trEnNow("Fotoğraflı durum", "Photo status"))
                 }
             }
         },
@@ -435,7 +437,7 @@ fun StoriesScreen(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         Icons.Rounded.Add,
-                                        contentDescription = "Ekle",
+                                        contentDescription = trEnNow("Ekle", "Add"),
                                         tint = MaterialTheme.colorScheme.onPrimary,
                                         modifier = Modifier.size(16.dp),
                                     )
@@ -445,12 +447,12 @@ fun StoriesScreen(
                     }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Durumum", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyLarge)
+                        Text(trEnNow("Durumum", "My Status"), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyLarge)
                         Text(
                             text = if (myStories.isEmpty()) {
-                                "Durum güncellemesi eklemek için dokunun"
+                                trEnNow("Durum güncellemesi eklemek için dokunun", "Tap to add a status update")
                             } else {
-                                "${myStories.size} aktif paylaşım · 24 saat sonra kaybolur"
+                                trEnNow("${myStories.size} aktif paylaşım · 24 saat sonra kaybolur", "${myStories.size} active updates · expires in 24h")
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -461,7 +463,7 @@ fun StoriesScreen(
 
             if (recentPeerAuthors.isNotEmpty()) {
                 item {
-                    SectionHeader("Son Güncellemeler")
+                    SectionHeader(trEnNow("Son Güncellemeler", "Recent Updates"))
                 }
                 items(recentPeerAuthors, key = { it.first().storyIdHex }) { authorStories ->
                     val latest = authorStories.first()
@@ -478,7 +480,7 @@ fun StoriesScreen(
 
             if (viewedPeerAuthors.isNotEmpty()) {
                 item {
-                    SectionHeader("Görülen Güncellemeler")
+                    SectionHeader(trEnNow("Görülen Güncellemeler", "Viewed Updates"))
                 }
                 items(viewedPeerAuthors, key = { it.first().storyIdHex }) { authorStories ->
                     val latest = authorStories.first()
@@ -496,9 +498,9 @@ fun StoriesScreen(
                 item {
                     EmptyStateView(
                         icon = Icons.Rounded.AutoStories,
-                        title = "Henüz kişi durumu yok",
-                        subtitle = "Kişileriniz 24 saatlik fotoğraf veya metin durumu paylaştığında burada görünür. Tüm paylaşımlar uçtan uca şifrelidir.",
-                        actionLabel = "Durum Paylaş",
+                        title = trEnNow("Henüz kişi durumu yok", "No contact updates yet"),
+                        subtitle = trEnNow("Kişileriniz 24 saatlik fotoğraf veya metin durumu paylaştığında burada görünür. Tüm paylaşımlar uçtan uca şifrelidir.", "When contacts share 24-hour photo or text updates they appear here. All updates are end-to-end encrypted."),
+                        actionLabel = trEnNow("Durum Paylaş", "Share Status"),
                         onAction = { showComposer = true },
                     )
                 }
@@ -510,7 +512,7 @@ fun StoriesScreen(
         val previewGradient = StoryBgPalettes[draftPalette % StoryBgPalettes.size]
         AlertDialog(
             onDismissRequest = { showComposer = false },
-            title = { Text("Yeni Durum Paylaş", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Yeni Durum Paylaş", "New Status Update"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(
@@ -522,7 +524,7 @@ fun StoriesScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = draftText.ifBlank { if (draftPhotoBytes != null) "📷 Fotoğraf seçildi" else "Bir şeyler yazın..." },
+                            text = draftText.ifBlank { if (draftPhotoBytes != null) trEnNow("📷 Fotoğraf seçildi", "📷 Photo selected") else trEnNow("Bir şeyler yazın...", "Write something...") },
                             color = Color.White,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center,
@@ -546,7 +548,7 @@ fun StoriesScreen(
                     OutlinedTextField(
                         value = draftText,
                         onValueChange = { draftText = it },
-                        label = { Text("Durum metni veya fotoğraf açıklaması") },
+                        label = { Text(trEnNow("Durum metni veya fotoğraf açıklaması", "Status text or photo caption")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -562,11 +564,11 @@ fun StoriesScreen(
                         }
                     },
                 ) {
-                    Text("Paylaş (24s)")
+                    Text(trEnNow("Paylaş (24s)", "Share (24h)"))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showComposer = false }) { Text("İptal") }
+                TextButton(onClick = { showComposer = false }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
     }
@@ -604,7 +606,7 @@ private fun StoryRowItem(
         Column(modifier = Modifier.weight(1f)) {
             Text(story.authorName, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyLarge)
             Text(
-                text = formatTimeLabel(story.createdAtUnix).ifBlank { "Az önce" },
+                text = formatTimeLabel(story.createdAtUnix).ifBlank { trEnNow("Az önce", "Just now") },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

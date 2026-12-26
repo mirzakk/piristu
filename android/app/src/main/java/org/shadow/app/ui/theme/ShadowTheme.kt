@@ -10,6 +10,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.sp
+import org.shadow.app.ui.trEnNow
 
 /**
  * Legacy palette preserved for optional Expert Security & Decoy Camouflage screens.
@@ -27,10 +28,13 @@ object ShadowColors {
     val TextMuted = Color(0xFF94A3B8)
 }
 
-enum class ShadowThemeMode(val wireKey: String, val displayLabel: String) {
-    Light("light", "Aydınlık"),
-    Dark("dark", "Modern Koyu"),
-    Oled("oled", "Tam Siyah (OLED)");
+enum class ShadowThemeMode(val wireKey: String, private val trLabel: String, private val enLabel: String) {
+    Light("light", "Aydınlık", "Light"),
+    Dark("dark", "Modern Koyu", "Modern Dark"),
+    Oled("oled", "Tam Siyah (OLED)", "Pure Black (OLED)");
+
+    val displayLabel: String
+        get() = trEnNow(trLabel, enLabel)
 
     companion object {
         fun fromWire(value: String?): ShadowThemeMode =
@@ -40,7 +44,8 @@ enum class ShadowThemeMode(val wireKey: String, val displayLabel: String) {
 
 enum class ShadowAccentPalette(
     val wireKey: String,
-    val displayLabel: String,
+    private val trLabel: String,
+    private val enLabel: String,
     val primaryLight: Color,
     val primaryDark: Color,
     val bubbleOutgoingLight: Color,
@@ -50,7 +55,8 @@ enum class ShadowAccentPalette(
 ) {
     Ocean(
         wireKey = "ocean",
-        displayLabel = "Okyanus Mavisi",
+        trLabel = "Okyanus Mavisi",
+        enLabel = "Ocean Blue",
         primaryLight = Color(0xFF0284C7),
         primaryDark = Color(0xFF38BDF8),
         bubbleOutgoingLight = Color(0xFF0284C7),
@@ -60,7 +66,8 @@ enum class ShadowAccentPalette(
     ),
     Emerald(
         wireKey = "emerald",
-        displayLabel = "Zümrüt Yeşili",
+        trLabel = "Zümrüt Yeşili",
+        enLabel = "Emerald Green",
         primaryLight = Color(0xFF059669),
         primaryDark = Color(0xFF10B981),
         bubbleOutgoingLight = Color(0xFF059669),
@@ -70,7 +77,8 @@ enum class ShadowAccentPalette(
     ),
     Royal(
         wireKey = "royal",
-        displayLabel = "Kraliyet Moru",
+        trLabel = "Kraliyet Moru",
+        enLabel = "Royal Purple",
         primaryLight = Color(0xFF7C3AED),
         primaryDark = Color(0xFFA78BFA),
         bubbleOutgoingLight = Color(0xFF7C3AED),
@@ -80,7 +88,8 @@ enum class ShadowAccentPalette(
     ),
     Amber(
         wireKey = "amber",
-        displayLabel = "Kehribar",
+        trLabel = "Kehribar",
+        enLabel = "Amber Gold",
         primaryLight = Color(0xFFD97706),
         primaryDark = Color(0xFFF59E0B),
         bubbleOutgoingLight = Color(0xFFD97706),
@@ -90,7 +99,8 @@ enum class ShadowAccentPalette(
     ),
     Slate(
         wireKey = "slate",
-        displayLabel = "Klasik Arduvaz",
+        trLabel = "Klasik Arduvaz",
+        enLabel = "Classic Slate",
         primaryLight = Color(0xFF334155),
         primaryDark = Color(0xFF94A3B8),
         bubbleOutgoingLight = Color(0xFF334155),
@@ -98,6 +108,9 @@ enum class ShadowAccentPalette(
         bubbleOutgoingTextLight = Color(0xFFFFFFFF),
         bubbleOutgoingTextDark = Color(0xFFF8FAFC),
     );
+
+    val displayLabel: String
+        get() = trEnNow(trLabel, enLabel)
 
     companion object {
         fun fromWire(value: String?): ShadowAccentPalette =

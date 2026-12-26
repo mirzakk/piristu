@@ -1,5 +1,7 @@
 package org.shadow.app.ui.home
 
+import org.shadow.app.ui.trEnNow
+
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -99,14 +101,14 @@ fun ParanoiaHudBanner(hud: UiNetworkHud) {
                 text = if (hud.nativeConnected) {
                     "🛡️ ${hud.backend} · ${hud.dpiMode}"
                 } else {
-                    "🛡️ Çevrimdışı Güvenli Mod"
+                    trEnNow("🛡️ Çevrimdışı Güvenli Mod", "🛡️ Offline Safe Mode")
                 },
                 color = ShadowColors.VerifiedEmerald,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Gerçek: ${hud.realPackets} · Örtü: ${hud.coverPackets}",
+                text = trEnNow("Gerçek: ${hud.realPackets} · Örtü: ${hud.coverPackets}", "Real: ${hud.realPackets} · Cover: ${hud.coverPackets}"),
                 color = ShadowColors.TextMuted,
                 fontSize = 11.sp,
             )
@@ -194,14 +196,14 @@ fun ChatsTabScreen(
                                 searchQuery = it
                                 onSearchQuery(it)
                             },
-                            placeholder = { Text("Sohbet veya mesaj ara...") },
+                            placeholder = { Text(trEnNow("Sohbet veya mesaj ara...", "Search chats or messages...")) },
                             singleLine = true,
                             shape = RoundedCornerShape(24.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
                         Text(
-                            text = if (showArchived) "Arşivlenmiş Sohbetler" else "Sohbetler",
+                            text = if (showArchived) trEnNow("Arşivlenmiş Sohbetler", "Archived Chats") else trEnNow("Sohbetler", "Chats"),
                             fontWeight = FontWeight.Bold,
                         )
                     }
@@ -212,17 +214,17 @@ fun ChatsTabScreen(
                             searchOpen = false
                             searchQuery = ""
                         }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Aramayı kapat")
+                            Icon(Icons.Rounded.Close, contentDescription = trEnNow("Aramayı kapat", "Close search"))
                         }
                     } else {
                         IconButton(onClick = onOpenCameraStory) {
-                            Icon(Icons.Rounded.CameraAlt, contentDescription = "Durum paylaş")
+                            Icon(Icons.Rounded.CameraAlt, contentDescription = trEnNow("Durum paylaş", "Share status"))
                         }
                         IconButton(onClick = onOpenAddContact) {
-                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = "QR ile kişi ekle")
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = trEnNow("QR ile kişi ekle", "Add contact via QR"))
                         }
                         IconButton(onClick = { searchOpen = true }) {
-                            Icon(Icons.Rounded.Search, contentDescription = "Ara")
+                            Icon(Icons.Rounded.Search, contentDescription = trEnNow("Ara", "Search"))
                         }
                     }
                 },
@@ -235,7 +237,7 @@ fun ChatsTabScreen(
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape,
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Yeni sohbet")
+                Icon(Icons.Rounded.Add, contentDescription = trEnNow("Yeni sohbet", "New chat"))
             }
         },
     ) { innerPadding ->
@@ -295,7 +297,7 @@ fun ChatsTabScreen(
                             tint = MaterialTheme.colorScheme.primary,
                         )
                         Text(
-                            text = if (showArchived) "Ana sohbet listesine dön" else "Arşivlenmiş Sohbetler",
+                            text = if (showArchived) trEnNow("Ana sohbet listesine dön", "Back to main chats") else trEnNow("Arşivlenmiş Sohbetler", "Archived Chats"),
                             fontWeight = FontWeight.Medium,
                         )
                     }
@@ -314,7 +316,7 @@ fun ChatsTabScreen(
             // Offline Encrypted Full-Text Search Results Banner
             if (searchQuery.length >= 2 && searchHits.isNotEmpty()) {
                 Text(
-                    text = "Şifreli Mesaj Eşleşmeleri (${searchHits.size})",
+                    text = trEnNow("Şifreli Mesaj Eşleşmeleri (${searchHits.size})", "Encrypted Message Matches (${searchHits.size})"),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.Bold,
@@ -337,13 +339,13 @@ fun ChatsTabScreen(
             if (filteredConversations.isEmpty()) {
                 EmptyStateView(
                     icon = Icons.Rounded.ChatBubbleOutline,
-                    title = if (searchQuery.isNotBlank()) "Eşleşen sohbet bulunamadı" else "Henüz sohbet yok",
+                    title = if (searchQuery.isNotBlank()) trEnNow("Eşleşen sohbet bulunamadı", "No matching chats found") else trEnNow("Henüz sohbet yok", "No chats yet"),
                     subtitle = if (searchQuery.isNotBlank()) {
-                        "Farklı bir kelime deneyebilir veya yeni sohbet başlatabilirsiniz."
+                        trEnNow("Farklı bir kelime deneyebilir veya yeni sohbet başlatabilirsiniz.", "Try a different keyword or start a new chat.")
                     } else {
-                        "İlk kişinizi QR kod veya davet bağlantısıyla ekleyerek hemen yazışmaya başlayın."
+                        trEnNow("İlk kişinizi QR kod veya davet bağlantısıyla ekleyerek hemen yazışmaya başlayın.", "Add your first contact via QR code or invite link to start messaging.")
                     },
-                    actionLabel = if (searchQuery.isBlank()) "Kişi Ekle" else null,
+                    actionLabel = if (searchQuery.isBlank()) trEnNow("Kişi Ekle", "Add Contact") else null,
                     onAction = if (searchQuery.isBlank()) onOpenAddContact else null,
                 )
             } else {
@@ -381,7 +383,7 @@ fun ChatsTabScreen(
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
                 ListItem(
-                    headlineContent = { Text(if (target.pinned) "Sabitlemeyi Kaldır" else "Üste Sabitle") },
+                    headlineContent = { Text(if (target.pinned) trEnNow("Sabitlemeyi Kaldır", "Unpin") else trEnNow("Üste Sabitle", "Pin to Top")) },
                     leadingContent = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                     modifier = Modifier.combinedClickable(onClick = {
                         onTogglePin(target)
@@ -389,7 +391,7 @@ fun ChatsTabScreen(
                     }),
                 )
                 ListItem(
-                    headlineContent = { Text(if (target.muted) "Bildirimleri Aç" else "Sessize Al") },
+                    headlineContent = { Text(if (target.muted) trEnNow("Bildirimleri Aç", "Unmute Notifications") else "Sessize Al") },
                     leadingContent = {
                         Icon(
                             if (target.muted) Icons.Rounded.VolumeUp else Icons.Rounded.NotificationsOff,
@@ -402,7 +404,7 @@ fun ChatsTabScreen(
                     }),
                 )
                 ListItem(
-                    headlineContent = { Text(if (target.archived) "Arşivden Çıkar" else "Arşivle") },
+                    headlineContent = { Text(if (target.archived) trEnNow("Arşivden Çıkar", "Unarchive") else trEnNow("Arşivle", "Archive")) },
                     leadingContent = {
                         Icon(
                             if (target.archived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
@@ -416,7 +418,7 @@ fun ChatsTabScreen(
                 )
                 ListItem(
                     headlineContent = {
-                        Text("Sohbet Geçmişini Temizle", color = MaterialTheme.colorScheme.error)
+                        Text(trEnNow("Sohbet Geçmişini Temizle", "Clear Chat History"), color = MaterialTheme.colorScheme.error)
                     },
                     leadingContent = {
                         Icon(
@@ -433,7 +435,7 @@ fun ChatsTabScreen(
                 if (!target.isSavedMessages) {
                     ListItem(
                         headlineContent = {
-                            Text("Sohbeti Sil", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                            Text(trEnNow("Sohbeti Sil", "Delete Chat"), color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
                         },
                         leadingContent = {
                             Icon(
@@ -460,14 +462,14 @@ fun ChatsTabScreen(
         ) {
             Column(modifier = Modifier.padding(bottom = 24.dp)) {
                 Text(
-                    text = "Yeni Sohbet",
+                    text = trEnNow("Yeni Sohbet", "New Chat"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
                 ListItem(
-                    headlineContent = { Text("Yeni Grup Oluştur") },
-                    supportingContent = { Text("Arkadaşlarınız veya ekibinizle güvenli grup sohbeti") },
+                    headlineContent = { Text(trEnNow("Yeni Grup Oluştur", "Create New Group")) },
+                    supportingContent = { Text(trEnNow("Arkadaşlarınız veya ekibinizle güvenli grup sohbeti", "Encrypted PQ-MLS group chat with friends or team")) },
                     leadingContent = {
                         Icon(Icons.Rounded.GroupAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     },
@@ -477,8 +479,8 @@ fun ChatsTabScreen(
                     }),
                 )
                 ListItem(
-                    headlineContent = { Text("Kişi Ekle (QR veya Davet)") },
-                    supportingContent = { Text("QR kod okutun veya tek tıkla davet bağlantısı paylaşın") },
+                    headlineContent = { Text(trEnNow("Kişi Ekle (QR veya Davet)", "Add Contact (QR or Invite)")) },
+                    supportingContent = { Text(trEnNow("QR kod okutun veya tek tıkla davet bağlantısı paylaşın", "Scan a QR code or share a one-tap invite link")) },
                     leadingContent = {
                         Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     },
@@ -490,7 +492,7 @@ fun ChatsTabScreen(
                 if (contacts.isNotEmpty()) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     Text(
-                        text = "Kayıtlı Kişiler",
+                        text = trEnNow("Kayıtlı Kişiler", "Saved Contacts"),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
@@ -498,7 +500,7 @@ fun ChatsTabScreen(
                     contacts.filter { !it.blocked }.take(8).forEach { contact ->
                         ListItem(
                             headlineContent = { Text(contact.displayName, fontWeight = FontWeight.Medium) },
-                            supportingContent = { Text(contact.bio.ifBlank { "Müsait" }, maxLines = 1) },
+                            supportingContent = { Text(contact.bio.ifBlank { trEnNow("Müsait", "Available") }, maxLines = 1) },
                             leadingContent = {
                                 ShadowAvatar(
                                     name = contact.displayName,
@@ -552,7 +554,7 @@ private fun ConversationRowItem(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = conv.title,
+                    text = if (conv.isSavedMessages) trEnNow("Kayıtlı Mesajlar", "Saved Messages") else conv.title,
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -576,9 +578,9 @@ private fun ConversationRowItem(
                 val preview = when {
                     !conv.draftText.isNullOrBlank() -> "Taslak: ${conv.draftText}"
                     conv.lastPreview.isNotBlank() -> conv.lastPreview
-                    conv.isSavedMessages -> "Kişisel şifreli notlarınız ve dosyalarınız"
-                    conv.isGroup -> "Grup sohbeti"
-                    else -> "Sohbete başlamak için dokunun"
+                    conv.isSavedMessages -> trEnNow("Kişisel şifreli notlarınız ve dosyalarınız", "Your personal encrypted notes and files")
+                    conv.isGroup -> trEnNow("Grup sohbeti", "Group chat")
+                    else -> trEnNow("Sohbete başlamak için dokunun", "Tap to start chatting")
                 }
                 Text(
                     text = preview,
@@ -596,7 +598,7 @@ private fun ConversationRowItem(
                     if (conv.muted) {
                         Icon(
                             Icons.Rounded.NotificationsOff,
-                            contentDescription = "Sessiz",
+                            contentDescription = trEnNow("Sessiz", "Muted"),
                             tint = ext.mutedText,
                             modifier = Modifier.size(16.dp),
                         )
@@ -604,7 +606,7 @@ private fun ConversationRowItem(
                     if (conv.pinned) {
                         Icon(
                             Icons.Rounded.PushPin,
-                            contentDescription = "Sabitlendi",
+                            contentDescription = trEnNow("Sabitlendi", "Pinned"),
                             tint = ext.mutedText,
                             modifier = Modifier.size(15.dp),
                         )

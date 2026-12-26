@@ -1,5 +1,7 @@
 package org.shadow.app.ui.chat
 
+import org.shadow.app.ui.trEnNow
+
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -169,12 +171,12 @@ fun ChatInfoScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Geri")
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = trEnNow("Geri", "Back"))
                     }
                 },
                 title = {
                     Text(
-                        text = if (conversation.isGroup) "Grup Bilgisi" else "Kişi Bilgisi",
+                        text = if (conversation.isGroup) trEnNow("Grup Bilgisi", "Group Info") else trEnNow("Kişi Bilgisi", "Contact Info"),
                         fontWeight = FontWeight.Bold,
                     )
                 },
@@ -203,14 +205,14 @@ fun ChatInfoScreen(
                     isVerified = contact != null && contact.verification != "Unverified",
                 )
                 Text(
-                    text = conversation.title,
+                    text = if (conversation.isSavedMessages) trEnNow("Kayıtlı Mesajlar", "Saved Messages") else conversation.title,
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                 )
                 val bioOrDesc = when {
-                    conversation.isGroup -> groupMeta?.description?.ifBlank { "${groupMeta.members.size} üye" } ?: "Grup sohbeti"
-                    contact != null -> contact.bio.ifBlank { "Müsait" }
-                    else -> "Kişisel şifreli notlarınız"
+                    conversation.isGroup -> groupMeta?.description?.ifBlank { trEnNow("${groupMeta.members.size} üye", "${groupMeta.members.size} members") } ?: trEnNow("Grup sohbeti", "Group chat")
+                    contact != null -> contact.bio.ifBlank { trEnNow("Müsait", "Available") }
+                    else -> trEnNow("Kişisel şifreli notlarınız", "Your private encrypted notes")
                 }
                 Text(
                     text = bioOrDesc,
@@ -227,11 +229,11 @@ fun ChatInfoScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     if (!conversation.isGroup) {
-                        InfoQuickAction(Icons.Rounded.Call, "Sesli Ara", onStartVoiceCall)
+                        InfoQuickAction(Icons.Rounded.Call, trEnNow("Sesli Ara", "Voice Call"), onStartVoiceCall)
                     }
                     InfoQuickAction(
                         icon = if (conversation.muted) Icons.Rounded.VolumeUp else Icons.Rounded.NotificationsOff,
-                        label = if (conversation.muted) "Sesi Aç" else "Sessize Al",
+                        label = if (conversation.muted) trEnNow("Sesi Aç", "Unmute") else trEnNow("Sessize Al", "Mute"),
                         onClick = onToggleMute,
                     )
                     if (contact != null) {
@@ -242,13 +244,13 @@ fun ChatInfoScreen(
                         )
                         InfoQuickAction(
                             icon = Icons.Rounded.VerifiedUser,
-                            label = "Doğrula",
+                            label = trEnNow("Doğrula", "Verify"),
                             onClick = { showVerifyDialog = true },
                         )
                     } else if (conversation.isGroup) {
                         InfoQuickAction(
                             icon = Icons.Rounded.QrCode,
-                            label = "Davet QR",
+                            label = trEnNow("Davet QR", "Invite QR"),
                             onClick = { scope.launch { groupInviteUri = onCreateGroupJoinLink() } },
                         )
                     }
@@ -263,12 +265,12 @@ fun ChatInfoScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Güvenlik Doğrulama Sorusu Geldi", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text(trEnNow("Güvenlik Doğrulama Sorusu Geldi", "Security Verification Question Received"), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         Text("Soru: $pendingSmpQuestion", style = MaterialTheme.typography.bodyMedium)
                         OutlinedTextField(
                             value = smpReplyInput,
                             onValueChange = { smpReplyInput = it },
-                            label = { Text("Ortak cevabınız") },
+                            label = { Text(trEnNow("Ortak cevabınız", "Your shared answer")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -280,7 +282,7 @@ fun ChatInfoScreen(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text("Cevapla ve Doğrula") }
+                        ) { Text(trEnNow("Cevapla ve Doğrula", "Answer & Verify")) }
                     }
                 }
             }
@@ -293,15 +295,15 @@ fun ChatInfoScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     ListItem(
-                        headlineContent = { Text("Yerel Takma Ad ve Notlar", fontWeight = FontWeight.Medium) },
+                        headlineContent = { Text(trEnNow("Yerel Takma Ad ve Notlar", "Local Nickname & Notes"), fontWeight = FontWeight.Medium) },
                         supportingContent = {
                             Text(
-                                contact.localNotes.ifBlank { "Sadece sizin cihazınızda saklanan özel not ekleyin" },
+                                contact.localNotes.ifBlank { trEnNow("Sadece sizin cihazınızda saklanan özel not ekleyin", "Add a private note stored only on your device") },
                                 color = ext.mutedText,
                             )
                         },
                         trailingContent = {
-                            TextButton(onClick = { showEditAliasDialog = true }) { Text("Düzenle") }
+                            TextButton(onClick = { showEditAliasDialog = true }) { Text(trEnNow("Düzenle", "Edit")) }
                         },
                     )
                 }
@@ -316,10 +318,10 @@ fun ChatInfoScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.Timer, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("Kaybolan Mesajlar", fontWeight = FontWeight.SemiBold)
+                        Text(trEnNow("Kaybolan Mesajlar", "Disappearing Messages"), fontWeight = FontWeight.SemiBold)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(null to "Kapalı", 86_400L to "24s", 604_800L to "7g", 7_776_000L to "90g").forEach { (secs, label) ->
+                        listOf(null to trEnNow("Kapalı", "Off"), 86_400L to "24s", 604_800L to "7g", 7_776_000L to "90g").forEach { (secs, label) ->
                             FilterChip(
                                 selected = conversation.disappearingSecs == secs,
                                 onClick = { onSetDisappearingSecs(secs) },
@@ -339,8 +341,8 @@ fun ChatInfoScreen(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     TabRow(selectedTabIndex = galleryTab) {
                         Tab(selected = galleryTab == 0, onClick = { galleryTab = 0 }, text = { Text("Medya (${imagesOnly.size})") })
-                        Tab(selected = galleryTab == 1, onClick = { galleryTab = 1 }, text = { Text("Dosyalar (${filesOnly.size})") })
-                        Tab(selected = galleryTab == 2, onClick = { galleryTab = 2 }, text = { Text("Yıldızlı (${starredInConv.size})") })
+                        Tab(selected = galleryTab == 1, onClick = { galleryTab = 1 }, text = { Text(trEnNow("Dosyalar (${filesOnly.size})", "Files (${filesOnly.size})")) })
+                        Tab(selected = galleryTab == 2, onClick = { galleryTab = 2 }, text = { Text(trEnNow("Yıldızlı (${starredInConv.size})", "Starred (${starredInConv.size})")) })
                     }
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         when (galleryTab) {
@@ -381,7 +383,7 @@ fun ChatInfoScreen(
                                 }
                             }
                             else -> if (starredInConv.isEmpty()) {
-                                Text("Bu sohbette yıldızlı mesaj yok", color = ext.mutedText, style = MaterialTheme.typography.bodySmall)
+                                Text(trEnNow("Bu sohbette yıldızlı mesaj yok", "No starred messages in this chat"), color = ext.mutedText, style = MaterialTheme.typography.bodySmall)
                             } else {
                                 starredInConv.take(8).forEach { sm ->
                                     Row(
@@ -427,11 +429,11 @@ fun ChatInfoScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("Grup Üyeleri (${groupMeta.members.size})", fontWeight = FontWeight.Bold)
+                            Text(trEnNow("Grup Üyeleri (${groupMeta.members.size})", "Group Members (${groupMeta.members.size})"), fontWeight = FontWeight.Bold)
                             Row {
-                                TextButton(onClick = { showEditGroupDialog = true }) { Text("Düzenle") }
+                                TextButton(onClick = { showEditGroupDialog = true }) { Text(trEnNow("Düzenle", "Edit")) }
                                 TextButton(onClick = { scope.launch { groupInviteUri = onCreateGroupJoinLink() } }) {
-                                    Text("Davet QR")
+                                    Text(trEnNow("Davet QR", "Invite QR"))
                                 }
                             }
                         }
@@ -439,8 +441,8 @@ fun ChatInfoScreen(
                         groupMeta.members.forEach { member ->
                             val roleLabel = when (member.role) {
                                 "Owner" -> "Kurucu"
-                                "Admin" -> "Yönetici"
-                                else -> "Üye"
+                                "Admin" -> trEnNow("Yönetici", "Admin")
+                                else -> trEnNow("Üye", "Member")
                             }
                             Row(
                                 modifier = Modifier
@@ -458,10 +460,10 @@ fun ChatInfoScreen(
                                     TextButton(onClick = {
                                         onToggleGroupAdmin(member.leafIndex, member.role != "Admin")
                                     }) {
-                                        Text(if (member.role == "Admin") "Üye Yap" else "Yönetici Yap", fontSize = 12.sp)
+                                        Text(if (member.role == "Admin") trEnNow("Üye Yap", "Make Member") else trEnNow("Yönetici Yap", "Make Admin"), fontSize = 12.sp)
                                     }
                                     IconButton(onClick = { onRemoveGroupMember(member.leafIndex) }) {
-                                        Icon(Icons.Rounded.PersonRemove, contentDescription = "Çıkar", tint = ext.dangerRed)
+                                        Icon(Icons.Rounded.PersonRemove, contentDescription = trEnNow("Çıkar", "Remove"), tint = ext.dangerRed)
                                     }
                                 }
                             }
@@ -529,11 +531,11 @@ fun ChatInfoScreen(
         var answer by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showVerifyDialog = false },
-            title = { Text("Kişi Güvenlik Doğrulaması", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Kişi Güvenlik Doğrulaması", "Contact Security Verification"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Bu sohbet uçtan uca gizlidir. Karşı tarafın gerçekten doğru kişi olduğunu teyit etmek için şu 4 sembolü yüz yüze karşılaştırabilir veya yalnızca ikinizin bildiği bir soru sorabilirsiniz:",
+                        text = trEnNow("Bu sohbet uçtan uca gizlidir. Karşı tarafın gerçekten doğru kişi olduğunu teyit etmek için şu 4 sembolü yüz yüze karşılaştırabilir veya yalnızca ikinizin bildiği bir soru sorabilirsiniz:", "This chat is end-to-end encrypted. Compare these 4 symbols in person or ask a zero-knowledge question only the two of you know:"),
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Surface(
@@ -551,14 +553,14 @@ fun ChatInfoScreen(
                     OutlinedTextField(
                         value = question,
                         onValueChange = { question = it },
-                        label = { Text("Ortak Soru (Örn. İlk tanıştığımız kafe?)") },
+                        label = { Text(trEnNow("Ortak Soru (Örn. İlk tanıştığımız kafe?)", "Shared Question (e.g., Where did we first meet?)")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = answer,
                         onValueChange = { answer = it },
-                        label = { Text("Gizli Cevap (Ağda paylaşılmaz)") },
+                        label = { Text(trEnNow("Gizli Cevap (Ağda paylaşılmaz)", "Secret Answer (never sent over the network)")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -572,10 +574,10 @@ fun ChatInfoScreen(
                             showVerifyDialog = false
                         }
                     },
-                ) { Text("Doğrulama Gönder") }
+                ) { Text(trEnNow("Doğrulama Gönder", "Send Verification")) }
             },
             dismissButton = {
-                TextButton(onClick = { showVerifyDialog = false }) { Text("Kapat") }
+                TextButton(onClick = { showVerifyDialog = false }) { Text(trEnNow("Kapat", "Close")) }
             },
         )
     }
@@ -586,20 +588,20 @@ fun ChatInfoScreen(
         var notes by remember { mutableStateOf(contact.localNotes) }
         AlertDialog(
             onDismissRequest = { showEditAliasDialog = false },
-            title = { Text("Kişiyi Düzenle", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Kişiyi Düzenle", "Edit Contact"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = nick,
                         onValueChange = { nick = it },
-                        label = { Text("Görünen Takma Ad") },
+                        label = { Text(trEnNow("Görünen Takma Ad", "Display Alias")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = notes,
                         onValueChange = { notes = it },
-                        label = { Text("Özel Notunuz") },
+                        label = { Text(trEnNow("Özel Notunuz", "Private Note")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -608,10 +610,10 @@ fun ChatInfoScreen(
                 Button(onClick = {
                     onUpdateNicknameAndNotes(nick.trim(), notes.trim())
                     showEditAliasDialog = false
-                }) { Text("Kaydet") }
+                }) { Text(trEnNow("Kaydet", "Save")) }
             },
             dismissButton = {
-                TextButton(onClick = { showEditAliasDialog = false }) { Text("İptal") }
+                TextButton(onClick = { showEditAliasDialog = false }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
     }
@@ -622,20 +624,20 @@ fun ChatInfoScreen(
         var gDesc by remember { mutableStateOf(groupMeta.description) }
         AlertDialog(
             onDismissRequest = { showEditGroupDialog = false },
-            title = { Text("Grup Bilgilerini Düzenle", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Grup Bilgilerini Düzenle", "Edit Group Info"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = gTitle,
                         onValueChange = { gTitle = it },
-                        label = { Text("Grup Adı") },
+                        label = { Text(trEnNow("Grup Adı", "Group Name")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = gDesc,
                         onValueChange = { gDesc = it },
-                        label = { Text("Grup Açıklaması") },
+                        label = { Text(trEnNow("Grup Açıklaması", "Group Description")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -646,10 +648,10 @@ fun ChatInfoScreen(
                         onUpdateGroupInfo(gTitle.trim(), gDesc.trim())
                         showEditGroupDialog = false
                     }
-                }) { Text("Kaydet") }
+                }) { Text(trEnNow("Kaydet", "Save")) }
             },
             dismissButton = {
-                TextButton(onClick = { showEditGroupDialog = false }) { Text("İptal") }
+                TextButton(onClick = { showEditGroupDialog = false }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
     }
@@ -715,8 +717,8 @@ fun ChatInfoScreen(
     // Group Invite Visual QR Card
     groupInviteUri?.let { uri ->
         QrProfileCardDialog(
-            title = "${conversation.title} · Davet Kartı",
-            subtitle = "Katılmasını istediğiniz kişilere bu QR kodu okutun veya Paylaş butonuna dokunun.",
+            title = trEnNow("${conversation.title} · Davet Kartı", "${conversation.title} · Invite Card"),
+            subtitle = trEnNow("Katılmasını istediğiniz kişilere bu QR kodu okutun veya Paylaş butonuna dokunun.", "Have people scan this QR code or tap Share to join."),
             payloadUri = uri,
             onDismiss = { groupInviteUri = null },
         )

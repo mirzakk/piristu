@@ -1,5 +1,7 @@
 package org.shadow.app.ui.settings
 
+import org.shadow.app.ui.trEnNow
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -138,7 +140,7 @@ fun ParanoiaSettingsScreen(
                 liveNetIsError = false
                 liveNetStatus = trEnLang(
                     lang,
-                    "Küme manifesti yüklendi — Canlı Ağa Bağlan'a dokunun.",
+                    trEnNow("Küme manifesti yüklendi — Canlı Ağa Bağlan'a dokunun.", "Cluster manifest loaded — tap Connect Live Network."),
                     "Cluster manifest loaded — tap Connect Live Network."
                 )
             }.onFailure { ex ->
@@ -281,7 +283,7 @@ fun ParanoiaSettingsScreen(
                                 liveNetIsError = true
                                 liveNetStatus = trEnLang(
                                     lang,
-                                    "En az 1 geçerli 'host:port|PUB_B64' shadow-box satırı girin.",
+                                    trEnNow("En az 1 geçerli 'host:port|PUB_B64' shadow-box satırı girin.", "Enter at least 1 valid 'host:port|PUB_B64' shadow-box line."),
                                     "Enter at least 1 valid 'host:port|PUB_B64' shadow-box line."
                                 )
                                 return@launch
@@ -304,7 +306,7 @@ fun ParanoiaSettingsScreen(
                                 onNetworkConfigChanged()
                                 liveNetStatus = trEnLang(
                                     lang,
-                                    "Canlı ağ etkin: ${parsedMix.size}-hop mixnet + ${parsedBoxes.size} box replica!",
+                                    trEnNow("Canlı ağ etkin: ${parsedMix.size}-hop mixnet + ${parsedBoxes.size} box replica!", "Live network active: ${parsedMix.size}-hop mixnet + ${parsedBoxes.size} box replicas!"),
                                     "Live network active: ${parsedMix.size}-hop mixnet + ${parsedBoxes.size} box replicas!"
                                 )
                             } else {
@@ -326,7 +328,7 @@ fun ParanoiaSettingsScreen(
                 OutlinedTextField(
                     value = boxLines,
                     onValueChange = { boxLines = it },
-                    label = { Text("shadow-box (host:port|PUB_B64|pow — satır başına 1)") },
+                    label = { Text(trEnNow("shadow-box (host:port|PUB_B64|pow — satır başına 1)", "shadow-box (host:port|PUB_B64|pow — 1 per line)")) },
                     minLines = 1,
                     maxLines = 2,
                     modifier = Modifier.fillMaxWidth()
@@ -521,7 +523,7 @@ fun ParanoiaSettingsScreen(
             text = {
                 Text(
                     trEn(
-                        "Bu işlem Android StrongBox donanım anahtarını ve tüm yerel kasayı geri dönülemez şekilde imha eder.",
+                        trEnNow("Bu işlem Android StrongBox donanım anahtarını ve tüm yerel kasayı geri dönülemez şekilde imha eder.", "This irreversibly destroys the Android StrongBox hardware key and the entire local vault."),
                         "This permanently destroys the Android StrongBox hardware key and shreds the entire local vault."
                     )
                 )

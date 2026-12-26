@@ -1,5 +1,7 @@
 package org.shadow.app.ui.groups
 
+import org.shadow.app.ui.trEnNow
+
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -68,8 +70,8 @@ fun CreateOrJoinGroupDialog(
 
     if (showShareQr && !lastCreatedJoinUri.isNullOrBlank()) {
         QrProfileCardDialog(
-            title = "Grup Davet Kartı",
-            subtitle = "Katılmasını istediğiniz kişilere bu QR kodu gösterin veya Paylaş ile gönderin.",
+            title = trEnNow("Grup Davet Kartı", "Group Invite Card"),
+            subtitle = trEnNow("Katılmasını istediğiniz kişilere bu QR kodu gösterin veya Paylaş ile gönderin.", "Show this QR code or tap Share so others can join."),
             payloadUri = lastCreatedJoinUri,
             onDismiss = {
                 showShareQr = false
@@ -81,27 +83,27 @@ fun CreateOrJoinGroupDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (mode == 0) "Yeni Grup Oluştur" else "Gruba Katıl", fontWeight = FontWeight.Bold) },
+        title = { Text(if (mode == 0) trEnNow("Yeni Grup Oluştur", "Create New Group") else trEnNow("Gruba Katıl", "Join Group"), fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = mode == 0,
                         onClick = { mode = 0 },
-                        label = { Text("Grup Oluştur") },
+                        label = { Text(trEnNow("Grup Oluştur", "Create Group")) },
                     )
                     FilterChip(
                         selected = mode == 1,
                         onClick = { mode = 1 },
-                        label = { Text("Davetle Katıl") },
+                        label = { Text(trEnNow("Davetle Katıl", "Join via Invite")) },
                     )
                 }
                 if (mode == 0) {
                     OutlinedTextField(
                         value = title,
                         onValueChange = { title = it },
-                        label = { Text("Grup Adı") },
-                        placeholder = { Text("Örn. Aile Grubu, Proje Ekibi") },
+                        label = { Text(trEnNow("Grup Adı", "Group Name")) },
+                        placeholder = { Text(trEnNow("Örn. Aile Grubu, Proje Ekibi", "e.g., Family Group, Project Team")) },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -109,7 +111,7 @@ fun CreateOrJoinGroupDialog(
                     OutlinedTextField(
                         value = description,
                         onValueChange = { description = it },
-                        label = { Text("Açıklama (İsteğe bağlı)") },
+                        label = { Text(trEnNow("Açıklama (İsteğe bağlı)", "Description (Optional)")) },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -126,12 +128,12 @@ fun CreateOrJoinGroupDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = "  ✓ Grup Davet Kartı (${(joinLink.length + 512) / 1024} KB)",
+                                    text = trEnNow("  ✓ Grup Davet Kartı (${(joinLink.length + 512) / 1024} KB)", "  ✓ Group Invite Card (${(joinLink.length + 512) / 1024} KB)"),
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f),
                                 )
                                 TextButton(onClick = { joinLink = "" }) {
-                                    Text("Temizle")
+                                    Text(trEnNow("Temizle", "Clear"))
                                 }
                             }
                         }
@@ -139,8 +141,8 @@ fun CreateOrJoinGroupDialog(
                         OutlinedTextField(
                             value = joinLink,
                             onValueChange = { joinLink = it },
-                            label = { Text("Grup Davet Bağlantısı") },
-                            placeholder = { Text("Panodan yapıştırın...") },
+                            label = { Text(trEnNow("Grup Davet Bağlantısı", "Group Invite Link")) },
+                            placeholder = { Text(trEnNow("Panodan yapıştırın...", "Paste from clipboard...")) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -156,7 +158,7 @@ fun CreateOrJoinGroupDialog(
                     ) {
                         Icon(Icons.Rounded.ContentPaste, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Panodan Yapıştır")
+                        Text(trEnNow("Panodan Yapıştır", "Paste from Clipboard"))
                     }
                     OutlinedButton(
                         onClick = {
@@ -165,7 +167,7 @@ fun CreateOrJoinGroupDialog(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Kart Dosyası Seç (.shadowcard)")
+                        Text(trEnNow("Kart Dosyası Seç (.shadowcard)", "Select Card File (.shadowcard)"))
                     }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
@@ -183,11 +185,11 @@ fun CreateOrJoinGroupDialog(
                     }
                 },
             ) {
-                Text(if (mode == 0) "Grubu Oluştur" else "Gruba Katıl")
+                Text(if (mode == 0) trEnNow("Grubu Oluştur", "Create Group") else trEnNow("Gruba Katıl", "Join Group"))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("İptal") }
+            TextButton(onClick = onDismiss) { Text(trEnNow("İptal", "Cancel")) }
         },
     )
 }

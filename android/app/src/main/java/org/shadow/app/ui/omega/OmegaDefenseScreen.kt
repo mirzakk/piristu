@@ -1,8 +1,12 @@
 package org.shadow.app.ui.omega
 
+import org.shadow.app.ui.trEnNow
+
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -59,7 +63,7 @@ fun OmegaDefenseScreen(
     var tzFlatteningEnabled by remember { mutableStateOf(false) }
     var fivePlaneEnabled by remember(status.fivePlaneAontEnabled) { mutableStateOf(status.fivePlaneAontEnabled) }
     var showAirGapScanner by remember { mutableStateOf(false) }
-    var scanProgressText by remember { mutableStateOf("Air-Gap QR akışına kamerayı tutun...") }
+    var scanProgressText by remember { mutableStateOf(trEnNow("Air-Gap QR akışına kamerayı tutun...", "Point camera at the Air-Gap QR stream...")) }
     var liveActionResult by remember { mutableStateOf<String?>(null) }
 
     // Serverless Global Multi-Network Hub state (FAZ 2 + FAZ 6!)
@@ -83,7 +87,7 @@ fun OmegaDefenseScreen(
 
     if (showAirGapScanner) {
         QrCodeScannerOverlay(
-            title = "Air-Gap Optical Fountain-QR Tarayıcı",
+            title = trEnNow("Air-Gap Optical Fountain-QR Tarayıcı", "Air-Gap Optical Fountain-QR Scanner"),
             continuousMode = true,
             statusSubtitle = scanProgressText,
             onQrScanned = { uri ->
@@ -96,10 +100,10 @@ fun OmegaDefenseScreen(
                         val rank = d?.optInt("rank", 0) ?: 0
                         val total = d?.optInt("total_blocks", 0) ?: 0
                         val complete = d?.optBoolean("complete", false) ?: false
-                        scanProgressText = "Damlacık alındı: $rank / $total"
+                        scanProgressText = trEnNow("Damlacık alındı: $rank / $total", "Droplets received: $rank / $total")
                         if (complete) {
                             showAirGapScanner = false
-                            liveActionResult = "Air-Gap QR paketi başarıyla çözüldü ve işlendi!"
+                            liveActionResult = trEnNow("Air-Gap QR paketi başarıyla çözüldü ve işlendi!", "Air-Gap QR bundle decoded and processed!")
                             onRefreshStatus()
                         }
                     }
@@ -118,12 +122,12 @@ fun OmegaDefenseScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "PİRİSTU · KÜRESEL GÖZLEMCİ KALKANI",
+            text = trEnNow("PİRİSTU · KÜRESEL GÖZLEMCİ KALKANI", "PIRISTU · GLOBAL ADVERSARY SHIELD"),
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Ağ: ${if (status.isLiveNetwork) "CANLI PQ-Noise TCP (${status.configuredEndpoints.size} uç)" else "Yerel Test Mixnet"} · DPI: ${status.activeDpiMode}",
+            text = trEnNow("Ağ: ${if (status.isLiveNetwork) "CANLI PQ-Noise TCP (${status.configuredEndpoints.size} uç)" else "Yerel Test Mixnet"} · DPI: ${status.activeDpiMode}", "Network: ${if (status.isLiveNetwork) "LIVE PQ-Noise TCP (${status.configuredEndpoints.size} endpoints)" else "Local Test Mixnet"} · DPI: ${status.activeDpiMode}"),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary
         )
@@ -134,29 +138,39 @@ fun OmegaDefenseScreen(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("0. Sıfır-Sunucu Küresel Çoklu-Ağ & Sansür Köprüsü (Tor+I2P+Veilid+BEP44)", fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("stealth_max" to "Max Gizlilik (3/5)", "balanced" to "Dengeli (2/3)", "censor_escape" to "Sansür Aşma").forEach { (id, lbl) ->
+                Text(trEnNow("0. Sıfır-Sunucu Küresel Çoklu-Ağ & Sansür Köprüsü (Tor+I2P+Veilid+BEP44)", "0. Zero-Server Global Multi-Net & Censorship Bridges (Tor+I2P+Veilid+BEP44)"), fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "stealth_max" to trEnNow("Max Gizlilik (3/5)", "Max Stealth (3/5)"),
+                        "balanced" to trEnNow("Dengeli (2/3)", "Balanced (2/3)"),
+                        "censor_escape" to trEnNow("Sansür Aşma", "Censorship Bypass"),
+                    ).forEach { (id, lbl) ->
                         FilterChip(
                             selected = globalNetProfile == id,
                             onClick = { globalNetProfile = id },
-                            label = { Text(lbl, style = MaterialTheme.typography.labelSmall) }
+                            label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf("direct" to "Direkt", "snowflake" to "Snowflake", "webtunnel" to "WebTunnel", "obfs4" to "obfs4", "reality" to "REALITY").forEach { (id, lbl) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("direct" to trEnNow("Direkt", "Direct"), "snowflake" to "Snowflake", "webtunnel" to "WebTunnel", "obfs4" to "obfs4", "reality" to "REALITY").forEach { (id, lbl) ->
                         FilterChip(
                             selected = globalPtMode == id,
                             onClick = { globalPtMode = id },
-                            label = { Text(lbl, style = MaterialTheme.typography.labelSmall) }
+                            label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                         )
                     }
                 }
                 OutlinedTextField(
                     value = bridgeLineInput,
                     onValueChange = { bridgeLineInput = it },
-                    label = { Text("Köprü Satırı (obfs4/webtunnel/snowflake/reality)") },
+                    label = { Text(trEnNow("Köprü Satırı (obfs4/webtunnel/snowflake/reality)", "Bridge Line (obfs4/webtunnel/snowflake/reality)")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -170,14 +184,14 @@ fun OmegaDefenseScreen(
                                 }
                                 globalNetStatusText = if (resp.optString("status") == "ok") {
                                     onRefreshStatus()
-                                    "✓ Sıfır-Sunucu Küresel Ağ ($globalNetProfile / $globalPtMode) etkinleştirildi!"
+                                    trEnNow("✓ Sıfır-Sunucu Küresel Ağ ($globalNetProfile / $globalPtMode) etkinleştirildi!", "✓ Zero-Server Global Fabric ($globalNetProfile / $globalPtMode) enabled!")
                                 } else {
-                                    "Hata: ${resp.optString("message")}"
+                                    trEnNow("Hata: ${resp.optString("message")}", "Error: ${resp.optString("message")}")
                                 }
                             }
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text("Küresel Ağı Başlat") }
+                    ) { Text(trEnNow("Küresel Ağı Başlat", "Start Global Fabric")) }
                     OutlinedButton(
                         onClick = {
                             scope.launch {
@@ -187,15 +201,15 @@ fun OmegaDefenseScreen(
                                 }
                                 globalNetStatusText = if (r.optString("status") == "ok") {
                                     onRefreshStatus()
-                                    if (bridgeLineInput.isNotBlank()) "✓ Köprü doğrulandı ve eklendi!"
-                                    else "✓ Canlı Kanarya Radar taraması tamamlandı!"
+                                    if (bridgeLineInput.isNotBlank()) trEnNow("✓ Köprü doğrulandı ve eklendi!", "✓ Bridge validated and added!")
+                                    else trEnNow("✓ Canlı Kanarya Radar taraması tamamlandı!", "✓ Live Canary Radar scan completed!")
                                 } else {
-                                    "Uyarı: ${r.optString("message")}"
+                                    trEnNow("Uyarı: ${r.optString("message")}", "Warning: ${r.optString("message")}")
                                 }
                             }
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text(if (bridgeLineInput.isNotBlank()) "Köprü Ekle" else "Canlı Kanarya Tara") }
+                    ) { Text(if (bridgeLineInput.isNotBlank()) trEnNow("Köprü Ekle", "Add Bridge") else trEnNow("Canlı Kanarya Tara", "Scan Live Canary")) }
                 }
                 globalNetStatusText?.let {
                     Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
@@ -209,12 +223,22 @@ fun OmegaDefenseScreen(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("1. Çift-Yönlü Air-Gapped Optik Fountain-QR İzolasyonu", fontWeight = FontWeight.Bold)
-                Text("Aktif Mod: ${status.isolationRole}", style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = { onSelectIsolationRole("all_in_one") }) { Text("Tek Cihaz") }
-                    OutlinedButton(onClick = { onSelectIsolationRole("offline_vault") }) { Text("Air-Gap Kasa") }
-                    OutlinedButton(onClick = { onSelectIsolationRole("online_carrier") }) { Text("Online Röle") }
+                Text(trEnNow("1. Çift-Yönlü Air-Gapped Optik Fountain-QR İzolasyonu", "1. Bidirectional Air-Gapped Optical Fountain-QR Isolation"), fontWeight = FontWeight.Bold)
+                Text(trEnNow("Aktif Mod: ${status.isolationRole}", "Active Mode: ${status.isolationRole}"), style = MaterialTheme.typography.bodySmall)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val pillPad = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    OutlinedButton(onClick = { onSelectIsolationRole("all_in_one") }, contentPadding = pillPad) {
+                        Text(trEnNow("Tek Cihaz", "Single Device"), maxLines = 1)
+                    }
+                    OutlinedButton(onClick = { onSelectIsolationRole("offline_vault") }, contentPadding = pillPad) {
+                        Text(trEnNow("Air-Gap Kasa", "Air-Gap Vault"), maxLines = 1)
+                    }
+                    OutlinedButton(onClick = { onSelectIsolationRole("online_carrier") }, contentPadding = pillPad) {
+                        Text(trEnNow("Online Röle", "Online Relay"), maxLines = 1)
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
@@ -224,15 +248,15 @@ fun OmegaDefenseScreen(
                                     ShadowCoreBridge.exportOfflineAirGapBundleKeepOutbox()
                                 }
                                 animIndex = 0
-                                liveActionResult = "Korumalı Air-Gap paketi üretildi (onaylanana kadar outbox silinmez)."
+                                liveActionResult = trEnNow("Korumalı Air-Gap paketi üretildi (onaylanana kadar outbox silinmez).", "Protected Air-Gap bundle generated (outbox preserved until acknowledged).")
                             }
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text("QR Akışı Yay") }
+                    ) { Text(trEnNow("QR Akışı Yay", "Broadcast QR Stream")) }
                     OutlinedButton(
                         onClick = { showAirGapScanner = true },
                         modifier = Modifier.weight(1f),
-                    ) { Text("QR Akışı Tara") }
+                    ) { Text(trEnNow("QR Akışı Tara", "Scan QR Stream")) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
@@ -241,26 +265,26 @@ fun OmegaDefenseScreen(
                                 val keyHex = withContext(ShadowDispatchers.CryptoIo) { ShadowCoreBridge.exportAirGapPairingKey() }
                                 if (!keyHex.isNullOrBlank()) {
                                     airGapMacKeyHex = keyHex
-                                    liveActionResult = "32-Bayt Air-Gap MAC Anahtarı üretildi (Carrier cihaza aktarın)."
+                                    liveActionResult = trEnNow("32-Bayt Air-Gap MAC Anahtarı üretildi (Carrier cihaza aktarın).", "32-byte Air-Gap MAC key generated (transfer to Carrier device).")
                                 }
                             }
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text("MAC Anahtarı Üret") }
+                    ) { Text(trEnNow("MAC Anahtarı Üret", "Generate MAC Key")) }
                     OutlinedButton(
                         onClick = {
                             scope.launch {
                                 val r = withContext(ShadowDispatchers.CryptoIo) { ShadowCoreBridge.confirmAirGapOutboxCleared() }
-                                liveActionResult = if (r.optString("status") == "ok") "✓ Aktarım onaylandı ve Air-Gap outbox temizlendi." else r.optString("message")
+                                liveActionResult = if (r.optString("status") == "ok") trEnNow("✓ Aktarım onaylandı ve Air-Gap outbox temizlendi.", "✓ Transfer acknowledged and Air-Gap outbox cleared.") else r.optString("message")
                             }
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text("Aktarımı Onayla") }
+                    ) { Text(trEnNow("Aktarımı Onayla", "Acknowledge Transfer")) }
                 }
                 OutlinedTextField(
                     value = airGapMacKeyHex,
                     onValueChange = { airGapMacKeyHex = it },
-                    label = { Text("Çift-Cihaz Air-Gap MAC Anahtarı (64-hex)") },
+                    label = { Text(trEnNow("Çift-Cihaz Air-Gap MAC Anahtarı (64-hex)", "Dual-Device Air-Gap MAC Key (64-hex)")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -269,11 +293,11 @@ fun OmegaDefenseScreen(
                         onClick = {
                             scope.launch {
                                 val r = withContext(ShadowDispatchers.CryptoIo) { ShadowCoreBridge.importAirGapPairingKey(airGapMacKeyHex) }
-                                liveActionResult = if (r.optString("status") == "ok") "✓ Çift-Cihaz Air-Gap MAC Anahtarı eşlendi!" else r.optString("message")
+                                liveActionResult = if (r.optString("status") == "ok") trEnNow("✓ Çift-Cihaz Air-Gap MAC Anahtarı eşlendi!", "✓ Dual-Device Air-Gap MAC key paired!") else r.optString("message")
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("MAC Anahtarını İçe Aktar (Carrier)") }
+                    ) { Text(trEnNow("MAC Anahtarını İçe Aktar (Carrier)", "Import MAC Key (Carrier)")) }
                 }
 
                 if (fountainFrames.isNotEmpty()) {
@@ -311,14 +335,14 @@ fun OmegaDefenseScreen(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("2. 5-Ağ Doğrulanabilir VSS (3,5) AONT & Zaman Dilimi Düzleştirici", fontWeight = FontWeight.Bold)
+                Text(trEnNow("2. 5-Ağ Doğrulanabilir VSS (3,5) AONT & Zaman Dilimi Düzleştirici", "2. 5-Plane Verifiable VSS (3,5) AONT & Timezone Flattener"), fontWeight = FontWeight.Bold)
                 Text(
-                    "Sağlıklı Düzlemler (${status.healthyPlanes.size}/5): ${status.healthyPlanes.joinToString(" · ")}",
+                    trEnNow("Sağlıklı Düzlemler (${status.healthyPlanes.size}/5): ${status.healthyPlanes.joinToString(" · ")}", "Healthy Planes (${status.healthyPlanes.size}/5): ${status.healthyPlanes.joinToString(" · ")}"),
                     style = MaterialTheme.typography.bodySmall
                 )
                 if (status.attackedPlanes.isNotEmpty()) {
                     Text(
-                        "KARANTİNADA (Zehirli/Saldırılı Ağ): ${status.attackedPlanes.joinToString(", ")}",
+                        trEnNow("KARANTİNADA (Zehirli/Saldırılı Ağ): ${status.attackedPlanes.joinToString(", ")}", "QUARANTINED (Poisoned/Attacked Plane): ${status.attackedPlanes.joinToString(", ")}"),
                         color = MaterialTheme.colorScheme.error,
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.bodySmall
@@ -330,7 +354,7 @@ fun OmegaDefenseScreen(
                         fivePlaneEnabled = !fivePlaneEnabled
                         onToggleFivePlaneAont(fivePlaneEnabled)
                     },
-                    label = { Text("5-Ağ (3,5) AONT Parçalamayı Aktifleştir") }
+                    label = { Text(trEnNow("5-Ağ (3,5) AONT Parçalamayı Aktifleştir", "Enable 5-Plane (3,5) AONT Splitting")) }
                 )
                 FilterChip(
                     selected = tzFlatteningEnabled,
@@ -338,7 +362,7 @@ fun OmegaDefenseScreen(
                         tzFlatteningEnabled = !tzFlatteningEnabled
                         onToggleTimezoneFlattening(tzFlatteningEnabled)
                     },
-                    label = { Text("24-Saat Zaman Dilimi Düzleştirme (Kuyruk: ${status.timezoneFlattenerQueued})") }
+                    label = { Text(trEnNow("24-Saat Zaman Dilimi Düzleştirme (Kuyruk: ${status.timezoneFlattenerQueued})", "24-Hour Timezone Flattening (Queued: ${status.timezoneFlattenerQueued})")) }
                 )
             }
         }
@@ -349,11 +373,11 @@ fun OmegaDefenseScreen(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("3. 4-Matematiksel Aile, DC-Net & Canlı Kriptografik Doğrulama", fontWeight = FontWeight.Bold)
+                Text(trEnNow("3. 4-Matematiksel Aile, DC-Net & Canlı Kriptografik Doğrulama", "3. Quad-Assumption KEM, DC-Net & Live Crypto Self-Test"), fontWeight = FontWeight.Bold)
                 Text("Kaskad: ${status.tripleAeadCascade}", style = MaterialTheme.typography.bodySmall)
                 status.quadKemFamilies.forEach { fam -> Text("• $fam", style = MaterialTheme.typography.labelSmall) }
-                Text("Kalan Yönlü Shannon OTP: ${status.totalOtpRemainingBytes} Bayt · Donanım Entropisi: ${status.externalEntropyInjections}", style = MaterialTheme.typography.bodySmall)
-                Text("DC-Net Tur Sayısı: ${status.dcnetRoundsCompleted} · McEliece Doğrulandı: ${if (status.mcelieceCodeKemReady) "EVET" else "BEKLİYOR"}", style = MaterialTheme.typography.labelSmall)
+                Text(trEnNow("Kalan Yönlü Shannon OTP: ${status.totalOtpRemainingBytes} Bayt · Donanım Entropisi: ${status.externalEntropyInjections}", "Directional Shannon OTP Left: ${status.totalOtpRemainingBytes} B · HW Entropy: ${status.externalEntropyInjections}"), style = MaterialTheme.typography.bodySmall)
+                Text(trEnNow("DC-Net Tur Sayısı: ${status.dcnetRoundsCompleted} · McEliece Doğrulandı: ${if (status.mcelieceCodeKemReady) "EVET" else "BEKLİYOR"}", "DC-Net Rounds: ${status.dcnetRoundsCompleted} · McEliece Verified: ${if (status.mcelieceCodeKemReady) "YES" else "PENDING"}"), style = MaterialTheme.typography.labelSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
@@ -363,14 +387,14 @@ fun OmegaDefenseScreen(
                                 }
                                 liveActionResult = if (r.optString("status") == "ok") {
                                     onRefreshStatus()
-                                    "4-Üyeli Koşulsuz DC-Net Turu Başarıyla Doğrulandı (0 bozucu)!"
+                                    trEnNow("4-Üyeli Koşulsuz DC-Net Turu Başarıyla Doğrulandı (0 bozucu)!", "4-Member Unconditional DC-Net Round Verified (0 disruptors)!")
                                 } else {
-                                    "DC-Net Hatası: ${r.optString("message")}"
+                                    trEnNow("DC-Net Hatası: ${r.optString("message")}", "DC-Net Error: ${r.optString("message")}")
                                 }
                             }
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("DC-Net Turu Çalıştır") }
+                    ) { Text(trEnNow("DC-Net Turu Çalıştır", "Run DC-Net Round")) }
                     OutlinedButton(
                         onClick = {
                             scope.launch {
@@ -379,9 +403,9 @@ fun OmegaDefenseScreen(
                                 }
                                 liveActionResult = if (r.optString("status") == "ok") {
                                     onRefreshStatus()
-                                    "Classic McEliece + Quad-Hybrid (4 Aile) Doğrulandı!"
+                                    trEnNow("Classic McEliece + Quad-Hybrid (4 Aile) Doğrulandı!", "Classic McEliece + Quad-Hybrid (4 Families) Verified!")
                                 } else {
-                                    "Doğrulama hatası: ${r.optString("message")}"
+                                    trEnNow("Doğrulama hatası: ${r.optString("message")}", "Verification error: ${r.optString("message")}")
                                 }
                             }
                         },
@@ -400,10 +424,10 @@ fun OmegaDefenseScreen(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("4. Görünmez Taşıyıcılar, N=2048 RLWE-OMR & Adli Kalkan", fontWeight = FontWeight.Bold)
-                Text("Taşıyıcılar: ${status.stegoCarriers.joinToString(" | ")}", style = MaterialTheme.typography.bodySmall)
-                Text("• 128-bit+ PQ Tek-Sunuculu RLWE-OMR (<96 KiB Sıkıştırılmış PIR): ${if (status.rlweSingleServerPirReady) "HAZIR" else "TALEP ÜZERİNE"}", style = MaterialTheme.typography.labelSmall)
-                Text("• Doğrulanmış Dizin Epoch: ${status.verifiedDirectoryEpoch} · TUF Sürüm: ${status.verifiedTufVersion}", style = MaterialTheme.typography.labelSmall)
+                Text(trEnNow("4. Görünmez Taşıyıcılar, N=2048 RLWE-OMR & Adli Kalkan", "4. Covert Carriers, N=2048 RLWE-OMR & Forensic Shield"), fontWeight = FontWeight.Bold)
+                Text(trEnNow("Taşıyıcılar: ${status.stegoCarriers.joinToString(" | ")}", "Carriers: ${status.stegoCarriers.joinToString(" | ")}"), style = MaterialTheme.typography.bodySmall)
+                Text(trEnNow("• 128-bit+ PQ Tek-Sunuculu RLWE-OMR (<96 KiB Sıkıştırılmış PIR): ${if (status.rlweSingleServerPirReady) "HAZIR" else "TALEP ÜZERİNE"}", "• 128-bit+ PQ Single-Server RLWE-OMR (<96 KiB Compressed PIR): ${if (status.rlweSingleServerPirReady) "READY" else "ON DEMAND"}"), style = MaterialTheme.typography.labelSmall)
+                Text(trEnNow("• Doğrulanmış Dizin Epoch: ${status.verifiedDirectoryEpoch} · TUF Sürüm: ${status.verifiedTufVersion}", "• Verified Directory Epoch: ${status.verifiedDirectoryEpoch} · TUF Version: ${status.verifiedTufVersion}"), style = MaterialTheme.typography.labelSmall)
                 Text("• Anti-ENF (Q=40) + Anti-PRNU CMOS + Canary Filigran Temizleyici: ${status.watermarksNeutralizedCount} temizlendi", style = MaterialTheme.typography.labelSmall)
             }
         }
@@ -414,28 +438,28 @@ fun OmegaDefenseScreen(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("5. Uzaktan SLH-DSA Ölüm Kapsülü (k-of-n Vasi Yönetimi)", fontWeight = FontWeight.Bold)
+                Text(trEnNow("5. Uzaktan SLH-DSA Ölüm Kapsülü (k-of-n Vasi Yönetimi)", "5. Remote SLH-DSA Kill-Pill (k-of-n Guardian Quorum)"), fontWeight = FontWeight.Bold)
                 OutlinedButton(
                     onClick = {
                         scope.launch {
                             val r = withContext(ShadowDispatchers.CryptoIo) { ShadowCoreBridge.getRemoteKillPillStatus() }
                             val d = r.optJSONObject("data")
                             killPillStatusText = if (d != null) {
-                                "Hedef Özet: ${d.optString("target_digest_hex").take(24)}...\nKendi Vasi Anahtarınız (Base64): ${d.optString("self_dual_vk_b64").take(36)}...\nAktif Vasi: ${d.optInt("guardian_count")} (Eşik k=${d.optInt("threshold_k")})"
+                                trEnNow("Hedef Özet: ${d.optString("target_digest_hex").take(24)}...\nKendi Vasi Anahtarınız (Base64): ${d.optString("self_dual_vk_b64").take(36)}...\nAktif Vasi: ${d.optInt("guardian_count")} (Eşik k=${d.optInt("threshold_k")})", "Target Digest: ${d.optString("target_digest_hex").take(24)}...\nYour Guardian Key (Base64): ${d.optString("self_dual_vk_b64").take(36)}...\nActive Guardians: ${d.optInt("guardian_count")} (Threshold k=${d.optInt("threshold_k")})")
                             } else {
-                                "Durum alınamadı: ${r.optString("message")}"
+                                trEnNow("Durum alınamadı: ${r.optString("message")}", "Could not fetch status: ${r.optString("message")}")
                             }
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Ölüm Kapsülü Hedef Özeti & Vasi Durumunu Göster") }
+                ) { Text(trEnNow("Ölüm Kapsülü Hedef Özeti & Vasi Durumunu Göster", "Show Kill-Pill Digest & Guardian Status")) }
                 killPillStatusText?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                 }
                 OutlinedTextField(
                     value = killPillGuardianInput,
                     onValueChange = { killPillGuardianInput = it },
-                    label = { Text("Vasi DualVerifyingKey (Base64, satır başına 1)") },
+                    label = { Text(trEnNow("Vasi DualVerifyingKey (Base64, satır başına 1)", "Guardian DualVerifyingKey (Base64, 1 per line)")) },
                     minLines = 1,
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
@@ -444,7 +468,7 @@ fun OmegaDefenseScreen(
                     OutlinedTextField(
                         value = killPillThresholdInput,
                         onValueChange = { killPillThresholdInput = it.filter(Char::isDigit).take(2) },
-                        label = { Text("Eşik k") },
+                        label = { Text(trEnNow("Eşik k", "Threshold k")) },
                         singleLine = true,
                         modifier = Modifier.weight(0.5f),
                     )
@@ -457,7 +481,7 @@ fun OmegaDefenseScreen(
                                     ShadowCoreBridge.configureRemoteKillPillGuardians(keys, k)
                                 }
                                 killPillStatusText = if (r.optString("status") == "ok") {
-                                    "✓ ${keys.size} vasi (k=$k) kriptografik olarak kasa içine kaydedildi!"
+                                    trEnNow("✓ ${keys.size} vasi (k=$k) kriptografik olarak kasa içine kaydedildi!", "✓ ${keys.size} guardians (k=$k) cryptographically stored in vault!")
                                 } else {
                                     "Hata: ${r.optString("message")}"
                                 }
@@ -465,7 +489,7 @@ fun OmegaDefenseScreen(
                         },
                         enabled = killPillGuardianInput.isNotBlank(),
                         modifier = Modifier.weight(1.5f),
-                    ) { Text("Vasileri Kaydet") }
+                    ) { Text(trEnNow("Vasileri Kaydet", "Save Guardians")) }
                 }
             }
         }

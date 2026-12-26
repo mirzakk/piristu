@@ -1,5 +1,7 @@
 package org.shadow.app.ui.profile
 
+import org.shadow.app.ui.trEnNow
+
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.BackHandler
@@ -185,7 +187,7 @@ fun ProfileAndSettingsScreen(
                     if (clean != null && clean.isNotEmpty()) {
                         onUpdateProfile(null, null, null, clean, null, null, null, null, null, null, false, null)
                     } else {
-                        android.widget.Toast.makeText(context, "Profil görseli CDR güvenlik taramasından geçemedi", android.widget.Toast.LENGTH_SHORT).show()
+                        android.widget.Toast.makeText(context, trEnNow("Profil görseli CDR güvenlik taramasından geçemedi", "Profile image failed isolated CDR security check"), android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -194,10 +196,10 @@ fun ProfileAndSettingsScreen(
 
     when (subPage) {
         ProfileSubPage.StarredMessages -> {
-            SubPageScaffold(title = "Yıldızlı Mesajlar", onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Yıldızlı Mesajlar", "Starred Messages"), onBack = { subPage = ProfileSubPage.Main }) {
                 if (starredMessages.isEmpty()) {
                     Text(
-                        text = "Önemli mesajlara uzun basıp Yıldızla diyerek burada toplayabilirsiniz.",
+                        text = trEnNow("Önemli mesajlara uzun basıp Yıldızla diyerek burada toplayabilirsiniz.", "Long-press important messages and tap Star to collect them here."),
                         color = ext.mutedText,
                         modifier = Modifier.padding(16.dp),
                     )
@@ -227,25 +229,25 @@ fun ProfileAndSettingsScreen(
             var includeGroups by remember { mutableStateOf(true) }
             var unreadOnly by remember { mutableStateOf(false) }
 
-            SubPageScaffold(title = "Sohbet Klasörleri", onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Sohbet Klasörleri", "Chat Folders"), onBack = { subPage = ProfileSubPage.Main }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Yeni Klasör Ekle", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Yeni Klasör Ekle", "Add New Folder"), fontWeight = FontWeight.Bold)
                         OutlinedTextField(
                             value = newFolderName,
                             onValueChange = { newFolderName = it },
-                            label = { Text("Klasör Adı (Örn. İş, Aile)") },
+                            label = { Text(trEnNow("Klasör Adı (Örn. İş, Aile)", "Folder Name (e.g., Work, Family)")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(selected = includeDms, onClick = { includeDms = !includeDms }, label = { Text("Kişiler") })
-                            FilterChip(selected = includeGroups, onClick = { includeGroups = !includeGroups }, label = { Text("Gruplar") })
-                            FilterChip(selected = unreadOnly, onClick = { unreadOnly = !unreadOnly }, label = { Text("Okunmamış") })
+                            FilterChip(selected = includeDms, onClick = { includeDms = !includeDms }, label = { Text(trEnNow("Kişiler", "Contacts")) })
+                            FilterChip(selected = includeGroups, onClick = { includeGroups = !includeGroups }, label = { Text(trEnNow("Gruplar", "Groups")) })
+                            FilterChip(selected = unreadOnly, onClick = { unreadOnly = !unreadOnly }, label = { Text(trEnNow("Okunmamış", "Unread")) })
                         }
                         Button(
                             onClick = {
@@ -262,7 +264,7 @@ fun ProfileAndSettingsScreen(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text("Klasörü Kaydet") }
+                        ) { Text(trEnNow("Klasörü Kaydet", "Save Folder")) }
                     }
                 }
                 folders.forEach { folder ->
@@ -276,7 +278,7 @@ fun ProfileAndSettingsScreen(
                             leadingContent = { Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                             trailingContent = {
                                 IconButton(onClick = { onSaveFolders(folders.filterNot { it.folderId == folder.folderId }) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Sil", tint = ext.dangerRed)
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = trEnNow("Sil", "Delete"), tint = ext.dangerRed)
                                 }
                             },
                         )
@@ -288,14 +290,14 @@ fun ProfileAndSettingsScreen(
 
         ProfileSubPage.Appearance -> {
             var fontScaleSlider by remember(selfProfile.fontScale) { mutableFloatStateOf(selfProfile.fontScale) }
-            SubPageScaffold(title = "Görünüm ve Sohbetler", onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Görünüm ve Sohbetler", "Appearance & Chats"), onBack = { subPage = ProfileSubPage.Main }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Tema Seçimi", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Tema Seçimi", "Theme"), fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             ShadowThemeMode.entries.forEach { mode ->
                                 FilterChip(
@@ -309,7 +311,7 @@ fun ProfileAndSettingsScreen(
                         }
 
                         HorizontalDivider()
-                        Text("Sohbet Balonu ve Vurgu Rengi", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Sohbet Balonu ve Vurgu Rengi", "Chat Bubble & Accent Color"), fontWeight = FontWeight.Bold)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -369,7 +371,7 @@ fun ProfileAndSettingsScreen(
         }
 
         ProfileSubPage.Notifications -> {
-            SubPageScaffold(title = "Bildirimler ve Sesler", onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Bildirimler ve Sesler", "Notifications & Sounds"), onBack = { subPage = ProfileSubPage.Main }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -377,8 +379,8 @@ fun ProfileAndSettingsScreen(
                 ) {
                     Column {
                         ListItem(
-                            headlineContent = { Text("Kilit Ekranında Mesaj Önizlemesini Gizle") },
-                            supportingContent = { Text("Yalnızca \"Yeni mesaj\" gösterir, gönderen ve içerik gizlenir") },
+                            headlineContent = { Text(trEnNow("Kilit Ekranında Mesaj Önizlemesini Gizle", "Hide Lock Screen Message Previews")) },
+                            supportingContent = { Text(trEnNow("Yalnızca \"Yeni mesaj\" gösterir, gönderen ve içerik gizlenir", "Shows only \"New message\", hiding sender and content")) },
                             trailingContent = {
                                 Switch(
                                     checked = selfProfile.hideNotificationPreviews,
@@ -388,7 +390,7 @@ fun ProfileAndSettingsScreen(
                         )
                         HorizontalDivider()
                         ListItem(
-                            headlineContent = { Text("Arama Zil Sesi ve Titreşim") },
+                            headlineContent = { Text(trEnNow("Arama Zil Sesi ve Titreşim", "Call Ringtone & Vibration")) },
                             trailingContent = {
                                 Switch(
                                     checked = selfProfile.callVibrationEnabled,
@@ -404,16 +406,16 @@ fun ProfileAndSettingsScreen(
 
         ProfileSubPage.PrivacyAndSecurity -> {
             var confirmResetDialog by remember { mutableStateOf(false) }
-            SubPageScaffold(title = "Gizlilik ve Güvenlik", onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Gizlilik ve Güvenlik", "Privacy & Security"), onBack = { subPage = ProfileSubPage.Main }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Varsayılan Kaybolan Mesaj Süresi", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Varsayılan Kaybolan Mesaj Süresi", "Default Disappearing Message Timer"), fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(null to "Kapalı", 86_400L to "24 Saat", 604_800L to "7 Gün", 7_776_000L to "90 Gün").forEach { (secs, label) ->
+                            listOf(null to trEnNow("Kapalı", "Off"), 86_400L to trEnNow("24 Saat", "24 Hours"), 604_800L to trEnNow("7 Gün", "7 Days"), 7_776_000L to trEnNow("90 Gün", "90 Days")).forEach { (secs, label) ->
                                 FilterChip(
                                     selected = selfProfile.defaultDisappearingSecs == secs,
                                     onClick = {
@@ -425,9 +427,14 @@ fun ProfileAndSettingsScreen(
                         }
 
                         HorizontalDivider()
-                        Text("Otomatik Kilitlenme Süresi", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Otomatik Kilitlenme Süresi", "Auto-Lock Timeout"), fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(0L to "Anında", 60L to "1 dk", 300L to "5 dk", 900L to "15 dk").forEach { (secs, label) ->
+                            listOf(
+                                0L to trEnNow("Anında", "Immediately"),
+                                60L to trEnNow("1 dk", "1m"),
+                                300L to trEnNow("5 dk", "5m"),
+                                900L to trEnNow("15 dk", "15m"),
+                            ).forEach { (secs, label) ->
                                 FilterChip(
                                     selected = selfProfile.autoLockTimeoutSecs == secs,
                                     onClick = { onUpdateBehaviorPrefs(null, null, secs) },
@@ -440,7 +447,12 @@ fun ProfileAndSettingsScreen(
                         Text(trEn("Ölü-Adam Otomatik İmha Süresi", "Dead-Man Auto-Wipe Inactivity TTL"), fontWeight = FontWeight.Bold)
                         var selectedDeadman by remember { mutableStateOf<Long?>(selfProfile.deadmanInactivityTtlSecs) }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(null to trEn("Kapalı", "Off"), 604_800L to "7g", 2_592_000L to "30g", 7_776_000L to "90g").forEach { (secs, label) ->
+                            listOf(
+                                null to trEn("Kapalı", "Off"),
+                                604_800L to trEn("7g", "7d"),
+                                2_592_000L to trEn("30g", "30d"),
+                                7_776_000L to trEn("90g", "90d"),
+                            ).forEach { (secs, label) ->
                                 FilterChip(
                                     selected = selectedDeadman == secs,
                                     onClick = {
@@ -484,8 +496,8 @@ fun ProfileAndSettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Sesli Aramada Varsayılan Ses Gizleyici", fontWeight = FontWeight.Medium)
-                                Text("Ses tonunuzu karşı tarafa yumuşak biçimde değiştirerek iletir", fontSize = 12.sp, color = ext.mutedText)
+                                Text(trEnNow("Sesli Aramada Varsayılan Ses Gizleyici", "Default Voice Anonymizer on Calls"), fontWeight = FontWeight.Medium)
+                                Text(trEnNow("Ses tonunuzu karşı tarafa yumuşak biçimde değiştirerek iletir", "Applies McAdams formant warping and Anti-ENF scrubbing to outgoing voice"), fontSize = 12.sp, color = ext.mutedText)
                             }
                             Switch(
                                 checked = selfProfile.voiceAnonymizerDefault,
@@ -506,8 +518,8 @@ fun ProfileAndSettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Varsayılan Dahili Sıfır-Log Klavye", fontWeight = FontWeight.Medium)
-                                Text("Gboard/sistem klavyesi yerine sohbetlerde gizli klavyeyi açar", fontSize = 12.sp, color = ext.mutedText)
+                                Text(trEnNow("Varsayılan Dahili Sıfır-Log Klavye", "Default In-App Zero-Log Keyboard"), fontWeight = FontWeight.Medium)
+                                Text(trEnNow("Gboard/sistem klavyesi yerine sohbetlerde gizli klavyeyi açar", "Opens the built-in zero-log keyboard instead of system keyboards in chats"), fontSize = 12.sp, color = ext.mutedText)
                             }
                             Switch(
                                 checked = secKbDefault,
@@ -531,10 +543,10 @@ fun ProfileAndSettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Şifresiz /Downloads Dışa Aktarım Kilidi", fontWeight = FontWeight.Medium)
+                                Text(trEnNow("Şifresiz /Downloads Dışa Aktarım Kilidi", "Unencrypted /Downloads Export Lock"), fontWeight = FontWeight.Medium)
                                 Text(
-                                    if (!allowExport) "KİLİTLİ: Fotoğraf/dosyalar yalnızca uygulama içi RAM görüntüleyicide açılır"
-                                    else "AÇIK: Dosyalar /Downloads klasörüne şifresiz kaydedilebilir (Adli Risk!)",
+                                    if (!allowExport) trEnNow("KİLİTLİ: Fotoğraf/dosyalar yalnızca uygulama içi RAM görüntüleyicide açılır", "LOCKED: Media opens strictly in the in-app RAM viewer")
+                                    else trEnNow("AÇIK: Dosyalar /Downloads klasörüne şifresiz kaydedilebilir (Adli Risk!)", "UNLOCKED: Files can be saved unencrypted to /Downloads (Forensic Risk!)"),
                                     fontSize = 12.sp,
                                     color = if (!allowExport) MaterialTheme.colorScheme.primary else ext.dangerRed,
                                 )
@@ -556,8 +568,8 @@ fun ProfileAndSettingsScreen(
                             mutableStateOf(selfProfile.voiceCodecMode)
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Sesli Mesaj Kodeği (Örtü-İçi Görünmez Ses)", fontWeight = FontWeight.Medium)
-                            Text("Codec2 700C: 25+ sn ses tek bir 4096B örtü hücresine sığar (0 trafik artışı)", fontSize = 11.sp, color = ext.mutedText)
+                            Text(trEnNow("Sesli Mesaj Kodeği (Örtü-İçi Görünmez Ses)", "Voice Vocoder (In-Cover Ultra-Low-Bitrate)"), fontWeight = FontWeight.Medium)
+                            Text(trEnNow("Codec2 700C: 25+ sn ses tek bir 4096B örtü hücresine sığar (0 trafik artışı)", "SHC2 700 bps: 40+ sec speech fits inside one 4096 B cover cell (0 traffic burst)"), fontSize = 11.sp, color = ext.mutedText)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 listOf(
                                     "codec2_700c" to "Codec2 700C",
@@ -584,7 +596,7 @@ fun ProfileAndSettingsScreen(
                             val days = ttlSecs / 86_400L
                             val hours = (ttlSecs % 86_400L) / 3600L
                             Text(
-                                text = "⏳ Dead-Man Otomatik İmha Aktif: ${if (days > 0) "${days} gün" else "${hours} saat"} giriş yapılmazsa kasa kendini kalıcı imha eder.",
+                                text = trEnNow("⏳ Dead-Man Otomatik İmha Aktif: ${if (days > 0) "${days} gün" else "${hours} saat"} giriş yapılmazsa kasa kendini kalıcı imha eder.", "⏳ Dead-Man Auto-Wipe Active: vault permanently shreds itself after ${if (days > 0) "${days} days" else "${hours} hours"} of inactivity."),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Medium,
@@ -602,18 +614,18 @@ fun ProfileAndSettingsScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Text("Uygulama İkonunu Gizle", fontWeight = FontWeight.Bold)
+                            Text(trEnNow("Uygulama İkonunu Gizle", "App Icon Camouflage"), fontWeight = FontWeight.Bold)
                         }
                         Text(
-                            text = "Ana ekranda uygulamayı Hesap Makinesi veya Not Defteri gibi gösterebilirsiniz. Hesap Makinesinde gizli kodu (1337*42=) yazdığınızda sohbetleriniz açılır.",
+                            text = trEnNow("Ana ekranda uygulamayı Hesap Makinesi veya Not Defteri gibi gösterebilirsiniz. Hesap Makinesinde gizli kodu (1337*42=) yazdığınızda sohbetleriniz açılır.", "Disguise the app on your home screen as Calculator or Notes. Enter your secret trigger (default 1337*42=) in Calculator to reveal Piristu."),
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.mutedText,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(
                                 Triple("SHADOW", "Piristu", CamouflageMode.SHADOW),
-                                Triple("CALCULATOR", "Hesap Makinesi", CamouflageMode.CALCULATOR),
-                                Triple("NOTES", "Notlar", CamouflageMode.NOTES),
+                                Triple("CALCULATOR", trEnNow("Hesap Makinesi", "Calculator"), CamouflageMode.CALCULATOR),
+                                Triple("NOTES", trEnNow("Notlar", "Notes"), CamouflageMode.NOTES),
                             ).forEach { (key, label, mode) ->
                                 FilterChip(
                                     selected = selfProfile.camouflageLauncherMode == key,
@@ -636,7 +648,7 @@ fun ProfileAndSettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Engellenen Kişiler (${blockedContacts.size})", fontWeight = FontWeight.Bold)
+                            Text(trEnNow("Engellenen Kişiler (${blockedContacts.size})", "Blocked Contacts (${blockedContacts.size})"), fontWeight = FontWeight.Bold)
                             blockedContacts.forEach { bc ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -644,7 +656,7 @@ fun ProfileAndSettingsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(bc.displayName)
-                                    TextButton(onClick = { onUnblockContact(bc.idHex) }) { Text("Engeli Kaldır") }
+                                    TextButton(onClick = { onUnblockContact(bc.idHex) }) { Text(trEnNow("Engeli Kaldır", "Unblock")) }
                                 }
                             }
                         }
@@ -659,8 +671,8 @@ fun ProfileAndSettingsScreen(
                 ) {
                     Column {
                         ListItem(
-                            headlineContent = { Text("Gelişmiş Güvenlik Görünümü (Uzman Modu)", fontWeight = FontWeight.Medium) },
-                            supportingContent = { Text("İsteğe bağlı teknik ağ rotası ve hava-boşluğu (Air-Gap) araçlarını gösterir") },
+                            headlineContent = { Text(trEnNow("Gelişmiş Güvenlik Görünümü (Uzman Modu)", "Advanced Security View (Expert Mode)"), fontWeight = FontWeight.Medium) },
+                            supportingContent = { Text(trEnNow("İsteğe bağlı teknik ağ rotası ve hava-boşluğu (Air-Gap) araçlarını gösterir", "Reveals technical network routing, mixnet cluster, and Air-Gap QR tools")) },
                             leadingContent = { Icon(Icons.Rounded.Tune, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                             trailingContent = {
                                 Switch(
@@ -674,13 +686,13 @@ fun ProfileAndSettingsScreen(
                         if (selfProfile.expertModeEnabled) {
                             HorizontalDivider()
                             ListItem(
-                                headlineContent = { Text("Ağ Rotası & Bağlantı Detayları") },
+                                headlineContent = { Text(trEnNow("Ağ Rotası & Bağlantı Detayları", "Network Route & Cluster Settings")) },
                                 trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                                 modifier = Modifier.clickable(onClick = onOpenExpertNetworkSettings),
                             )
                             HorizontalDivider()
                             ListItem(
-                                headlineContent = { Text("Piristu Kalkan & Air-Gap QR Araçları") },
+                                headlineContent = { Text(trEnNow("Piristu Kalkan & Air-Gap QR Araçları", "Piristu Shield & Air-Gap QR Tools")) },
                                 trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                                 modifier = Modifier.clickable(onClick = onOpenExpertOmegaShield),
                             )
@@ -696,22 +708,22 @@ fun ProfileAndSettingsScreen(
                 ) {
                     Icon(Icons.Rounded.Lock, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Uygulamayı Şimdi Kilitle")
+                    Text(trEnNow("Uygulamayı Şimdi Kilitle", "Lock App Now"))
                 }
                 TextButton(
                     onClick = { confirmResetDialog = true },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Cihazdaki Tüm Verileri Kalıcı Olarak Sıfırla", color = ext.dangerRed)
+                    Text(trEnNow("Cihazdaki Tüm Verileri Kalıcı Olarak Sıfırla", "Permanently Wipe All Device Data"), color = ext.dangerRed)
                 }
             }
 
             if (confirmResetDialog) {
                 AlertDialog(
                     onDismissRequest = { confirmResetDialog = false },
-                    title = { Text("Tüm Verileri Sıfırla?", fontWeight = FontWeight.Bold) },
+                    title = { Text(trEnNow("Tüm Verileri Sıfırla?", "Wipe All Device Data?"), fontWeight = FontWeight.Bold) },
                     text = {
-                        Text("Bu işlem geri alınamaz. Cihazdaki tüm sohbetler, kişiler ve dosyalar kalıcı olarak silinecektir.")
+                        Text(trEnNow("Bu işlem geri alınamaz. Cihazdaki tüm sohbetler, kişiler ve dosyalar kalıcı olarak silinecektir.", "This cannot be undone. All chats, contacts, keys, and files on this device will be permanently destroyed."))
                     },
                     confirmButton = {
                         Button(
@@ -720,10 +732,10 @@ fun ProfileAndSettingsScreen(
                                 onEmergencyResetConfirmed()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = ext.dangerRed),
-                        ) { Text("Evet, Kalıcı Sıfırla") }
+                        ) { Text(trEnNow("Evet, Kalıcı Sıfırla", "Yes, Wipe Permanently")) }
                     },
                     dismissButton = {
-                        TextButton(onClick = { confirmResetDialog = false }) { Text("Vazgeç") }
+                        TextButton(onClick = { confirmResetDialog = false }) { Text(trEnNow("Vazgeç", "Cancel")) }
                     },
                 )
             }
@@ -760,10 +772,10 @@ fun ProfileAndSettingsScreen(
                                 context.contentResolver.openOutputStream(uri)?.use { out ->
                                     out.write(Base64.decode(b64, Base64.DEFAULT))
                                 }
-                                statusBanner = "Şifreli yedek başarıyla kaydedildi."
+                                statusBanner = trEnNow("Şifreli yedek başarıyla kaydedildi.", "Encrypted backup saved successfully.")
                             }
                         } else {
-                            statusBanner = resp.optString("message", "Yedek oluşturulamadı.")
+                            statusBanner = resp.optString("message", trEnNow("Yedek oluşturulamadı.", "Could not create backup."))
                         }
                     }
                 }
@@ -786,23 +798,23 @@ fun ProfileAndSettingsScreen(
                                 ShadowCoreBridge.importBackupShdw(b64, passCopy)
                             }
                             statusBanner = if (resp.optString("status") == "ok") {
-                                "Yedek başarıyla geri yüklendi."
+                                trEnNow("Yedek başarıyla geri yüklendi.", "Backup restored successfully.")
                             } else {
-                                resp.optString("message", "Parola hatalı veya dosya bozuk.")
+                                resp.optString("message", trEnNow("Parola hatalı veya dosya bozuk.", "Incorrect passphrase or corrupted backup file."))
                             }
                         }
                     }
                 }
             }
 
-            SubPageScaffold(title = "Veri, Yedekleme & Cihaz Taşıma", onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Veri, Yedekleme & Cihaz Taşıma", "Data, Backup & Device Migration"), onBack = { subPage = ProfileSubPage.Main }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Cihaz İçi Depolama Özeti", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Cihaz İçi Depolama Özeti", "On-Device Storage Summary"), fontWeight = FontWeight.Bold)
                         Text(
                             text = "${storageStats.conversationCount} sohbet · ${storageStats.messageCount} mesaj · ${storageStats.mediaItemCount} medya (${formatReadableBytes(storageStats.totalMediaBytes)}) · ${storageStats.activeStoryCount} aktif durum",
                             style = MaterialTheme.typography.bodySmall,
@@ -818,12 +830,12 @@ fun ProfileAndSettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Bağlı Cihazlar (${linkedDevices.size})", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Bağlı Cihazlar (${linkedDevices.size})", "Linked Devices (${linkedDevices.size})"), fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(
                                 value = newDeviceName,
                                 onValueChange = { newDeviceName = it },
-                                label = { Text("Cihaz adı (Örn. Tablet)") },
+                                label = { Text(trEnNow("Cihaz adı (Örn. Tablet)", "Device name (e.g., Tablet)")) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
@@ -842,7 +854,7 @@ fun ProfileAndSettingsScreen(
                                         }
                                     }
                                 }
-                            ) { Text("Ekle") }
+                            ) { Text(trEnNow("Ekle", "Add")) }
                         }
                         linkedDevices.forEach { dev ->
                             Row(
@@ -860,7 +872,7 @@ fun ProfileAndSettingsScreen(
                                             ShadowCoreBridge.listLinkedDevices()
                                         }
                                     }
-                                }) { Text("Kaldır", color = ext.dangerRed) }
+                                }) { Text(trEnNow("Kaldır", "Remove"), color = ext.dangerRed) }
                             }
                         }
                     }
@@ -872,16 +884,16 @@ fun ProfileAndSettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Çevrimdışı Yedek & Shamir (2/3) Anahtar Kurtarma", fontWeight = FontWeight.Bold)
+                        Text(trEnNow("Çevrimdışı Yedek & Shamir (2/3) Anahtar Kurtarma", "Offline Backup & Shamir (2/3) Key Recovery"), fontWeight = FontWeight.Bold)
                         Text(
-                            text = "Sohbetleriniz hiçbir bulut sunucusuna yüklenmez. Yeni cihaza geçiş veya StrongBox bozulmasına karşı 2-of-3 Shamir kurtarma payları oluşturabilirsiniz.",
+                            text = trEnNow("Sohbetleriniz hiçbir bulut sunucusuna yüklenmez. Yeni cihaza geçiş veya StrongBox bozulmasına karşı 2-of-3 Shamir kurtarma payları oluşturabilirsiniz.", "Your chats are never uploaded to any cloud. Generate 2-of-3 Shamir recovery shares to migrate devices or recover from StrongBox failure."),
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.mutedText,
                         )
                         OutlinedTextField(
                             value = backupPass,
                             onValueChange = { backupPass = it },
-                            label = { Text("Yedek / Taşıma Parolası (En az 6 karakter)") },
+                            label = { Text(trEnNow("Yedek / Taşıma Parolası (En az 6 karakter)", "Backup / Migration Passphrase (min 6 chars)")) },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -897,7 +909,7 @@ fun ProfileAndSettingsScreen(
                             ) {
                                 Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Yedek Oluştur")
+                                Text(trEnNow("Yedek Oluştur", "Export Backup"))
                             }
                             OutlinedButton(
                                 onClick = {
@@ -909,7 +921,7 @@ fun ProfileAndSettingsScreen(
                             ) {
                                 Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Geri Yükle")
+                                Text(trEnNow("Geri Yükle", "Restore Backup"))
                             }
                         }
                         OutlinedButton(
@@ -921,15 +933,15 @@ fun ProfileAndSettingsScreen(
                                         ShadowCoreBridge.exportDeviceMigrationRecovery(pass, 2, 3)
                                     }
                                     statusBanner = if (recoveryExport != null) {
-                                        "2/3 Shamir kurtarma payları üretildi (herhangi 2 pay hesabınızı kurtarır)."
+                                        trEnNow("2/3 Shamir kurtarma payları üretildi (herhangi 2 pay hesabınızı kurtarır).", "2-of-3 Shamir recovery shares generated (any 2 shares recover your vault).")
                                     } else {
-                                        "Kurtarma payları üretilemedi."
+                                        trEnNow("Kurtarma payları üretilemedi.", "Could not generate recovery shares.")
                                     }
                                 }
                             },
                             enabled = backupPass.length >= 6,
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text("Shamir (2/3) Cihaz Taşıma Payları Üret") }
+                        ) { Text(trEnNow("Shamir (2/3) Cihaz Taşıma Payları Üret", "Generate Shamir (2/3) Recovery Shares")) }
                         recoveryExport?.let { rec ->
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 rec.sharesB64.forEachIndexed { idx, fullShare ->
@@ -946,8 +958,8 @@ fun ProfileAndSettingsScreen(
                                         )
                                         TextButton(onClick = {
                                             org.shadow.app.security.ClipboardGuard.copySensitive(context, "shadow_shamir_${idx + 1}", fullShare)
-                                            statusBanner = "Pay ${idx + 1} TAMAMI panoya kopyalandı (30 sn sonra otomatik silinir)."
-                                        }) { Text("Tam Kopyala", fontSize = 11.sp) }
+                                            statusBanner = trEnNow("Pay ${idx + 1} TAMAMI panoya kopyalandı (30 sn sonra otomatik silinir).", "Full Share ${idx + 1} copied to clipboard (auto-clears in 30s).")
+                                        }) { Text(trEnNow("Tam Kopyala", "Copy Full"), fontSize = 11.sp) }
                                     }
                                 }
                             }
@@ -969,13 +981,13 @@ fun ProfileAndSettingsScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("Profil", fontWeight = FontWeight.Bold) },
+                title = { Text(trEnNow("Profil", "Profile"), fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton(onClick = {
                         onCreateInvite()
                         showMyQrCard = true
                     }) {
-                        Icon(Icons.Rounded.QrCode, contentDescription = "QR Kartım")
+                        Icon(Icons.Rounded.QrCode, contentDescription = trEnNow("QR Kartım", "My QR Card"))
                     }
                 },
             )
@@ -1022,7 +1034,7 @@ fun ProfileAndSettingsScreen(
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     Icons.Rounded.CameraAlt,
-                                    contentDescription = "Fotoğraf değiştir",
+                                    contentDescription = trEnNow("Fotoğraf değiştir", "Change photo"),
                                     tint = MaterialTheme.colorScheme.onPrimary,
                                     modifier = Modifier.size(14.dp),
                                 )
@@ -1044,13 +1056,13 @@ fun ProfileAndSettingsScreen(
                             )
                         }
                         Text(
-                            text = selfProfile.bio.ifBlank { "Müsait" },
+                            text = selfProfile.bio.ifBlank { trEnNow("Müsait", "Available") },
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.mutedText,
                         )
                     }
                     IconButton(onClick = { showEditProfileDialog = true }) {
-                        Icon(Icons.Rounded.Edit, contentDescription = "Profili düzenle")
+                        Icon(Icons.Rounded.Edit, contentDescription = trEnNow("Profili düzenle", "Edit profile"))
                     }
                 }
             }
@@ -1063,24 +1075,24 @@ fun ProfileAndSettingsScreen(
             ) {
                 Column {
                     ListItem(
-                        headlineContent = { Text("Kayıtlı Mesajlar", fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text("Kişisel şifreli notlarınız ve dosyalarınız") },
+                        headlineContent = { Text(trEnNow("Kayıtlı Mesajlar", "Saved Messages"), fontWeight = FontWeight.Medium) },
+                        supportingContent = { Text(trEnNow("Kişisel şifreli notlarınız ve dosyalarınız", "Your personal encrypted notes and files")) },
                         leadingContent = { Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                         modifier = Modifier.clickable(onClick = onOpenSavedMessages),
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("Yıldızlı Mesajlar", fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text("${starredMessages.size} yıldızlı mesaj") },
+                        headlineContent = { Text(trEnNow("Yıldızlı Mesajlar", "Starred Messages"), fontWeight = FontWeight.Medium) },
+                        supportingContent = { Text(trEnNow("${starredMessages.size} yıldızlı mesaj", "${starredMessages.size} starred messages")) },
                         leadingContent = { Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFF59E0B)) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                         modifier = Modifier.clickable { subPage = ProfileSubPage.StarredMessages },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("Sohbet Klasörleri", fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text("Sohbetlerinizi özel klasörlerle düzenleyin") },
+                        headlineContent = { Text(trEnNow("Sohbet Klasörleri", "Chat Folders"), fontWeight = FontWeight.Medium) },
+                        supportingContent = { Text(trEnNow("Sohbetlerinizi özel klasörlerle düzenleyin", "Organize chats into custom folders")) },
                         leadingContent = { Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                         modifier = Modifier.clickable { subPage = ProfileSubPage.Folders },
@@ -1096,7 +1108,7 @@ fun ProfileAndSettingsScreen(
             ) {
                 Column {
                     ListItem(
-                        headlineContent = { Text("Görünüm ve Sohbetler", fontWeight = FontWeight.Medium) },
+                        headlineContent = { Text(trEnNow("Görünüm ve Sohbetler", "Appearance & Chats"), fontWeight = FontWeight.Medium) },
                         supportingContent = {
                             Text("${ShadowThemeMode.fromWire(selfProfile.themeMode).displayLabel} · ${ShadowAccentPalette.fromWire(selfProfile.accentPalette).displayLabel}")
                         },
@@ -1106,24 +1118,24 @@ fun ProfileAndSettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("Bildirimler ve Sesler", fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text("Önizleme gizliliği ve titreşim") },
+                        headlineContent = { Text(trEnNow("Bildirimler ve Sesler", "Notifications & Sounds"), fontWeight = FontWeight.Medium) },
+                        supportingContent = { Text(trEnNow("Önizleme gizliliği ve titreşim", "Preview privacy and vibration")) },
                         leadingContent = { Icon(Icons.Rounded.Notifications, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                         modifier = Modifier.clickable { subPage = ProfileSubPage.Notifications },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("Gizlilik ve Güvenlik", fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text("Kaybolan mesajlar, uygulama gizleme, kilitleme") },
+                        headlineContent = { Text(trEnNow("Gizlilik ve Güvenlik", "Privacy & Security"), fontWeight = FontWeight.Medium) },
+                        supportingContent = { Text(trEnNow("Kaybolan mesajlar, uygulama gizleme, kilitleme", "Disappearing messages, camouflage, vault lock")) },
                         leadingContent = { Icon(Icons.Rounded.Security, contentDescription = null, tint = ext.verifiedGreen) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                         modifier = Modifier.clickable { subPage = ProfileSubPage.PrivacyAndSecurity },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("Veri ve Yedekleme", fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text("Çevrimdışı şifreli yedek oluştur ve geri yükle") },
+                        headlineContent = { Text(trEnNow("Veri ve Yedekleme", "Data & Backups"), fontWeight = FontWeight.Medium) },
+                        supportingContent = { Text(trEnNow("Çevrimdışı şifreli yedek oluştur ve geri yükle", "Create and restore offline encrypted .shdw backups")) },
                         leadingContent = { Icon(Icons.Rounded.CloudUpload, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                         modifier = Modifier.clickable { subPage = ProfileSubPage.StorageAndBackup },
@@ -1141,32 +1153,32 @@ fun ProfileAndSettingsScreen(
         var handle by remember { mutableStateOf(selfProfile.handle) }
         AlertDialog(
             onDismissRequest = { showEditProfileDialog = false },
-            title = { Text("Profili Düzenle", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Profili Düzenle", "Edit Profile"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
-                        label = { Text("Görünen Ad") },
+                        label = { Text(trEnNow("Görünen Ad", "Display Name")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = handle,
                         onValueChange = { handle = it },
-                        label = { Text("Kullanıcı Etiketi (Örn. @deniz)") },
+                        label = { Text(trEnNow("Kullanıcı Etiketi (Örn. @deniz)", "Handle (e.g., @alex)")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = bio,
                         onValueChange = { bio = it },
-                        label = { Text("Hakkımda") },
+                        label = { Text(trEnNow("Hakkımda", "About")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("Müsait", "Meşgul", "Toplantıda").forEach { preset ->
+                        listOf(trEnNow("Müsait", "Available"), trEnNow("Meşgul", "Busy"), trEnNow("Toplantıda", "In a meeting")).forEach { preset ->
                             FilterChip(selected = bio == preset, onClick = { bio = preset }, label = { Text(preset, fontSize = 11.sp) })
                         }
                     }
@@ -1176,10 +1188,10 @@ fun ProfileAndSettingsScreen(
                 Button(onClick = {
                     onUpdateProfile(name.trim(), bio.trim(), handle.trim(), null, null, null, null, null, null, null, false, null)
                     showEditProfileDialog = false
-                }) { Text("Kaydet") }
+                }) { Text(trEnNow("Kaydet", "Save")) }
             },
             dismissButton = {
-                TextButton(onClick = { showEditProfileDialog = false }) { Text("İptal") }
+                TextButton(onClick = { showEditProfileDialog = false }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
     }
@@ -1187,7 +1199,7 @@ fun ProfileAndSettingsScreen(
     if (showMyQrCard) {
         QrProfileCardDialog(
             title = selfProfile.displayName,
-            subtitle = "Arkadaşlarınız bu QR kodu okutarak size güvenle ulaşabilir.",
+            subtitle = trEnNow("Arkadaşlarınız bu QR kodu okutarak size güvenle ulaşabilir.", "Friends can scan this QR code to pair with you securely."),
             payloadUri = inviteUri ?: "shadow://invite/hazirlaniyor",
             onRegenerate = onCreateInvite,
             onDismiss = { showMyQrCard = false },
@@ -1208,7 +1220,7 @@ private fun SubPageScaffold(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Geri")
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = trEnNow("Geri", "Back"))
                     }
                 },
                 title = { Text(title, fontWeight = FontWeight.Bold) },

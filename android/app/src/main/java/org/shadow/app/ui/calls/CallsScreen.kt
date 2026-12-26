@@ -1,5 +1,7 @@
 package org.shadow.app.ui.calls
 
+import org.shadow.app.ui.trEnNow
+
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -119,11 +121,11 @@ fun CallsHistoryScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("Aramalar", fontWeight = FontWeight.Bold) },
+                title = { Text(trEnNow("Aramalar", "Calls"), fontWeight = FontWeight.Bold) },
                 actions = {
                     if (callLogs.isNotEmpty()) {
                         IconButton(onClick = onClearHistory) {
-                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Arama geçmişini temizle")
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = trEnNow("Arama geçmişini temizle", "Clear call history"))
                         }
                     }
                 },
@@ -136,7 +138,7 @@ fun CallsHistoryScreen(
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape,
             ) {
-                Icon(Icons.Rounded.Call, contentDescription = "Yeni sesli arama")
+                Icon(Icons.Rounded.Call, contentDescription = trEnNow("Yeni sesli arama", "New voice call"))
             }
         },
     ) { innerPadding ->
@@ -154,21 +156,21 @@ fun CallsHistoryScreen(
                 FilterChip(
                     selected = !missedOnly,
                     onClick = { missedOnly = false },
-                    label = { Text("Tümü") },
+                    label = { Text(trEnNow("Tümü", "All")) },
                 )
                 FilterChip(
                     selected = missedOnly,
                     onClick = { missedOnly = true },
-                    label = { Text("Cevapsız") },
+                    label = { Text(trEnNow("Cevapsız", "Missed")) },
                 )
             }
 
             if (filtered.isEmpty()) {
                 EmptyStateView(
                     icon = Icons.Rounded.Call,
-                    title = if (missedOnly) "Cevapsız arama yok" else "Henüz arama geçmişi yok",
-                    subtitle = "Kişilerinizle uçtan uca şifreli sesli arama veya bas-konuş telsiz görüşmesi başlatabilirsiniz.",
-                    actionLabel = "Yeni Sesli Arama",
+                    title = if (missedOnly) trEnNow("Cevapsız arama yok", "No missed calls") else trEnNow("Henüz arama geçmişi yok", "No call history yet"),
+                    subtitle = trEnNow("Kişilerinizle uçtan uca şifreli sesli arama veya bas-konuş telsiz görüşmesi başlatabilirsiniz.", "Start an end-to-end encrypted voice call or push-to-talk walkie-talkie session with your contacts."),
+                    actionLabel = trEnNow("Yeni Sesli Arama", "New Voice Call"),
                     onAction = { showNewCallPicker = true },
                 )
             } else {
@@ -177,7 +179,7 @@ fun CallsHistoryScreen(
                     contentPadding = PaddingValues(bottom = 88.dp),
                 ) {
                     items(filtered, key = { it.callIdHex }) { log ->
-                        val peerName = contactsById[log.contactIdHex]?.displayName ?: "Bilinmeyen Kişi"
+                        val peerName = contactsById[log.contactIdHex]?.displayName ?: trEnNow("Bilinmeyen Kişi", "Unknown Contact")
                         val isMissed = log.status == "Missed" || log.status == "Rejected"
                         val dirIcon = when {
                             isMissed -> Icons.Rounded.CallMissed
@@ -207,7 +209,7 @@ fun CallsHistoryScreen(
                                 ) {
                                     Icon(dirIcon, contentDescription = null, tint = dirTint, modifier = Modifier.size(15.dp))
                                     val label = buildString {
-                                        append(if (log.isPtt) "Telsiz" else "Sesli Arama")
+                                        append(if (log.isPtt) trEnNow("Telsiz", "Walkie-Talkie") else trEnNow("Sesli Arama", "Voice Call"))
                                         if (log.durationSecs > 0) append(" · ${formatDurationSecs(log.durationSecs)}")
                                         val time = formatTimeLabel(log.startedAtUnix)
                                         if (time.isNotBlank()) append(" · $time")
@@ -222,7 +224,7 @@ fun CallsHistoryScreen(
                             IconButton(onClick = { onStartCall(log.contactIdHex, log.isPtt) }) {
                                 Icon(
                                     Icons.Rounded.Call,
-                                    contentDescription = "Geri ara",
+                                    contentDescription = trEnNow("Geri ara", "Call back"),
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                             }
@@ -244,7 +246,7 @@ fun CallsHistoryScreen(
                     .padding(bottom = 24.dp),
             ) {
                 Text(
-                    text = "Kimi Aramak İstersiniz?",
+                    text = trEnNow("Kimi Aramak İstersiniz?", "Who would you like to call?"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
@@ -252,7 +254,7 @@ fun CallsHistoryScreen(
                 val callable = contacts.filter { !it.blocked }
                 if (callable.isEmpty()) {
                     Text(
-                        text = "Önce Kişiler sekmesinden bir kişi ekleyin.",
+                        text = trEnNow("Önce Kişiler sekmesinden bir kişi ekleyin.", "Add a contact from the Contacts tab first."),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(20.dp),
@@ -261,7 +263,7 @@ fun CallsHistoryScreen(
                     callable.forEach { contact ->
                         ListItem(
                             headlineContent = { Text(contact.displayName, fontWeight = FontWeight.Medium) },
-                            supportingContent = { Text(contact.bio.ifBlank { "Müsait" }) },
+                            supportingContent = { Text(contact.bio.ifBlank { trEnNow("Müsait", "Available") }) },
                             leadingContent = { ShadowAvatar(name = contact.displayName, size = 42.dp) },
                             trailingContent = {
                                 Row {
@@ -277,7 +279,7 @@ fun CallsHistoryScreen(
                                     }) {
                                         Icon(
                                             Icons.Rounded.Call,
-                                            contentDescription = "Sesli ara",
+                                            contentDescription = trEnNow("Sesli ara", "Voice call"),
                                             tint = MaterialTheme.colorScheme.primary,
                                         )
                                     }
@@ -366,7 +368,7 @@ fun MixnetVoiceCallScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = if (elapsedSecs < 2L) "Bağlanıyor..." else formatDurationSecs(elapsedSecs),
+                    text = if (elapsedSecs < 2L) trEnNow("Bağlanıyor...", "Connecting...") else formatDurationSecs(elapsedSecs),
                     color = Color(0xFF94A3B8),
                     fontSize = 16.sp,
                 )
@@ -376,7 +378,7 @@ fun MixnetVoiceCallScreen(
                         color = Color(0xFF10B981).copy(alpha = 0.18f),
                     ) {
                         Text(
-                            text = "Ses Gizleyici Açık",
+                            text = trEnNow("Ses Gizleyici Açık", "Voice Anonymizer On"),
                             color = Color(0xFF34D399),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -402,7 +404,7 @@ fun MixnetVoiceCallScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(Icons.Rounded.Mic, contentDescription = null, tint = Color.White, modifier = Modifier.size(32.dp))
                         Text(
-                            text = if (pttPressed) "Konuşuyor" else "Bas Konuş",
+                            text = if (pttPressed) trEnNow("Konuşuyor", "Talking") else trEnNow("Bas Konuş", "Push to Talk"),
                             color = Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -422,25 +424,25 @@ fun MixnetVoiceCallScreen(
                 ) {
                     CallCircleControl(
                         icon = Icons.Rounded.VolumeUp,
-                        label = "Hoparlör",
+                        label = trEnNow("Hoparlör", "Speaker"),
                         active = activeCall.speakerOn,
                         onClick = onToggleSpeaker,
                     )
                     CallCircleControl(
                         icon = if (activeCall.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                        label = if (activeCall.muted) "Sesi Aç" else "Sessize Al",
+                        label = if (activeCall.muted) trEnNow("Sesi Aç", "Unmute") else trEnNow("Sessize Al", "Mute"),
                         active = activeCall.muted,
                         onClick = onToggleMute,
                     )
                     CallCircleControl(
                         icon = Icons.Rounded.GraphicEq,
-                        label = "Ses Gizle",
+                        label = trEnNow("Ses Gizle", "Mask Voice"),
                         active = activeCall.voiceAnonymized,
                         onClick = onToggleAnonymizer,
                     )
                     CallCircleControl(
                         icon = Icons.Rounded.RecordVoiceOver,
-                        label = "Telsiz",
+                        label = trEnNow("Telsiz", "Walkie-Talkie"),
                         active = activeCall.pttMode,
                         onClick = onTogglePttMode,
                     )
@@ -458,7 +460,7 @@ fun MixnetVoiceCallScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.CallEnd,
-                        contentDescription = "Çağrıyı Bitir",
+                        contentDescription = trEnNow("Çağrıyı Bitir", "End Call"),
                         tint = Color.White,
                         modifier = Modifier.size(34.dp),
                     )
@@ -470,15 +472,15 @@ fun MixnetVoiceCallScreen(
     if (showSecurityCodeDialog) {
         AlertDialog(
             onDismissRequest = { showSecurityCodeDialog = false },
-            title = { Text("Arama Güvenlik Kodu", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Arama Güvenlik Kodu", "Call Security Code"), fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    text = "Bu görüşme uçtan uca gizlidir. Karşı tarafla şu 4 sembolün aynı olduğunu sesli olarak teyit edebilirsiniz:\n\n${activeCall.sasCode}",
+                    text = trEnNow("Bu görüşme uçtan uca gizlidir. Karşı tarafla şu 4 sembolün aynı olduğunu sesli olarak teyit edebilirsiniz:\n\n${activeCall.sasCode}", "This call is end-to-end encrypted. Verbally confirm these 4 symbols match on both devices:\n\n${activeCall.sasCode}"),
                     textAlign = TextAlign.Center,
                 )
             },
             confirmButton = {
-                TextButton(onClick = { showSecurityCodeDialog = false }) { Text("Tamam") }
+                TextButton(onClick = { showSecurityCodeDialog = false }) { Text(trEnNow("Tamam", "OK")) }
             },
         )
     }
@@ -551,7 +553,7 @@ fun IncomingCallOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("Gelen Sesli Arama", color = Color(0xFF34D399), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(trEnNow("Gelen Sesli Arama", "Incoming Voice Call"), color = Color(0xFF34D399), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 Spacer(modifier = Modifier.height(16.dp))
                 Box(
                     modifier = Modifier.graphicsLayer {
@@ -562,7 +564,7 @@ fun IncomingCallOverlay(
                     ShadowAvatar(name = callerName, size = 116.dp)
                 }
                 Text(callerName, color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-                Text("Uçtan uca gizli arama", color = Color(0xFF94A3B8), fontSize = 14.sp)
+                Text(trEnNow("Uçtan uca gizli arama", "End-to-end encrypted call"), color = Color(0xFF94A3B8), fontSize = 14.sp)
             }
 
             Row(

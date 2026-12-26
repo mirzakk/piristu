@@ -4,11 +4,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import org.json.JSONArray
+import org.shadow.app.ui.trEnNow
 
-enum class CamouflageMode(val label: String, val aliasClass: String) {
-    SHADOW("Piristu", "org.shadow.app.alias.ShadowLauncher"),
-    CALCULATOR("Hesap Makinesi", "org.shadow.app.alias.CalculatorLauncher"),
-    NOTES("Notlar", "org.shadow.app.alias.NotesLauncher"),
+enum class CamouflageMode(private val trLabel: String, private val enLabel: String, val aliasClass: String) {
+    SHADOW("Piristu", "Piristu", "org.shadow.app.alias.ShadowLauncher"),
+    CALCULATOR("Hesap Makinesi", "Calculator", "org.shadow.app.alias.CalculatorLauncher"),
+    NOTES("Notlar", "Notes", "org.shadow.app.alias.NotesLauncher");
+
+    val label: String
+        get() = trEnNow(trLabel, enLabel)
 }
 
 /**
@@ -91,8 +95,14 @@ object AppCamouflageManager {
             .getString(KEY_DECOY_NOTES, null)
         if (raw.isNullOrBlank()) {
             return listOf(
-                "Market Listesi: Ekmek, süt, zeytin, yumurta",
-                "Hafta sonu okunacak kitaplar listesi"
+                trEnNow(
+                    "Market Listesi: Ekmek, süt, zeytin, yumurta",
+                    "Grocery List: Bread, milk, olives, eggs"
+                ),
+                trEnNow(
+                    "Hafta sonu okunacak kitaplar listesi",
+                    "Weekend reading list"
+                )
             )
         }
         return runCatching {

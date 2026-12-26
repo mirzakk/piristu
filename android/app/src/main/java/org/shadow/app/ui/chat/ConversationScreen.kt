@@ -1,5 +1,7 @@
 package org.shadow.app.ui.chat
 
+import org.shadow.app.ui.trEnNow
+
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -456,7 +458,7 @@ fun ConversationScreen(
                         onDraftChanged(draft.trim().takeIf { it.isNotEmpty() })
                         onBack()
                     }) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Geri")
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = trEnNow("Geri", "Back"))
                     }
                 },
                 title = {
@@ -464,7 +466,7 @@ fun ConversationScreen(
                         OutlinedTextField(
                             value = searchInChatQuery,
                             onValueChange = { searchInChatQuery = it },
-                            placeholder = { Text("Sohbette ara...") },
+                            placeholder = { Text(trEnNow("Sohbette ara...", "Search in chat...")) },
                             singleLine = true,
                             shape = RoundedCornerShape(22.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -485,7 +487,7 @@ fun ConversationScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = conversation.title,
+                                    text = if (conversation.isSavedMessages) trEnNow("Kayıtlı Mesajlar", "Saved Messages") else conversation.title,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -508,7 +510,7 @@ fun ConversationScreen(
                             searchInChatOpen = false
                             searchInChatQuery = ""
                         }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Kapat")
+                            Icon(Icons.Rounded.Close, contentDescription = trEnNow("Kapat", "Close"))
                         }
                     } else {
                         if (!conversation.isSavedMessages) {
@@ -519,33 +521,33 @@ fun ConversationScreen(
                                 }) {
                                     Icon(
                                         Icons.Rounded.RecordVoiceOver,
-                                        contentDescription = "Grup Telsizi",
+                                        contentDescription = trEnNow("Grup Telsizi", "Group Walkie-Talkie"),
                                         tint = if (groupPttActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
                             } else {
                                 IconButton(onClick = onStartVoiceCall) {
-                                    Icon(Icons.Rounded.Call, contentDescription = "Sesli Ara")
+                                    Icon(Icons.Rounded.Call, contentDescription = trEnNow("Sesli Ara", "Voice Call"))
                                 }
                             }
                         }
                         Box {
                             IconButton(onClick = { overflowExpanded = true }) {
-                                Icon(Icons.Rounded.MoreVert, contentDescription = "Menü")
+                                Icon(Icons.Rounded.MoreVert, contentDescription = trEnNow("Menü", "Menu"))
                             }
                             DropdownMenu(
                                 expanded = overflowExpanded,
                                 onDismissRequest = { overflowExpanded = false },
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("Sohbet Bilgisi & Medya") },
+                                    text = { Text(trEnNow("Sohbet Bilgisi & Medya", "Chat Info & Media")) },
                                     onClick = {
                                         overflowExpanded = false
                                         onOpenChatInfo()
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Sohbet İçi Ara") },
+                                    text = { Text(trEnNow("Sohbet İçi Ara", "Search in Chat")) },
                                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                                     onClick = {
                                         overflowExpanded = false
@@ -553,7 +555,7 @@ fun ConversationScreen(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Kaybolan Mesajlar") },
+                                    text = { Text(trEnNow("Kaybolan Mesajlar", "Disappearing Messages")) },
                                     leadingIcon = { Icon(Icons.Rounded.Timer, contentDescription = null) },
                                     onClick = {
                                         overflowExpanded = false
@@ -561,7 +563,7 @@ fun ConversationScreen(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Sohbeti Temizle", color = MaterialTheme.colorScheme.error) },
+                                    text = { Text(trEnNow("Sohbeti Temizle", "Clear Chat"), color = MaterialTheme.colorScheme.error) },
                                     leadingIcon = {
                                         Icon(
                                             Icons.Rounded.DeleteOutline,
@@ -607,7 +609,7 @@ fun ConversationScreen(
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (editingMsg != null) "Mesajı Düzenle" else bannerMsg.senderName,
+                                        text = if (editingMsg != null) trEnNow("Mesajı Düzenle", "Edit Message") else bannerMsg.senderName,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.SemiBold,
                                         fontSize = 12.sp,
@@ -627,7 +629,7 @@ fun ConversationScreen(
                                     },
                                     modifier = Modifier.size(28.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "İptal", modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.Close, contentDescription = trEnNow("İptal", "Cancel"), modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -674,7 +676,7 @@ fun ConversationScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 Text(
-                                    text = if (groupPttTalking) "Grup Telsizi · Yayın Açık" else "Grup Telsizi · Dinlemede",
+                                    text = if (groupPttTalking) trEnNow("Grup Telsizi · Yayın Açık", "Group Walkie-Talkie · Live") else trEnNow("Grup Telsizi · Dinlemede", "Group Walkie-Talkie · Listening"),
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 13.sp,
                                 )
@@ -699,7 +701,7 @@ fun ConversationScreen(
                                     },
                                     shape = RoundedCornerShape(12.dp),
                                 ) {
-                                    Text(if (groupPttTalking) "Durdur" else "Bas Konuş", fontSize = 12.sp)
+                                    Text(if (groupPttTalking) trEnNow("Durdur", "Stop") else trEnNow("Bas Konuş", "Push to Talk"), fontSize = 12.sp)
                                 }
                                 IconButton(onClick = {
                                     groupPttCaptureHandle?.cancelAndDiscard()
@@ -740,7 +742,7 @@ fun ConversationScreen(
                                 FilterChip(
                                     selected = anonymizeVoiceNote,
                                     onClick = { anonymizeVoiceNote = !anonymizeVoiceNote },
-                                    label = { Text("Ses Gizle", fontSize = 11.sp) },
+                                    label = { Text(trEnNow("Ses Gizle", "Mask Voice"), fontSize = 11.sp) },
                                 )
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -748,7 +750,7 @@ fun ConversationScreen(
                                     isRecordingVoice = false
                                     voiceCaptureHandle?.cancelAndDiscard()
                                     voiceCaptureHandle = null
-                                }) { Text("İptal", color = ext.dangerRed) }
+                                }) { Text(trEnNow("İptal", "Cancel"), color = ext.dangerRed) }
                                 Button(
                                     onClick = {
                                         isRecordingVoice = false
@@ -760,7 +762,7 @@ fun ConversationScreen(
                                     },
                                     shape = CircleShape,
                                 ) {
-                                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Gönder")
+                                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = trEnNow("Gönder", "Send"))
                                 }
                             }
                         }
@@ -774,7 +776,7 @@ fun ConversationScreen(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             IconButton(onClick = { showAttachSheet = true }) {
-                                Icon(Icons.Rounded.Add, contentDescription = "Ekle")
+                                Icon(Icons.Rounded.Add, contentDescription = trEnNow("Ekle", "Add"))
                             }
                             IconButton(onClick = { showEmojiBar = !showEmojiBar }) {
                                 Icon(Icons.Rounded.EmojiEmotions, contentDescription = "Emoji")
@@ -784,14 +786,14 @@ fun ConversationScreen(
                                 value = draft,
                                 onValueChange = { draft = it },
                                 readOnly = useSecureKeyboard,
-                                placeholder = { Text("Mesaj yazın...") },
+                                placeholder = { Text(trEnNow("Mesaj yazın...", "Type a message...")) },
                                 maxLines = 4,
                                 shape = RoundedCornerShape(24.dp),
                                 trailingIcon = {
                                     IconButton(onClick = { useSecureKeyboard = !useSecureKeyboard }) {
                                         Icon(
                                             imageVector = Icons.Rounded.Shield,
-                                            contentDescription = "Gizli Klavye",
+                                            contentDescription = trEnNow("Gizli Klavye", "Secure Keyboard"),
                                             tint = if (useSecureKeyboard) MaterialTheme.colorScheme.primary else ext.mutedText,
                                             modifier = Modifier.size(20.dp),
                                         )
@@ -831,7 +833,7 @@ fun ConversationScreen(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = if (draft.isNotBlank()) Icons.AutoMirrored.Rounded.Send else Icons.Rounded.Mic,
-                                        contentDescription = if (draft.isNotBlank()) "Gönder" else "Sesli Mesaj",
+                                        contentDescription = if (draft.isNotBlank()) trEnNow("Gönder", "Send") else trEnNow("Sesli Mesaj", "Voice Message"),
                                         tint = MaterialTheme.colorScheme.onPrimary,
                                     )
                                 }
@@ -929,7 +931,7 @@ fun ConversationScreen(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Sabitlenen Mesaj",
+                                text = trEnNow("Sabitlenen Mesaj", "Pinned Message"),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary,
@@ -959,7 +961,7 @@ fun ConversationScreen(
                     item(key = "load_more_header") {
                         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                             TextButton(onClick = onLoadOlderMessages) {
-                                Text("Daha eski mesajları yükle")
+                                Text(trEnNow("Daha eski mesajları yükle", "Load older messages"))
                             }
                         }
                     }
@@ -1001,7 +1003,7 @@ fun ConversationScreen(
                                         snackbarHostState.showSnackbar(
                                             trEnLang(
                                                 currentLang,
-                                                "Sesli mesaj indirilemedi veya çözülemedi.",
+                                                trEnNow("Sesli mesaj indirilemedi veya çözülemedi.", "Could not download or decrypt voice message."),
                                                 "Voice note could not be downloaded or decoded."
                                             )
                                         )
@@ -1051,7 +1053,7 @@ fun ConversationScreen(
                                         } else {
                                             trEnLang(
                                                 currentLang,
-                                                "🛡️ Sıfır-Dışa-Aktarım Koruması Aktif\n\nDosya: $fname (${formatReadableBytes(bytes.size.toLong())})\nBu dosya yalnızca şifreli kasa belleğinde doğrulandı (BLAKE3 Merkle ✓). Dışa aktarma (/Downloads) güvenlik amacıyla varsayılan olarak kilitlidir; gerekirse Ayarlar > Gizlilik bölümünden açabilirsiniz.",
+                                                trEnNow("🛡️ Sıfır-Dışa-Aktarım Koruması Aktif\n\nDosya: $fname (${formatReadableBytes(bytes.size.toLong())})\nBu dosya yalnızca şifreli kasa belleğinde doğrulandı (BLAKE3 Merkle ✓). Dışa aktarma (/Downloads) güvenlik amacıyla varsayılan olarak kilitlidir; gerekirse Ayarlar > Gizlilik bölümünden açabilirsiniz.", "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified strictly in encrypted vault RAM (BLAKE3 Merkle ✓). Exporting to /Downloads is locked by default for forensic safety; you can override this in Settings > Privacy."),
                                                 "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified in volatile vault RAM (BLAKE3 Merkle ✓). Plaintext /Downloads export is locked by default; unlock in Settings > Privacy if needed."
                                             )
                                         }
@@ -1120,7 +1122,7 @@ fun ConversationScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
 
                 ListItem(
-                    headlineContent = { Text("Yanıtla") },
+                    headlineContent = { Text(trEnNow("Yanıtla", "Reply")) },
                     leadingContent = { Icon(Icons.AutoMirrored.Rounded.Reply, contentDescription = null) },
                     modifier = Modifier.clickable {
                         replyToMsg = target
@@ -1129,12 +1131,12 @@ fun ConversationScreen(
                 )
                 if (target.text.isNotBlank()) {
                     ListItem(
-                        headlineContent = { Text("Kopyala") },
+                        headlineContent = { Text(trEnNow("Kopyala", "Copy")) },
                         leadingContent = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
                         modifier = Modifier.clickable {
                             ClipboardGuard.copySensitive(
                                 context = context,
-                                label = "Mesaj",
+                                label = trEnNow("Mesaj", "Message"),
                                 secretText = target.text,
                             )
                             actionSheetMsg = null
@@ -1142,7 +1144,7 @@ fun ConversationScreen(
                     )
                 }
                 ListItem(
-                    headlineContent = { Text("İlet") },
+                    headlineContent = { Text(trEnNow("İlet", "Forward")) },
                     leadingContent = { Icon(Icons.AutoMirrored.Rounded.Forward, contentDescription = null) },
                     modifier = Modifier.clickable {
                         forwardSourceMsg = target
@@ -1150,7 +1152,7 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text(if (target.starred) "Yıldızı Kaldır" else "Yıldızla") },
+                    headlineContent = { Text(if (target.starred) trEnNow("Yıldızı Kaldır", "Unstar") else trEnNow("Yıldızla", "Star")) },
                     leadingContent = {
                         Icon(if (target.starred) Icons.Rounded.Star else Icons.Rounded.StarBorder, contentDescription = null)
                     },
@@ -1160,7 +1162,7 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text(if (target.pinned) "Sabitlemeyi Kaldır" else "Sabitle") },
+                    headlineContent = { Text(if (target.pinned) trEnNow("Sabitlemeyi Kaldır", "Unpin") else "Sabitle") },
                     leadingContent = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                     modifier = Modifier.clickable {
                         onTogglePinMessage(target.idHex, !target.pinned)
@@ -1169,7 +1171,7 @@ fun ConversationScreen(
                 )
                 if (target.senderIsSelf && target.kind == "text") {
                     ListItem(
-                        headlineContent = { Text("Düzenle") },
+                        headlineContent = { Text(trEnNow("Düzenle", "Edit")) },
                         leadingContent = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                         modifier = Modifier.clickable {
                             editingMsg = target
@@ -1179,7 +1181,7 @@ fun ConversationScreen(
                     )
                 }
                 ListItem(
-                    headlineContent = { Text("Benden Sil", color = MaterialTheme.colorScheme.error) },
+                    headlineContent = { Text(trEnNow("Benden Sil", "Delete for Me"), color = MaterialTheme.colorScheme.error) },
                     leadingContent = {
                         Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                     },
@@ -1190,7 +1192,7 @@ fun ConversationScreen(
                 )
                 if (target.senderIsSelf) {
                     ListItem(
-                        headlineContent = { Text("Herkesten Sil", color = MaterialTheme.colorScheme.error) },
+                        headlineContent = { Text(trEnNow("Herkesten Sil", "Delete for Everyone"), color = MaterialTheme.colorScheme.error) },
                         leadingContent = {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                         },
@@ -1216,14 +1218,14 @@ fun ConversationScreen(
                     .padding(bottom = 24.dp),
             ) {
                 Text(
-                    text = "Paylaş",
+                    text = trEnNow("Paylaş", "Share"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
                 ListItem(
-                    headlineContent = { Text("RAM Kamera + Yüz Sansürleme") },
-                    supportingContent = { Text("Galeriye kaydetmeden çekin ve hassas alanları karartın") },
+                    headlineContent = { Text(trEnNow("RAM Kamera + Yüz Sansürleme", "RAM Camera + Face Redaction")) },
+                    supportingContent = { Text(trEnNow("Galeriye kaydetmeden çekin ve hassas alanları karartın", "Capture without saving to Gallery and black out sensitive regions")) },
                     leadingContent = { Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAttachSheet = false
@@ -1231,8 +1233,8 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("Fotoğraf ve Galeri") },
-                    supportingContent = { Text("Konum ve kamera izleri otomatik temizlenir") },
+                    headlineContent = { Text(trEnNow("Fotoğraf ve Galeri", "Photo & Gallery")) },
+                    supportingContent = { Text(trEnNow("Konum ve kamera izleri otomatik temizlenir", "Location & camera PRNU fingerprints are automatically scrubbed")) },
                     leadingContent = { Icon(Icons.Rounded.Image, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAttachSheet = false
@@ -1241,7 +1243,7 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("Belge / Dosya") },
+                    headlineContent = { Text(trEnNow("Belge / Dosya", "Document / File")) },
                     leadingContent = { Icon(Icons.Rounded.AttachFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAttachSheet = false
@@ -1250,7 +1252,7 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("Anket Oluştur") },
+                    headlineContent = { Text(trEnNow("Anket Oluştur", "Create Poll")) },
                     leadingContent = { Icon(Icons.Rounded.BarChart, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAttachSheet = false
@@ -1258,7 +1260,7 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("Kişi Kartı Paylaş") },
+                    headlineContent = { Text(trEnNow("Kişi Kartı Paylaş", "Share Contact Card")) },
                     leadingContent = { Icon(Icons.Rounded.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAttachSheet = false
@@ -1266,7 +1268,7 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("Kaybolan Mesaj Süresi") },
+                    headlineContent = { Text(trEnNow("Kaybolan Mesaj Süresi", "Disappearing Messages")) },
                     leadingContent = { Icon(Icons.Rounded.Timer, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAttachSheet = false
@@ -1287,32 +1289,32 @@ fun ConversationScreen(
 
         AlertDialog(
             onDismissRequest = { showPollBuilder = false },
-            title = { Text("Yeni Anket", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Yeni Anket", "New Poll"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = q,
                         onValueChange = { q = it },
                         label = { Text("Soru") },
-                        placeholder = { Text("Örn. Akşam nerede buluşalım?") },
+                        placeholder = { Text(trEnNow("Örn. Akşam nerede buluşalım?", "e.g., Where should we meet tonight?")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = opt1,
                         onValueChange = { opt1 = it },
-                        label = { Text("1. Seçenek") },
+                        label = { Text(trEnNow("1. Seçenek", "Option 1")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = opt2,
                         onValueChange = { opt2 = it },
-                        label = { Text("2. Seçenek") },
+                        label = { Text(trEnNow("2. Seçenek", "Option 2")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = opt3,
                         onValueChange = { opt3 = it },
-                        label = { Text("3. Seçenek (İsteğe bağlı)") },
+                        label = { Text(trEnNow("3. Seçenek (İsteğe bağlı)", "Option 3 (Optional)")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(
@@ -1320,7 +1322,7 @@ fun ConversationScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Birden fazla seçime izin ver", style = MaterialTheme.typography.bodySmall)
+                        Text(trEnNow("Birden fazla seçime izin ver", "Allow multiple choices"), style = MaterialTheme.typography.bodySmall)
                         Switch(checked = multi, onCheckedChange = { multi = it })
                     }
                 }
@@ -1334,10 +1336,10 @@ fun ConversationScreen(
                             showPollBuilder = false
                         }
                     },
-                ) { Text("Anketi Gönder") }
+                ) { Text(trEnNow("Anketi Gönder", "Send Poll")) }
             },
             dismissButton = {
-                TextButton(onClick = { showPollBuilder = false }) { Text("İptal") }
+                TextButton(onClick = { showPollBuilder = false }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
     }
@@ -1354,7 +1356,7 @@ fun ConversationScreen(
                     .padding(bottom = 24.dp),
             ) {
                 Text(
-                    text = "Şuraya İlet...",
+                    text = trEnNow("Şuraya İlet...", "Forward to..."),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
@@ -1392,21 +1394,21 @@ fun ConversationScreen(
                     .padding(bottom = 24.dp),
             ) {
                 Text(
-                    text = "Paylaşılacak Kişi",
+                    text = trEnNow("Paylaşılacak Kişi", "Share Contact"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
                 ListItem(
-                    headlineContent = { Text("Kendi Davet Kartımı Paylaş", fontWeight = FontWeight.SemiBold) },
-                    supportingContent = { Text("Tek kullanımlık şifreli davet bağlantısı oluşturur") },
+                    headlineContent = { Text(trEnNow("Kendi Davet Kartımı Paylaş", "Share My Invite Card"), fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text(trEnNow("Tek kullanımlık şifreli davet bağlantısı oluşturur", "Generates a one-time encrypted invite link")) },
                     leadingContent = { Icon(Icons.Rounded.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showShareContactPicker = false
                         scope.launch {
                             val realInvite = onGenerateShareInviteUri()
                             if (!realInvite.isNullOrBlank()) {
-                                onSendSharedContact("Benim Davet Kartım", realInvite)
+                                onSendSharedContact(trEnNow("Benim Davet Kartım", "My Invite Card"), realInvite)
                             }
                         }
                     },
@@ -1434,18 +1436,18 @@ fun ConversationScreen(
     // Disappearing Messages Timer Dialog
     if (showDisappearingDialog) {
         val options = listOf(
-            null to "Kapalı",
-            86_400L to "24 Saat",
-            604_800L to "7 Gün",
-            7_776_000L to "90 Gün",
+            null to trEnNow("Kapalı", "Off"),
+            86_400L to trEnNow("24 Saat", "24 Hours"),
+            604_800L to trEnNow("7 Gün", "7 Days"),
+            7_776_000L to trEnNow("90 Gün", "90 Days"),
         )
         AlertDialog(
             onDismissRequest = { showDisappearingDialog = false },
-            title = { Text("Kaybolan Mesajlar", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Kaybolan Mesajlar", "Disappearing Messages"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Seçilen süre sonunda bu sohbetteki yeni mesajlar ve medyalar otomatik silinir.",
+                        text = trEnNow("Seçilen süre sonunda bu sohbetteki yeni mesajlar ve medyalar otomatik silinir.", "New messages and media in this chat will automatically delete after the selected duration."),
                         style = MaterialTheme.typography.bodySmall,
                         color = ext.mutedText,
                     )
@@ -1473,7 +1475,7 @@ fun ConversationScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showDisappearingDialog = false }) { Text("Kapat") }
+                TextButton(onClick = { showDisappearingDialog = false }) { Text(trEnNow("Kapat", "Close")) }
             },
         )
     }
@@ -1500,7 +1502,7 @@ fun ConversationScreen(
         val bmp = decodedImages[imgMsg.idHex]
         AlertDialog(
             onDismissRequest = { lightboxMessage = null },
-            title = { Text(imgMsg.filename ?: "Fotoğraf", fontWeight = FontWeight.SemiBold) },
+            title = { Text(imgMsg.filename ?: trEnNow("Fotoğraf", "Photo"), fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1517,7 +1519,7 @@ fun ConversationScreen(
                         if (bmp != null) {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
-                                contentDescription = imgMsg.filename ?: "Fotoğraf",
+                                contentDescription = imgMsg.filename ?: trEnNow("Fotoğraf", "Photo"),
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -1525,7 +1527,7 @@ fun ConversationScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(54.dp), tint = MaterialTheme.colorScheme.primary)
                                 Spacer(modifier = Modifier.height(8.dp))
-                                Text(imgMsg.filename ?: "Fotoğraf", fontWeight = FontWeight.Medium)
+                                Text(imgMsg.filename ?: trEnNow("Fotoğraf", "Photo"), fontWeight = FontWeight.Medium)
                                 if (imgMsg.attachmentSizeBytes > 0) {
                                     Text(formatReadableBytes(imgMsg.attachmentSizeBytes), style = MaterialTheme.typography.bodySmall, color = ext.mutedText)
                                 }
@@ -1543,7 +1545,7 @@ fun ConversationScreen(
                         pendingSaveFileMsg = imgMsg
                         VaultSessionManager.markSystemPickerLaunched()
                         saveFileLauncher.launch(imgMsg.filename ?: "fotograf.png")
-                    }) { Text("Kaydet") }
+                    }) { Text(trEnNow("Kaydet", "Save")) }
                 } else {
                     Text(
                         text = trEn("🛡️ Dışa Aktarım Kilitli", "🛡️ Export Locked"),
@@ -1554,7 +1556,7 @@ fun ConversationScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { lightboxMessage = null }) { Text("Kapat") }
+                TextButton(onClick = { lightboxMessage = null }) { Text(trEnNow("Kapat", "Close")) }
             },
         )
     }
@@ -1593,7 +1595,7 @@ fun ConversationScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         trEn(
-                            "Göndermek üzere olduğunuz metinde kimlik/konum ifşa edebilecek öğeler algılandı:",
+                            trEnNow("Göndermek üzere olduğunuz metinde kimlik/konum ifşa edebilecek öğeler algılandı:", "Potential identity or location leaks were detected in your message:"),
                             "Potential identity/location leaks detected in your draft before sending:"
                         ),
                         style = MaterialTheme.typography.bodySmall,
@@ -1801,7 +1803,7 @@ private fun ModernMessageBubble(
                             if (decodedBitmap != null) {
                                 Image(
                                     bitmap = decodedBitmap.asImageBitmap(),
-                                    contentDescription = msg.filename ?: "Fotoğraf",
+                                    contentDescription = msg.filename ?: trEnNow("Fotoğraf", "Photo"),
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize(),
                                 )
@@ -1809,7 +1811,7 @@ private fun ModernMessageBubble(
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Icon(Icons.Rounded.Image, contentDescription = null, tint = bubbleText, modifier = Modifier.size(36.dp))
                                     Spacer(modifier = Modifier.height(4.dp))
-                                    Text(msg.filename ?: "Fotoğraf", color = bubbleText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Text(msg.filename ?: trEnNow("Fotoğraf", "Photo"), color = bubbleText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                 }
                             }
                         }
@@ -1840,7 +1842,7 @@ private fun ModernMessageBubble(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = msg.filename ?: "Dosya",
+                                    text = msg.filename ?: trEnNow("Dosya", "File"),
                                     color = bubbleText,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -1905,7 +1907,7 @@ private fun ModernMessageBubble(
                             }
                         }
                         Text(
-                            text = "$totalVotes oy · ${if (msg.pollMultiSelect) "Çoklu seçim" else "Tek seçim"}",
+                            text = trEnNow("$totalVotes oy · ${if (msg.pollMultiSelect) "Çoklu seçim" else "Tek seçim"}", "$totalVotes votes · ${if (msg.pollMultiSelect) "Multiple choice" else "Single choice"}"),
                             color = bubbleText.copy(alpha = 0.72f),
                             fontSize = 11.sp,
                         )
@@ -1916,10 +1918,10 @@ private fun ModernMessageBubble(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            ShadowAvatar(name = msg.sharedContactName ?: "Kişi", size = 38.dp)
+                            ShadowAvatar(name = msg.sharedContactName ?: trEnNow("Kişi", "Contact"), size = 38.dp)
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(msg.sharedContactName ?: "Kişi Kartı", color = bubbleText, fontWeight = FontWeight.Bold)
-                                Text("Paylaşılan kişi", color = bubbleText.copy(alpha = 0.75f), fontSize = 11.sp)
+                                Text(msg.sharedContactName ?: trEnNow("Kişi Kartı", "Contact Card"), color = bubbleText, fontWeight = FontWeight.Bold)
+                                Text(trEnNow("Paylaşılan kişi", "Shared contact"), color = bubbleText.copy(alpha = 0.75f), fontSize = 11.sp)
                             }
                         }
                         if (!msg.sharedContactUri.isNullOrBlank()) {
@@ -1927,7 +1929,7 @@ private fun ModernMessageBubble(
                                 onClick = { onTapCardAction(msg.sharedContactUri, false) },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("Kişiyi Ekle", color = bubbleText)
+                                Text(trEnNow("Kişiyi Ekle", "Add Contact"), color = bubbleText)
                             }
                         }
                     }
@@ -1943,7 +1945,7 @@ private fun ModernMessageBubble(
                                 onClick = { onTapCardAction(msg.groupInviteUri, true) },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("Gruba Katıl", color = bubbleText)
+                                Text(trEnNow("Gruba Katıl", "Join Group"), color = bubbleText)
                             }
                         }
                     }
@@ -1967,7 +1969,7 @@ private fun ModernMessageBubble(
                         Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFFBBF24), modifier = Modifier.size(13.dp))
                     }
                     if (msg.edited) {
-                        Text("düzenlendi", color = bubbleText.copy(alpha = 0.7f), fontSize = 10.sp)
+                        Text(trEnNow("düzenlendi", "edited"), color = bubbleText.copy(alpha = 0.7f), fontSize = 10.sp)
                     }
                     Text(
                         text = msg.timestampLabel.ifBlank { formatTimeLabel(msg.createdAtUnix) },

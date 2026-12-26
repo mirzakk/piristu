@@ -527,6 +527,7 @@ fun ShadowAppRoot(
     val themeMode = ShadowThemeMode.fromWire(selfProfile.themeMode)
     val accentPalette = ShadowAccentPalette.fromWire(selfProfile.accentPalette)
 
+    CurrentShadowLang = selfProfile.languageCode
     CompositionLocalProvider(LocalShadowLang provides selfProfile.languageCode) {
     ShadowAppTheme(
         mode = themeMode,
@@ -601,7 +602,7 @@ fun ShadowAppRoot(
                                 unlocked = true
                                 launchCryptoRefresh()
                             } else {
-                                authError = resp.optString("message", "Kurulum tamamlanamadı.")
+                                authError = resp.optString("message", trEnNow("Kurulum tamamlanamadı.", "Setup could not be completed."))
                             }
                         }
                     },
@@ -642,7 +643,7 @@ fun ShadowAppRoot(
                                     unlocked = false
                                 }
                                 else -> {
-                                    authError = "PIN kodu hatalı. Lütfen tekrar deneyin."
+                                    authError = trEnNow("PIN kodu hatalı. Lütfen tekrar deneyin.", "Incorrect PIN or passphrase. Please try again.")
                                 }
                             }
                         }
@@ -655,7 +656,7 @@ fun ShadowAppRoot(
             val pendingIncoming = incomingCall
             if (activeCall == null && pendingIncoming != null) {
                 val caller = contacts.firstOrNull { it.idHex == pendingIncoming.contactIdHex }
-                val callerName = caller?.displayName ?: "Gelen Arama"
+                val callerName = caller?.displayName ?: trEnNow("Gelen Arama", "Incoming Call")
                 IncomingCallOverlay(
                     callerName = callerName,
                     onAccept = {
@@ -744,12 +745,12 @@ fun ShadowAppRoot(
                         TopAppBar(
                             navigationIcon = {
                                 IconButton(onClick = { expertOverlay = ExpertOverlay.None }) {
-                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Geri")
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = trEnNow("Geri", "Back"))
                                 }
                             },
                             title = {
                                 Text(
-                                    text = if (expertOverlay == ExpertOverlay.NetworkSettings) "Gelişmiş Ağ & Kasa" else "Piristu Kalkan",
+                                    text = if (expertOverlay == ExpertOverlay.NetworkSettings) trEnNow("Gelişmiş Ağ & Kasa", "Advanced Network & Vault") else trEnNow("Piristu Kalkan", "Piristu Shield"),
                                     fontWeight = FontWeight.Bold,
                                 )
                             },
@@ -906,11 +907,11 @@ fun ShadowAppRoot(
             if (currentConv != null) {
                 val peerContact = currentConv.contactIdHex?.let { cid -> contacts.firstOrNull { it.idHex == cid } }
                 val subtitle = when {
-                    currentConv.isSavedMessages -> "Kişisel şifreli notlarınız"
-                    currentConv.isGroup -> "${activeGroupMeta?.members?.size ?: 1} üye"
-                    currentConv.disappearingSecs != null -> "Kaybolan mesajlar açık"
+                    currentConv.isSavedMessages -> trEnNow("Kişisel şifreli notlarınız", "Your private encrypted notes")
+                    currentConv.isGroup -> trEnNow("${activeGroupMeta?.members?.size ?: 1} üye", "${activeGroupMeta?.members?.size ?: 1} members")
+                    currentConv.disappearingSecs != null -> trEnNow("Kaybolan mesajlar açık", "Disappearing messages on")
                     peerContact != null && peerContact.bio.isNotBlank() -> peerContact.bio
-                    else -> "Uçtan uca gizli sohbet"
+                    else -> trEnNow("Uçtan uca gizli sohbet", "End-to-end encrypted chat")
                 }
                 ConversationScreen(
                     conversation = currentConv,
@@ -978,7 +979,7 @@ fun ShadowAppRoot(
                                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                                     android.widget.Toast.makeText(
                                         context,
-                                        "Mesaj gönderilemedi: ${r.optString("message", "Ağ hatası")}",
+                                        trEnNow("Mesaj gönderilemedi: ${r.optString("message", "Ağ hatası")}", "Failed to send message: ${r.optString("message", "Network error")}"),
                                         android.widget.Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -1001,7 +1002,7 @@ fun ShadowAppRoot(
                                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                                     android.widget.Toast.makeText(
                                         context,
-                                        "Medya CDR güvenlik doğrulamasından geçemedi ve engellendi",
+                                        trEnNow("Medya CDR güvenlik doğrulamasından geçemedi ve engellendi", "Media failed isolated CDR security verification and was blocked"),
                                         android.widget.Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -1014,7 +1015,7 @@ fun ShadowAppRoot(
                                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                                         android.widget.Toast.makeText(
                                             context,
-                                            "Dosya gönderilemedi: ${r.optString("message", "Ağ hatası")}",
+                                            trEnNow("Dosya gönderilemedi: ${r.optString("message", "Ağ hatası")}", "Failed to send file: ${r.optString("message", "Network error")}"),
                                             android.widget.Toast.LENGTH_LONG
                                         ).show()
                                     }
@@ -1249,7 +1250,7 @@ fun ShadowAppRoot(
                                             if (sanitized == null || sanitized.isEmpty()) {
                                                 android.widget.Toast.makeText(
                                                     context,
-                                                    "Hikaye fotoğrafı CDR güvenlik taramasından geçemedi",
+                                                    trEnNow("Hikaye fotoğrafı CDR güvenlik taramasından geçemedi", "Story photo failed isolated CDR security check"),
                                                     android.widget.Toast.LENGTH_LONG
                                                 ).show()
                                                 return@launch
@@ -1283,7 +1284,7 @@ fun ShadowAppRoot(
                                     val peer = contacts.firstOrNull { it.idHex == cid }
                                     startVoiceCallWithPermissions(
                                         cid,
-                                        peer?.displayName ?: "Kişi",
+                                        peer?.displayName ?: trEnNow("Kişi", "Contact"),
                                         peer?.sasFingerprint ?: "🛡️ 🔑 🧭 🦉",
                                         ptt
                                     )
@@ -1333,7 +1334,7 @@ fun ShadowAppRoot(
                                     val peer = contacts.firstOrNull { it.idHex == cid }
                                     startVoiceCallWithPermissions(
                                         cid,
-                                        peer?.displayName ?: "Kişi",
+                                        peer?.displayName ?: trEnNow("Kişi", "Contact"),
                                         peer?.sasFingerprint ?: "🛡️ 🔑 🧭 🦉",
                                         false
                                     )
@@ -1379,7 +1380,8 @@ fun ShadowAppRoot(
                                 },
                                 onUpdateLanguage = { lang ->
                                     launchCryptoRefresh {
-                                        ShadowCoreBridge.updateSelfProfile(languageCode = lang)
+                                        CurrentShadowLang = lang
+                                ShadowCoreBridge.updateSelfProfile(languageCode = lang)
                                     }
                                 },
                                 onCreateInvite = {

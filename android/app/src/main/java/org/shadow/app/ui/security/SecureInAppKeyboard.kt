@@ -29,7 +29,7 @@ import org.shadow.app.ui.trEn
 import java.security.SecureRandom
 
 /**
- * Zero-Telemetry In-App Secure Keyboard & Reshuffling PIN Keypad (`VLN-72` FIXED).
+ * Zero-Telemetry In-App Secure Keyboard & Reshuffling PIN Keypad.
  * Pass `reshuffleKey` to force a fresh Fisher-Yates CSPRNG digit permutation on every attempt/step!
  */
 @Composable
@@ -147,9 +147,10 @@ fun SecureInAppQwertyKeyboard(
     onSend: () -> Unit,
     actionLabel: String? = null,
 ) {
+    val activeLang = org.shadow.app.ui.LocalShadowLang.current
     var upper by remember { mutableStateOf(false) }
     var symbolLayer by remember { mutableStateOf(false) }
-    var turkishLayout by remember { mutableStateOf(true) }
+    var turkishLayout by remember(activeLang) { mutableStateOf(activeLang == "tr") }
 
     val rows = remember(upper, symbolLayer, turkishLayout) {
         if (symbolLayer) {

@@ -1,5 +1,7 @@
 package org.shadow.app.bridge
 
+import org.shadow.app.ui.trEnNow
+
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,8 +70,8 @@ data class UiContact(
 )
 
 data class UiSelfProfile(
-    val displayName: String = "Piristu Kullanıcısı",
-    val bio: String = "Müsait",
+    val displayName: String = trEnNow("Piristu Kullanıcısı", "Piristu User"),
+    val bio: String = trEnNow("Müsait", "Available"),
     val handle: String = "",
     val avatarColorSeed: Int = 0,
     val themeMode: String = "dark",
@@ -82,7 +84,7 @@ data class UiSelfProfile(
     val hideNotificationPreviews: Boolean = true,
     val callVibrationEnabled: Boolean = true,
     val autoLockTimeoutSecs: Long = 60L,
-    val languageCode: String = "tr",
+    val languageCode: String = org.shadow.app.ui.defaultDeviceLang(),
     val usbWipeWhenLocked: Boolean = false,
     val deadmanInactivityTtlSecs: Long? = null,
     val voiceCodecMode: String = "codec2_700c",
@@ -638,7 +640,7 @@ object ShadowCoreBridge {
                 add(
                     UiConversation(
                         idHex = idHex,
-                        title = obj.optString("title", "Sohbet"),
+                        title = obj.optString("title", trEnNow("Sohbet", "Chat")),
                         isGroup = grpObj != null,
                         isSavedMessages = isSaved,
                         contactIdHex = dmObj?.let { byteArrayJsonToHex(it.opt("contact_id")) },
@@ -733,7 +735,7 @@ object ShadowCoreBridge {
         return UiMessage(
             idHex = byteArrayJsonToHex(obj.opt("id")),
             senderIsSelf = obj.optBoolean("sender_is_self", false),
-            senderName = obj.optString("sender_display_tag", "Kişi"),
+            senderName = obj.optString("sender_display_tag", trEnNow("Kişi", "Contact")),
             text = text,
             kind = kind,
             deliveryState = obj.optString("delivery", "SentToMixnet"),
@@ -772,7 +774,7 @@ object ShadowCoreBridge {
                     UiContact(
                         idHex = byteArrayJsonToHex(obj.opt("id")),
                         displayName = obj.optString("local_nickname").takeIf { it.isNotBlank() && it != "null" }
-                            ?: obj.optString("display_name", "Kullanıcı"),
+                            ?: obj.optString("display_name", trEnNow("Kullanıcı", "User")),
                         bio = obj.optString("bio", ""),
                         localNotes = obj.optString("local_notes", ""),
                         favorite = obj.optBoolean("favorite", false),
@@ -1015,7 +1017,7 @@ object ShadowCoreBridge {
                     add(
                         UiGroupMember(
                             leafIndex = m.optInt("leaf_index", 0),
-                            displayName = m.optString("display_name", "Üye"),
+                            displayName = m.optString("display_name", trEnNow("Üye", "Member")),
                             role = m.optString("role", "Member"),
                         )
                     )
@@ -1407,16 +1409,16 @@ object ShadowCoreBridge {
             val item = arr.opt(i)
             when (item) {
                 is String -> when (item) {
-                    "PossibleGpsCoordinates" -> out.add("Ham GPS koordinatı tespit edildi (konum sızıntısı riski)")
+                    "PossibleGpsCoordinates" -> out.add(trEnNow("Ham GPS koordinatı tespit edildi (konum sızıntısı riski)", "Raw GPS coordinates detected (location leak risk)"))
                     "PossibleIpv4Literal" -> out.add("IPv4 adresi tespit edildi")
-                    "PossibleEmailIdentifier" -> out.add("E-posta adresi tespit edildi (kimlik sızıntısı riski)")
-                    "PossiblePhoneNumber" -> out.add("Telefon numarası tespit edildi (kimlik sızıntısı riski)")
+                    "PossibleEmailIdentifier" -> out.add(trEnNow("E-posta adresi tespit edildi (kimlik sızıntısı riski)", "Email address detected (identity leak risk)"))
+                    "PossiblePhoneNumber" -> out.add(trEnNow("Telefon numarası tespit edildi (kimlik sızıntısı riski)", "Phone number detected (identity leak risk)"))
                     else -> out.add(item)
                 }
                 is JSONObject -> {
                     val canary = item.optJSONObject("CanaryWatermarksNeutralized")
                     if (canary != null) {
-                        out.add("${canary.optInt("count")} görünmez filigran karakteri temizlendi")
+                        out.add(trEnNow("${canary.optInt("count")} görünmez filigran karakteri temizlendi", "${canary.optInt("count")} invisible watermark characters stripped"))
                     }
                 }
             }
@@ -1661,7 +1663,7 @@ object ShadowCoreBridge {
                         storyIdHex = byteArrayJsonToHex(obj.opt("story_id")),
                         authorContactIdHex = obj.opt("author_contact_id")?.takeIf { it != JSONObject.NULL }
                             ?.let { byteArrayJsonToHex(it) },
-                        authorName = obj.optString("author_name", "Kullanıcı"),
+                        authorName = obj.optString("author_name", trEnNow("Kullanıcı", "User")),
                         isSelf = obj.optBoolean("is_self", false),
                         text = obj.optString("text", ""),
                         bgPalette = obj.optInt("bg_palette", 0),
@@ -1737,7 +1739,7 @@ object ShadowCoreBridge {
                 add(
                     UiStarredMessage(
                         conversationIdHex = byteArrayJsonToHex(obj.opt("conversation_id")),
-                        conversationTitle = obj.optString("conversation_title", "Sohbet"),
+                        conversationTitle = obj.optString("conversation_title", trEnNow("Sohbet", "Chat")),
                         message = parseUiMessage(msgObj),
                     )
                 )
@@ -1831,7 +1833,7 @@ object ShadowCoreBridge {
                 add(
                     UiChatFolder(
                         folderId = obj.optString("folder_id", "custom_$i"),
-                        title = obj.optString("title", "Klasör"),
+                        title = obj.optString("title", trEnNow("Klasör", "Folder")),
                         includeDms = obj.optBoolean("include_dms", true),
                         includeGroups = obj.optBoolean("include_groups", true),
                         unreadOnly = obj.optBoolean("unread_only", false),
@@ -1842,8 +1844,8 @@ object ShadowCoreBridge {
     }
 
     private fun parseSelfProfile(d: JSONObject): UiSelfProfile = UiSelfProfile(
-        displayName = d.optString("display_name", "Piristu Kullanıcısı"),
-        bio = d.optString("bio", "Müsait"),
+        displayName = d.optString("display_name", trEnNow("Piristu Kullanıcısı", "Piristu User")),
+        bio = d.optString("bio", trEnNow("Müsait", "Available")),
         handle = d.optString("handle", ""),
         avatarColorSeed = d.optInt("avatar_color_seed", 0),
         themeMode = d.optString("theme_mode", "dark"),
@@ -1856,7 +1858,7 @@ object ShadowCoreBridge {
         hideNotificationPreviews = d.optBoolean("hide_notification_previews", true),
         callVibrationEnabled = d.optBoolean("call_vibration_enabled", true),
         autoLockTimeoutSecs = d.optLong("auto_lock_timeout_secs", 60L),
-        languageCode = d.optString("language_code", "tr").ifBlank { "tr" },
+        languageCode = d.optString("language_code", org.shadow.app.ui.defaultDeviceLang()).ifBlank { org.shadow.app.ui.defaultDeviceLang() },
         deadmanInactivityTtlSecs = if (d.isNull("deadman_inactivity_ttl_secs")) null else d.optLong("deadman_inactivity_ttl_secs"),
         voiceCodecMode = d.optString("voice_codec_mode", "codec2_700c").ifBlank { "codec2_700c" },
         useSecureKeyboardDefault = d.optBoolean("use_secure_keyboard_default", true),

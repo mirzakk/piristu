@@ -1,5 +1,7 @@
 package org.shadow.app.ui.contacts
 
+import org.shadow.app.ui.trEnNow
+
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -117,7 +119,7 @@ fun ContactsScreen(
 
     if (showQrScanner) {
         QrCodeScannerOverlay(
-            title = "Kişi Davet QR Kodunu Tara",
+            title = trEnNow("Kişi Davet QR Kodunu Tara", "Scan Contact Invite QR Code"),
             onQrScanned = { scanned ->
                 showQrScanner = false
                 if (scanned.startsWith("shadow://invite/")) {
@@ -148,7 +150,7 @@ fun ContactsScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("Kişiler", fontWeight = FontWeight.Bold) },
+                title = { Text(trEnNow("Kişiler", "Contacts"), fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton(onClick = {
                         onCreateInvite()
@@ -166,7 +168,7 @@ fun ContactsScreen(
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape,
             ) {
-                Icon(Icons.Rounded.PersonAdd, contentDescription = "Kişi ekle")
+                Icon(Icons.Rounded.PersonAdd, contentDescription = trEnNow("Kişi ekle", "Add contact"))
             }
         },
     ) { innerPadding ->
@@ -179,7 +181,7 @@ fun ContactsScreen(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("Kişi ara...") },
+                    placeholder = { Text(trEnNow("Kişi ara...", "Search contacts...")) },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     singleLine = true,
                     shape = RoundedCornerShape(24.dp),
@@ -232,9 +234,9 @@ fun ContactsScreen(
             if (activeContacts.isEmpty()) {
                 EmptyStateView(
                     icon = Icons.Rounded.PeopleOutline,
-                    title = "Rehberiniz henüz boş",
-                    subtitle = "Telefon numarası paylaşmadan, yalnızca QR kod veya davet bağlantısıyla güvenle kişi ekleyin.",
-                    actionLabel = "Kişi Ekle",
+                    title = trEnNow("Rehberiniz henüz boş", "No contacts yet"),
+                    subtitle = trEnNow("Telefon numarası paylaşmadan, yalnızca QR kod veya davet bağlantısıyla güvenle kişi ekleyin.", "Add contacts securely with a QR code or invite link—no phone number required."),
+                    actionLabel = trEnNow("Kişi Ekle", "Add Contact"),
                     onAction = { showAddSheet = true },
                 )
             } else {
@@ -263,7 +265,7 @@ fun ContactsScreen(
                                     style = MaterialTheme.typography.bodyLarge,
                                 )
                                 Text(
-                                    text = contact.bio.ifBlank { "Müsait" },
+                                    text = contact.bio.ifBlank { trEnNow("Müsait", "Available") },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -273,14 +275,14 @@ fun ContactsScreen(
                             IconButton(onClick = { onOpenChatWithContact(contact) }) {
                                 Icon(
                                     Icons.Rounded.ChatBubbleOutline,
-                                    contentDescription = "Mesaj gönder",
+                                    contentDescription = trEnNow("Mesaj gönder", "Send message"),
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                             }
                             IconButton(onClick = { onStartVoiceCall(contact.idHex) }) {
                                 Icon(
                                     Icons.Rounded.Call,
-                                    contentDescription = "Sesli ara",
+                                    contentDescription = trEnNow("Sesli ara", "Voice call"),
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                             }
@@ -302,14 +304,14 @@ fun ContactsScreen(
                     .padding(bottom = 24.dp),
             ) {
                 Text(
-                    text = "Kişi Ekle",
+                    text = trEnNow("Kişi Ekle", "Add Contact"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
                 ListItem(
-                    headlineContent = { Text("QR Kodumu Göster & Paylaş", fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text("Arkadaşınız QR kodunuzu tarayarak veya davet bağlantısıyla sizi eklesin") },
+                    headlineContent = { Text(trEnNow("QR Kodumu Göster & Paylaş", "Show & Share My QR Code"), fontWeight = FontWeight.Medium) },
+                    supportingContent = { Text(trEnNow("Arkadaşınız QR kodunuzu tarayarak veya davet bağlantısıyla sizi eklesin", "Let a friend add you by scanning your QR code or opening your invite link")) },
                     leadingContent = { Icon(Icons.Rounded.QrCode, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
@@ -318,8 +320,8 @@ fun ContactsScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("Kamera ile QR Kod Tara", fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text("Arkadaşınızın ekranındaki QR kodu kamerayla tarayarak yüz yüze doğrulayın") },
+                    headlineContent = { Text(trEnNow("Kamera ile QR Kod Tara", "Scan QR Code with Camera"), fontWeight = FontWeight.Medium) },
+                    supportingContent = { Text(trEnNow("Arkadaşınızın ekranındaki QR kodu kamerayla tarayarak yüz yüze doğrulayın", "Scan your friend’s QR code in person for verified pairing")) },
                     leadingContent = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
@@ -327,8 +329,8 @@ fun ContactsScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("Davet Bağlantısı ile Ekle", fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text("Size gönderilen davet bağlantısını panodan tek tıkla kabul edin") },
+                    headlineContent = { Text(trEnNow("Davet Bağlantısı ile Ekle", "Add via Invite Link"), fontWeight = FontWeight.Medium) },
+                    supportingContent = { Text(trEnNow("Size gönderilen davet bağlantısını panodan tek tıkla kabul edin", "Accept an invite link from your clipboard in one tap")) },
                     leadingContent = { Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
@@ -342,8 +344,8 @@ fun ContactsScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text("NFC ile Dokundurarak Eşleş", fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text("İki telefonu arka arkaya yaklaştırın, yüz yüze doğrulama otomatik yapılsın") },
+                    headlineContent = { Text(trEnNow("NFC ile Dokundurarak Eşleş", "Tap-to-Pair via NFC"), fontWeight = FontWeight.Medium) },
+                    supportingContent = { Text(trEnNow("İki telefonu arka arkaya yaklaştırın, yüz yüze doğrulama otomatik yapılsın", "Hold two phones back-to-back for automatic verified pairing")) },
                     leadingContent = { Icon(Icons.Rounded.Nfc, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
@@ -356,8 +358,8 @@ fun ContactsScreen(
 
     if (showMyQrCard) {
         QrProfileCardDialog(
-            title = "Kişisel Davet Kartım",
-            subtitle = "Bu QR kodu arkadaşınıza okutun veya Paylaş butonuyla güvenli davet bağlantısı gönderin.",
+            title = trEnNow("Kişisel Davet Kartım", "My Personal Invite Card"),
+            subtitle = trEnNow("Bu QR kodu arkadaşınıza okutun veya Paylaş butonuyla güvenli davet bağlantısı gönderin.", "Show this QR code to your contact or tap Share to send an encrypted invite link."),
             payloadUri = generatedInviteUri ?: "shadow://invite/hazirlaniyor",
             onRegenerate = onCreateInvite,
             onDismiss = { showMyQrCard = false },
@@ -367,14 +369,14 @@ fun ContactsScreen(
     if (showAcceptDialog) {
         AlertDialog(
             onDismissRequest = { showAcceptDialog = false },
-            title = { Text("Davet Kabul Et", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Davet Kabul Et", "Accept Invite"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = nicknameInput,
                         onValueChange = { nicknameInput = it },
-                        label = { Text("Kişi Adı (İsteğe bağlı)") },
-                        placeholder = { Text("Örn. Ahmet") },
+                        label = { Text(trEnNow("Kişi Adı (İsteğe bağlı)", "Contact Name (Optional)")) },
+                        placeholder = { Text(trEnNow("Örn. Ahmet", "e.g., Alex")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -390,14 +392,14 @@ fun ContactsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = "✓ Davet Kartı Yüklendi (${(incomingUri.length + 512) / 1024} KB · Quad-PQXDH)",
+                                    text = trEnNow("✓ Davet Kartı Yüklendi (${(incomingUri.length + 512) / 1024} KB · Quad-PQXDH)", "✓ Invite Card Loaded (${(incomingUri.length + 512) / 1024} KB · Quad-PQXDH)"),
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.weight(1f),
                                 )
                                 TextButton(onClick = { incomingUri = "" }) {
-                                    Text("Temizle", fontSize = 12.sp)
+                                    Text(trEnNow("Temizle", "Clear"), fontSize = 12.sp)
                                 }
                             }
                         }
@@ -405,8 +407,8 @@ fun ContactsScreen(
                         OutlinedTextField(
                             value = incomingUri,
                             onValueChange = { incomingUri = it },
-                            label = { Text("Davet Bağlantısı") },
-                            placeholder = { Text("Panodan yapıştırın...") },
+                            label = { Text(trEnNow("Davet Bağlantısı", "Invite Link")) },
+                            placeholder = { Text(trEnNow("Panodan yapıştırın...", "Paste from clipboard...")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -421,7 +423,7 @@ fun ContactsScreen(
                     ) {
                         Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Panodan Yapıştır")
+                        Text(trEnNow("Panodan Yapıştır", "Paste from Clipboard"))
                     }
                     OutlinedButton(
                         onClick = {
@@ -430,7 +432,7 @@ fun ContactsScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Kart Dosyası Seç (.shadowcard)")
+                        Text(trEnNow("Kart Dosyası Seç (.shadowcard)", "Select Card File (.shadowcard)"))
                     }
                 }
             },
@@ -444,10 +446,10 @@ fun ContactsScreen(
                             showAcceptDialog = false
                         }
                     },
-                ) { Text("Kişiyi Ekle") }
+                ) { Text(trEnNow("Kişiyi Ekle", "Add Contact")) }
             },
             dismissButton = {
-                TextButton(onClick = { showAcceptDialog = false }) { Text("İptal") }
+                TextButton(onClick = { showAcceptDialog = false }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
     }
@@ -455,12 +457,12 @@ fun ContactsScreen(
     if (nfcInfoVisible) {
         AlertDialog(
             onDismissRequest = { nfcInfoVisible = false },
-            title = { Text("NFC ile Eşleşme", fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("NFC ile Eşleşme", "NFC Tap-to-Pair"), fontWeight = FontWeight.Bold) },
             text = {
-                Text("Telefonunuzun NFC özelliği açıkken arkadaşınızın telefonuyla arka arkaya dokundurun. Kişi otomatik olarak doğrulanmış şekilde eklenecektir.")
+                Text(trEnNow("Telefonunuzun NFC özelliği açıkken arkadaşınızın telefonuyla arka arkaya dokundurun. Kişi otomatik olarak doğrulanmış şekilde eklenecektir.", "With NFC enabled, hold your phone back-to-back with your contact’s device. They will be added automatically as verified."))
             },
             confirmButton = {
-                TextButton(onClick = { nfcInfoVisible = false }) { Text("Anladım") }
+                TextButton(onClick = { nfcInfoVisible = false }) { Text(trEnNow("Anladım", "Got It")) }
             },
         )
     }

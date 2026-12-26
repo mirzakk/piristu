@@ -1,5 +1,7 @@
 package org.shadow.app.ui.components
 
+import org.shadow.app.ui.trEnNow
+
 import android.content.Intent
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -132,7 +134,7 @@ fun ShadowAvatar(
                 isSavedMessages -> {
                     Icon(
                         imageVector = Icons.Rounded.Bookmark,
-                        contentDescription = "Kayıtlı Mesajlar",
+                        contentDescription = trEnNow("Kayıtlı Mesajlar", "Saved Messages"),
                         tint = Color.White,
                         modifier = Modifier.size(size * 0.48f),
                     )
@@ -174,7 +176,7 @@ fun ShadowAvatar(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Verified,
-                    contentDescription = "Doğrulandı",
+                    contentDescription = trEnNow("Doğrulandı", "Verified"),
                     tint = ext.verifiedGreen,
                     modifier = Modifier.padding(1.5.dp),
                 )
@@ -250,9 +252,9 @@ fun QrProfileCardDialog(
                 context.contentResolver.openOutputStream(destUri)?.use { out ->
                     out.write(payloadUri.toByteArray(Charsets.UTF_8))
                 }
-                actionNote = "Davet kartı kaydedildi!"
+                actionNote = trEnNow("Davet kartı kaydedildi!", "Invite card saved!")
             }.onFailure {
-                actionNote = "Kaydetme başarısız."
+                actionNote = trEnNow("Kaydetme başarısız.", "Failed to save.")
             }
         }
     }
@@ -267,7 +269,7 @@ fun QrProfileCardDialog(
                 Text(title, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    if (isReady) subtitle else "Tek kullanımlık davet anahtarı üretiliyor...",
+                    if (isReady) subtitle else trEnNow("Tek kullanımlık davet anahtarı üretiliyor...", "Generating one-time invite key..."),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -332,16 +334,16 @@ fun QrProfileCardDialog(
                         onClick = {
                             ClipboardGuard.copySensitive(
                                 context = context,
-                                label = "Piristu Davet",
+                                label = trEnNow("Piristu Davet", "Piristu Invite"),
                                 secretText = payloadUri,
                             )
-                            actionNote = "Panoya kopyalandı (30 sn)"
+                            actionNote = trEnNow("Panoya kopyalandı (30 sn)", "Copied to clipboard (auto-clears in 30s)")
                         },
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Kopyala")
+                        Text(trEnNow("Kopyala", "Copy"))
                     }
                     Button(
                         enabled = isReady,
@@ -352,14 +354,14 @@ fun QrProfileCardDialog(
                                 putExtra(Intent.EXTRA_TEXT, payloadUri)
                             }
                             runCatching {
-                                context.startActivity(Intent.createChooser(sendIntent, "Davet Bağlantısını Paylaş"))
+                                context.startActivity(Intent.createChooser(sendIntent, trEnNow("Davet Bağlantısını Paylaş", "Share Invite Link")))
                             }
                         },
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Paylaş")
+                        Text(trEnNow("Paylaş", "Share"))
                     }
                 }
                 OutlinedButton(
@@ -375,20 +377,20 @@ fun QrProfileCardDialog(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Kart Dosyası Kaydet (.shadowcard)", fontSize = 12.sp)
+                    Text(trEnNow("Kart Dosyası Kaydet (.shadowcard)", "Save Card File (.shadowcard)"), fontSize = 12.sp)
                 }
             }
         },
         dismissButton = if (onRegenerate != null) {
             {
                 TextButton(onClick = onRegenerate) {
-                    Text("Yeni Davet")
+                    Text(trEnNow("Yeni Davet", "New Invite"))
                 }
             }
         } else null,
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text("Kapat")
+                Text(trEnNow("Kapat", "Close"))
             }
         },
     )
@@ -467,9 +469,9 @@ fun formatTimeLabel(unixSecs: Long): String {
     val nowSecs = System.currentTimeMillis() / 1000L
     val diff = nowSecs - unixSecs
     return when {
-        diff < 60 -> "Şimdi"
+        diff < 60 -> trEnNow("Şimdi", "Now")
         diff < 86_400 -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(unixSecs * 1000L))
-        diff < 172_800 -> "Dün"
+        diff < 172_800 -> trEnNow("Dün", "Yesterday")
         else -> SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(unixSecs * 1000L))
     }
 }
