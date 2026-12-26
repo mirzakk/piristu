@@ -104,10 +104,13 @@ reduc forall m: bitstring, p: otp_pad; otp_unxor(otp_xor(m, p), p) = m.
 
 (* Verifiable (3, 5) AONT+Shamir Threshold Split *)
 fun vss_share(bitstring, nonce, nat): bitstring.
-reduc forall m: bitstring, r: nonce;
-  vss_combine3(vss_share(m, r, 1), vss_share(m, r, 2), vss_share(m, r, 3)) = m;
-  vss_combine3(vss_share(m, r, 2), vss_share(m, r, 3), vss_share(m, r, 5)) = m;
-  vss_combine3(vss_share(m, r, 1), vss_share(m, r, 3), vss_share(m, r, 5)) = m.
+reduc
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 2), vss_share(m, r, 3)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 2), vss_share(m, r, 3), vss_share(m, r, 5)) = m;
+  forall m: bitstring, r: nonce;
+    vss_combine3(vss_share(m, r, 1), vss_share(m, r, 3), vss_share(m, r, 5)) = m.
 
 (* Ristretto255 ZK-SMP Symbolic Algebraic Primitives *)
 fun ristretto_base(): point.
