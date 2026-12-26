@@ -1,4 +1,4 @@
-# Hardened Zero-Log Distroless Image for shadow-box (VLN-50, VLN-59, VLN-73 / Phase 3 Hardened)
+# Hardened Zero-Log Distroless Image for shadow-box (Blinded Mailbox Replica Daemon)
 # Run with: --cap-drop=ALL --cap-add=IPC_LOCK --read-only --tmpfs /tmp
 FROM rust:1.98.1-slim-bookworm AS builder
 WORKDIR /src

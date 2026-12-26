@@ -1,8 +1,8 @@
 (* =============================================================================
-   SHADOW-OMEGA Zero-Defect Symbolic Formal Security Model (ProVerif 2.05)
+   Piristu (SHADOW-OMEGA) Symbolic Formal Security Model (ProVerif 2.05)
    =============================================================================
-   VLN-30 & THT-10 FIXED:
-   1. Quad-Hybrid PQXDH (`X25519 + ML-KEM-1024 + FIPS 207 HQC-256 + Classic McEliece + OTP`)
+   Verified Properties:
+   1. Quad-Hybrid PQXDH (`X25519 + ML-KEM-1024 + draft FIPS 207 HQC-256 + Classic McEliece + OTP`)
       secrecy EVEN WHEN BOTH X25519 AND ML-KEM-1024 SECRET KEYS ARE LEAKED TO THE ATTACKER!
    2. Non-Vacuous Phase-1 Forward Secrecy (`phase 1`): Ephemeral session keys are erased before
       `phase 1` seizure of BOTH Alice & Bob long-term Ed25519 + FIPS 205 SLH-DSA keys!
@@ -298,7 +298,7 @@ let TreeKemMemberBob(
   let plain = triple_open(group_msg, epoch_key, (verified_epoch, 1)) in
   event MemberAcceptedGroupMsg(plain).
 
-(* Process 5: Separate Alice & Bob Active 4-Step Ristretto255 ZK-SMP Processes (`THT-10` FIXED!) *)
+(* Process 5: Separate Alice & Bob Active 4-Step Ristretto255 ZK-SMP Processes *)
 let SmpAlice(session_id: bitstring) =
   new r_a: scalar;
   let g = ristretto_base() in

@@ -1,7 +1,7 @@
 (* =============================================================================
-   SHADOW-OMEGA Observational Equivalence / Anonymity Biprocess Model (ProVerif 2.05)
+   Piristu (SHADOW-OMEGA) Observational Equivalence / Anonymity Biprocess Model (ProVerif 2.05)
    =============================================================================
-   THT-10 FIXED: Proves via ProVerif biprocess `choice[...]` equivalence that:
+   Proves via ProVerif biprocess `choice[...]` equivalence that:
    1. A real outer-AEAD sealed `4096 B` WireEnvelope (DM / Handshake / Group) wrapped in a
       5-hop constant-size PQ-Sphinx packet is observationally indistinguishable from a
       Poisson cover packet to a global passive adversary observing all wire channels!

@@ -1,4 +1,4 @@
-# Exclude build artifacts, Android caches, VCS metadata, and fuzz corpora from Docker context (VLN-73)
+# Exclude build artifacts, Android caches, VCS metadata, and fuzz corpora from Docker context
 .git/
 target/
 android/

@@ -1,0 +1,141 @@
+# Piristu (SHADOW-OMEGA) Hardened Self-Hosted 3-Daemon Stack
+#
+# Runs non-root Distroless containers with read-only rootfs, dropped Linux capabilities
+# (only CAP_IPC_LOCK for mlockall), zero log drivers, and tmpfs /tmp.
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Note: For production 5-hop PQ-Sphinx mixing, run at least 5 independent shadow-mixnode
+# instances across distinct ASNs/jurisdictions and populate SHADOW_MIXNODE_PEERS and
+# SHADOW_MIXNODE_BOX_PEERS (see deploy/README.md).
+
+services:
+  shadow-mixnode:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.shadow-mixnode
+    image: piristu-mixnode:1.0.1
+    container_name: piristu-mixnode
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - IPC_LOCK
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      core:
+        soft: 0
+        hard: 0
+    environment:
+      SHADOW_MIXNODE_LISTEN: "1"
+      SHADOW_MIXNODE_BIND: "0.0.0.0:9501"
+      SHADOW_MIXNODE_ID: "${SHADOW_MIXNODE_ID:-mixnode-01}"
+      SHADOW_MIXNODE_DELAY_MS: "${SHADOW_MIXNODE_DELAY_MS:-150}"
+      SHADOW_MIXNODE_DPI_MODE: "${SHADOW_MIXNODE_DPI_MODE:-amnezia}"
+      SHADOW_MIXNODE_PEERS: "${SHADOW_MIXNODE_PEERS:-}"
+      SHADOW_MIXNODE_BOX_PEERS: "${SHADOW_MIXNODE_BOX_PEERS:-shadow-box:9443}"
+    ports:
+      - "${MIXNODE_BIND_HOST:-127.0.0.1}:9501:9501/tcp"
+    volumes:
+      - mixnode_data:/var/lib/shadow-mixnode
+    logging:
+      driver: "none"
+    networks:
+      - piristu_net
+
+  shadow-box:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.shadow-box
+    image: piristu-box:1.0.1
+    container_name: piristu-box
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - IPC_LOCK
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      core:
+        soft: 0
+        hard: 0
+    environment:
+      SHADOW_BOX_LISTEN: "1"
+      SHADOW_BOX_BIND: "0.0.0.0:9443"
+      SHADOW_BOX_DPI_MODE: "${SHADOW_BOX_DPI_MODE:-amnezia}"
+      SHADOW_BOX_MIN_POW_BITS: "${SHADOW_BOX_MIN_POW_BITS:-12}"
+      SHADOW_BOX_MAX_SLOTS: "${SHADOW_BOX_MAX_SLOTS:-65536}"
+      SHADOW_BOX_REPLICA_PEERS: "${SHADOW_BOX_REPLICA_PEERS:-}"
+    ports:
+      - "${BOX_BIND_HOST:-127.0.0.1}:9443:9443/tcp"
+    volumes:
+      - box_data:/var/lib/shadow-box
+    logging:
+      driver: "none"
+    networks:
+      - piristu_net
+
+  shadow-delegate:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.shadow-delegate
+    image: piristu-delegate:1.0.1
+    container_name: piristu-delegate
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - IPC_LOCK
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      core:
+        soft: 0
+        hard: 0
+    environment:
+      SHADOW_DELEGATE_LISTEN: "1"
+      SHADOW_DELEGATE_BIND: "0.0.0.0:9444"
+      SHADOW_DELEGATE_DPI_MODE: "${SHADOW_DELEGATE_DPI_MODE:-amnezia}"
+      SHADOW_DELEGATE_MIN_POW_BITS: "${SHADOW_DELEGATE_MIN_POW_BITS:-8}"
+      SHADOW_DELEGATE_MAX_CLIENTS: "${SHADOW_DELEGATE_MAX_CLIENTS:-8192}"
+    ports:
+      - "${DELEGATE_BIND_HOST:-127.0.0.1}:9444:9444/tcp"
+    volumes:
+      - delegate_data:/var/lib/shadow-delegate
+    logging:
+      driver: "none"
+    networks:
+      - piristu_net
+
+volumes:
+  mixnode_data:
+  box_data:
+  delegate_data:
+
+networks:
+  piristu_net:
+    driver: bridge
