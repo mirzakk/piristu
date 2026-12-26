@@ -169,6 +169,8 @@ jobs:
   live-fuzz-smoke:
     name: Live LibFuzzer Execution Smoke (Stateful Ratchet, OMR, Wire, CDR, AONT, Vault)
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -195,5 +197,5 @@ jobs:
             fuzz_aont_combine \
             fuzz_vault_extent; do
             echo "=== Live LibFuzzer Run: $target ==="
-            cargo fuzz run "$target" -- -max_total_time=8 -max_len=4096
+            cargo +nightly fuzz run "$target" -- -max_total_time=8 -max_len=4096
           done
