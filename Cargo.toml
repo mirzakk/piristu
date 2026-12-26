@@ -26,7 +26,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.1"
 edition = "2024"
 license-file = "LICENSE"
 publish = false
@@ -103,23 +103,23 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 zune-jpeg = { version = "0.5.19", default-features = false }
 
 # Internal crates
-shadow-types = { version = "0.1.0", path = "crates/shadow-types" }
-shadow-memlock = { version = "0.1.0", path = "crates/shadow-memlock" }
-shadow-crypto = { version = "0.1.0", path = "crates/shadow-crypto" }
-shadow-aont = { version = "0.1.0", path = "crates/shadow-aont" }
-shadow-dcnet = { version = "0.1.0", path = "crates/shadow-dcnet" }
-shadow-omr = { version = "0.1.0", path = "crates/shadow-omr" }
-shadow-stego = { version = "0.1.0", path = "crates/shadow-stego" }
-shadow-airgap = { version = "0.1.0", path = "crates/shadow-airgap" }
-shadow-transport = { version = "0.1.0", path = "crates/shadow-transport" }
-shadow-public-net = { version = "0.1.0", path = "crates/shadow-public-net" }
-shadow-directory = { version = "0.1.0", path = "crates/shadow-directory" }
-shadow-tuf = { version = "0.1.0", path = "crates/shadow-tuf" }
-shadow-mailbox = { version = "0.1.0", path = "crates/shadow-mailbox" }
-shadow-vault = { version = "0.1.0", path = "crates/shadow-vault" }
-shadow-cdr = { version = "0.1.0", path = "crates/shadow-cdr" }
-shadow-media = { version = "0.1.0", path = "crates/shadow-media" }
-shadow-core = { version = "0.1.0", path = "crates/shadow-core" }
-shadow-box = { version = "0.1.0", path = "servers/shadow-box" }
-shadow-delegate = { version = "0.1.0", path = "servers/shadow-delegate" }
-shadow-mixnode = { version = "0.1.0", path = "servers/shadow-mixnode" }
+shadow-types = { version = "1.0.0", path = "crates/shadow-types" }
+shadow-memlock = { version = "1.0.0", path = "crates/shadow-memlock" }
+shadow-crypto = { version = "1.0.0", path = "crates/shadow-crypto" }
+shadow-aont = { version = "1.0.0", path = "crates/shadow-aont" }
+shadow-dcnet = { version = "1.0.0", path = "crates/shadow-dcnet" }
+shadow-omr = { version = "1.0.0", path = "crates/shadow-omr" }
+shadow-stego = { version = "1.0.0", path = "crates/shadow-stego" }
+shadow-airgap = { version = "1.0.0", path = "crates/shadow-airgap" }
+shadow-transport = { version = "1.0.0", path = "crates/shadow-transport" }
+shadow-public-net = { version = "1.0.0", path = "crates/shadow-public-net" }
+shadow-directory = { version = "1.0.0", path = "crates/shadow-directory" }
+shadow-tuf = { version = "1.0.0", path = "crates/shadow-tuf" }
+shadow-mailbox = { version = "1.0.0", path = "crates/shadow-mailbox" }
+shadow-vault = { version = "1.0.0", path = "crates/shadow-vault" }
+shadow-cdr = { version = "1.0.0", path = "crates/shadow-cdr" }
+shadow-media = { version = "1.0.0", path = "crates/shadow-media" }
+shadow-core = { version = "1.0.0", path = "crates/shadow-core" }
+shadow-box = { version = "1.0.0", path = "servers/shadow-box" }
+shadow-delegate = { version = "1.0.0", path = "servers/shadow-delegate" }
+shadow-mixnode = { version = "1.0.0", path = "servers/shadow-mixnode" }

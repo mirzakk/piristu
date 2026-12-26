@@ -317,26 +317,32 @@ impl OpticalFountainDroplet {
             set_bit(&mut mask, self.droplet_seq as usize);
             return mask;
         }
-        // Robust Soliton degree distribution (`c = 0.1, delta = 0.05`) for large K (`FAZ 5`)!
+        // Dense Bernoulli(0.5) RLNC over GF(2) for k <= 256 achieves ~1 - 2^(-overhead)
+        // full-rank recovery with zero Coupon-Collector failure; Robust Soliton handles k > 256.
         let mut h = blake3::Hasher::new_derive_key("SHADOW-AIRGAP-LT-ROW-V2");
         h.update(&self.transfer_id);
         h.update(&self.droplet_seq.to_be_bytes());
         h.update(&self.coeff_seed.to_be_bytes());
         let mut xof = h.finalize_xof();
-        let mut hdr = [0u8; 4];
-        xof.fill(&mut hdr);
-        let deg = if k <= 32 {
-            // Dense 50% for small K -> optimal GF(2) full-rank probability (99.9% at K+2 droplets!)
-            (k / 2).max(2).min(k)
+        if k <= 256 {
+            xof.fill(&mut mask);
+            let rem = k % 8;
+            if rem != 0
+                && let Some(last) = mask.last_mut()
+            {
+                *last &= (1u8 << rem) - 1;
+            }
         } else {
+            let mut hdr = [0u8; 4];
+            xof.fill(&mut hdr);
             let u = (u32::from_be_bytes(hdr) as f64) / (u32::MAX as f64);
-            sample_robust_soliton_degree(k, u)
-        };
-        let mut buf = [0u8; 2];
-        for _ in 0..deg {
-            xof.fill(&mut buf);
-            let idx = (u16::from_be_bytes(buf) as usize) % k;
-            set_bit(&mut mask, idx);
+            let deg = sample_robust_soliton_degree(k, u);
+            let mut buf = [0u8; 2];
+            for _ in 0..deg {
+                xof.fill(&mut buf);
+                let idx = (u16::from_be_bytes(buf) as usize) % k;
+                set_bit(&mut mask, idx);
+            }
         }
         if mask.iter().all(|&b| b == 0) {
             set_bit(&mut mask, (self.droplet_seq as usize) % k);

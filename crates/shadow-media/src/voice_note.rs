@@ -1,5 +1,5 @@
 //! Voice Notes, Waveform Generation, Pure-Rust 4:1 IMA-ADPCM Codec, and
-//! Real **LPC-Pole McAdams Formant Warping** + Synthetic Prosody-Flattening Anonymizer DSP (`THT-08`, `FUT-04` FIXED).
+//! Real **LPC-Pole McAdams Formant Warping** + Synthetic Prosody-Flattening Anonymizer DSP.
 //!
 //! ZERO-DEFECT HARDENING:
 //! - True McAdams coefficient formant warping (Patino et al., INTERSPEECH 2021):

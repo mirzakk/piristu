@@ -3,7 +3,7 @@
 //! Pure-Rust Zero-Unsafe Ultra-Low-Bitrate Parametric Speech Vocoder (`Codec2`-Compatible Rates:
 //! **700 bps (`700C`)** & **1200 bps (`1200`)**) for 100% In-Cover Invisible Voice (`SHC2`).
 //!
-//! Security & Anonymity Engineering (FAZ 4):
+//! Security & Anonymity Engineering:
 //! 1. **Invisible In-Cover Bandwidth:**
 //!    - `Codec2_700C`: `28 bits` / `40 ms` frame = **`700 bps` (87.5 B/s)** -> **40+ seconds** of
 //!      speech fits inside ONE SINGLE `4096 B` uniform SHADOW-Ω wire cell (`UNIFORM_CELL_BYTES`)!

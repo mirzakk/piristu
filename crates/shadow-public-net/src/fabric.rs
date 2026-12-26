@@ -284,8 +284,24 @@ impl MixnetFabric for GlobalZeroServerFabric {
     }
 
     fn real_mixnet_hops(&self) -> usize {
-        // Tor (3 hops) + I2P Hidden (3 hops) + Veilid (3 hops) = 3+ independent overlay hops per plane!
-        3
+        // Honest telemetry: report 0 in local simulation mode or before any live plane is Ready.
+        // Only live-networked planes (embedded Arti Tor circuits = 3 hops, Mainline BEP-44 = 1 hop)
+        // contribute to `real_mixnet_hops()`.
+        if self.config.local_simulation_only {
+            return 0;
+        }
+        let mut hops = 0usize;
+        if let crate::config::PlaneBootstrapState::Ready { circuit_hops, .. } =
+            self.tor_plane.status_report().state
+        {
+            hops = hops.max(usize::from(circuit_hops));
+        }
+        if let crate::config::PlaneBootstrapState::Ready { circuit_hops, .. } =
+            self.bep44_plane.status_report().state
+        {
+            hops = hops.max(usize::from(circuit_hops));
+        }
+        hops
     }
 
     fn active_planes(&self) -> usize {
@@ -388,6 +404,17 @@ mod tests {
         };
         let fabric = GlobalZeroServerFabric::new(cfg).unwrap();
         assert_eq!(fabric.active_planes(), 5);
+        // Honest telemetry: local simulation mode must report 0 real network hops.
+        assert_eq!(fabric.real_mixnet_hops(), 0);
+        assert_eq!(
+            TorNostrDeadDropPlane::parse_relay_endpoint("wss://relay.example.org/ws"),
+            Some(("relay.example.org".into(), 443, true))
+        );
+        assert_eq!(
+            TorNostrDeadDropPlane::parse_relay_endpoint("ws://deadbeef.onion:8080"),
+            Some(("deadbeef.onion".into(), 8080, false))
+        );
+        assert_eq!(TorNostrDeadDropPlane::parse_relay_endpoint("invalid"), None);
 
         let original = WireEnvelope::dummy_standard().unwrap();
         fabric

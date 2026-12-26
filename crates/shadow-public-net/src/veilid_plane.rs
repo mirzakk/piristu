@@ -1,9 +1,11 @@
-//! Plane 3 — Embedded Veilid-Compatible WSS TLS 1.3 Safety/Private Route Encrypted DHT Dead-Drops!
+//! Plane 3 — Veilid-Compatible WSS TLS 1.3 Bootstrap Probe & Encrypted `VLD0` DHT Record Framing.
 //!
-//! Uses real `tokio-rustls` TLS 1.3 (Mozilla `webpki-roots` CA store) for WSS bootstrap connections
-//! and deterministic `DualPRF`-derived encrypted DHT record subkeys (`VLD0`-compatible `32 B` record
-//! key + `32 B` writer subkey + encrypted `NetworkShare` value) routed through Safety/Private Route
-//! descriptors!
+//! Uses real `tokio-rustls` TLS 1.3 (`webpki-roots`) to probe WSS bootstrap reachability and
+//! `DualPRF`-derived Triple-AEAD sealed `VLD0`-compatible record keys/values.
+//!
+//! Current Maturity: Live TLS 1.3 WSS bootstrap probing and cryptographic record sealing are
+//! implemented; `PlaneShareTransport` share read/write currently uses an in-memory DHT store
+//! pending full Veilid wire-RPC routing (planned for v1.1).
 
 use crate::config::{PlaneBootstrapState, PlaneStatusReport};
 use crate::roaming::RoamingController;

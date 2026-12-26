@@ -1,4 +1,9 @@
-//! Plane 5 — Optional Nym Mainnet (zk-nym Gateway) OR Custom Self-Hosted `shadow-mixnode`/`shadow-box` Cluster!
+//! Plane 5 — Optional Nym Mainnet Gateway Slot / Local Plane-5 Bus.
+//!
+//! Current Maturity: Local share-bus scaffold for optional Nym zk-nym gateway integration.
+//! For production live 5-hop PQ-Sphinx mixnet routing today, use `LiveNetworkMixnetFabric`
+//! (`crates/shadow-core/src/live_network.rs`) with `servers/shadow-mixnode`, `servers/shadow-box`,
+//! and `servers/shadow-delegate`.
 
 use crate::config::{PlaneBootstrapState, PlaneStatusReport};
 use shadow_aont::NetworkShare;

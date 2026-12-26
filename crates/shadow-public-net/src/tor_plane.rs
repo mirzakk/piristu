@@ -157,8 +157,11 @@ pub struct TorNostrDeadDropPlane {
     shares_received: AtomicU64,
     circuit_purges: AtomicU64,
     #[cfg(feature = "embedded-tor")]
-    arti_client:
+    live_relay_publishes: Arc<AtomicU64>,
+    #[cfg(feature = "embedded-tor")]
+    arti_client: Arc<
         tokio::sync::Mutex<Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>>,
+    >,
 }
 
 impl core::fmt::Debug for TorNostrDeadDropPlane {
@@ -208,8 +211,38 @@ impl TorNostrDeadDropPlane {
             shares_received: AtomicU64::new(0),
             circuit_purges: AtomicU64::new(0),
             #[cfg(feature = "embedded-tor")]
-            arti_client: tokio::sync::Mutex::new(None),
+            live_relay_publishes: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "embedded-tor")]
+            arti_client: Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    /// Parse a relay URI (`wss://host[:port]/...` or `ws://host.onion[:port]/...`) into `(host, port, use_tls)`.
+    pub fn parse_relay_endpoint(uri: &str) -> Option<(String, u16, bool)> {
+        let (use_tls, rest) = if let Some(r) = uri.strip_prefix("wss://") {
+            (true, r)
+        } else if let Some(r) = uri.strip_prefix("https://") {
+            (true, r)
+        } else {
+            let r = uri.strip_prefix("ws://")?;
+            (false, r)
+        };
+        let host_port = rest.split('/').next()?.trim();
+        if host_port.is_empty() {
+            return None;
+        }
+        let default_port = if use_tls { 443 } else { 80 };
+        if let Some((h, p)) = host_port.rsplit_once(':')
+            && let Ok(port) = p.parse::<u16>()
+        {
+            return Some((h.to_string(), port, use_tls));
+        }
+        Some((host_port.to_string(), default_port, use_tls))
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    pub fn live_relay_publishes(&self) -> u64 {
+        self.live_relay_publishes.load(Ordering::Relaxed)
     }
 
     pub fn shared_bucket_store(&self) -> Arc<Mutex<BucketStore>> {
@@ -309,8 +342,18 @@ impl TorNostrDeadDropPlane {
         use_tls: bool,
         event_json: &str,
     ) -> Result<(), ShadowError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tor_stream = self.open_tor_stream(relay_host, relay_port).await?;
+        Self::send_ws_event_over_stream(tor_stream, relay_host, use_tls, event_json).await
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    async fn send_ws_event_over_stream(
+        tor_stream: arti_client::DataStream,
+        relay_host: &str,
+        use_tls: bool,
+        event_json: &str,
+    ) -> Result<(), ShadowError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut ws_nonce = [0u8; 16];
         fill_hybrid_random(&mut ws_nonce)?;
         let ws_key = B64.encode(ws_nonce);
@@ -431,6 +474,46 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
         share: NetworkShare,
     ) -> Result<(), ShadowError> {
         let drop_ev = EphemeralNostrDeadDrop::build(target_epoch, share, self.prefix_bits)?;
+
+        // In live mode with an active Tokio runtime and bootstrapped embedded Arti Tor client,
+        // dispatch asynchronous RFC 6455 WebSocket `EVENT` publishes over isolated Tor circuits
+        // to every configured `.onion` / TLS 1.3 Nostr dead-drop relay.
+        #[cfg(feature = "embedded-tor")]
+        if !self.local_simulation_only
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let arti = Arc::clone(&self.arti_client);
+            let publishes = Arc::clone(&self.live_relay_publishes);
+            let event_json = drop_ev.event_json.clone();
+            let endpoints: Vec<(String, u16, bool)> = self
+                .relays
+                .iter()
+                .filter_map(|u| Self::parse_relay_endpoint(u))
+                .collect();
+            if !endpoints.is_empty() {
+                handle.spawn(async move {
+                    let client_opt = { arti.lock().await.clone() };
+                    let Some(client) = client_opt else {
+                        return;
+                    };
+                    for (host, port, use_tls) in endpoints {
+                        let isolated = client.isolated_client();
+                        if let Ok(Ok(stream)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(12),
+                            isolated.connect((host.as_str(), port)),
+                        )
+                        .await
+                            && Self::send_ws_event_over_stream(stream, &host, use_tls, &event_json)
+                                .await
+                                .is_ok()
+                        {
+                            publishes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        }
+
         {
             let mut buckets = self.local_buckets.lock().unwrap_or_else(|e| e.into_inner());
             let q = buckets

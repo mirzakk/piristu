@@ -1,6 +1,10 @@
-//! Plane 2 — Embedded I2P (`emissary-core` NTCP2 Elligator2 + SSU2 Strictly in **Hidden Mode**)
-//! with **Tor-Proxied Hidden Reseed** (routed through Plane 1 so local ISPs never observe
-//! cleartext `.su3` I2P reseed traffic!) & Garlic Blind Dead-Drop Storage!
+//! Plane 2 — Embedded I2P Hidden-Mode Configuration (`emissary-core` NTCP2 Elligator2, no transit)
+//! with live **Tor-Proxied Hidden `.su3` Reseed** fetcher (routed exclusively through Plane 1 so
+//! local ISPs never observe cleartext I2P reseed traffic).
+//!
+//! Current Maturity: Live `.su3` Tor-proxied reseed fetch + validated Hidden-Mode `emissary-core`
+//! configuration are implemented; `PlaneShareTransport` share read/write currently uses an in-memory
+//! local store pending full background `emissary_core::Router` tunnel dispatch (planned for v1.1).
 
 use crate::config::{PlaneBootstrapState, PlaneStatusReport};
 use crate::roaming::RoamingController;
