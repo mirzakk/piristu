@@ -40,10 +40,10 @@
 
 Conventional encrypted messengers protect message *contents* while leaking *who talks to whom, when, how often, and from where* to centralized servers, telecom DPI, and physical device forensics. **Piristu** eliminates those structural failure modes across a **21-crate Rust workspace** paired with a hardened, **3-ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`) Zero-GMS / Zero-FCM Android app (`org.piristu.app`)**:
 
-- **Zero Central Servers Required:** Embedded multi-network transport splits traffic across **Tor (`arti-client`)**, **I2P (`emissary-core`)**, **Veilid**, **BitTorrent Mainline BEP-44 DHT**, and an optional self-hosted **5-hop constant-size (`13,248 B`) PQ-Sphinx mixnet** using verifiable `(3, 5)` AONT + Shamir secret sharing.
+- **Zero Central Servers Required:** Embedded multi-network transport splits traffic across **Tor (`arti-client`)**, **I2P (`emissary-core`)**, a **Veilid-compatible WSS TLS 1.3 private-route plane**, **BitTorrent Mainline BEP-44 DHT**, and an optional self-hosted **5-hop constant-size (`13,248 B`) PQ-Sphinx mixnet** using verifiable `(3, 5)` AONT + Shamir secret sharing.
 - **Post-Quantum Defense-in-Depth:** Quad-hybrid key agreement (**X25519 + NIST FIPS 203 ML-KEM-1024 + NIST FIPS 207 HQC-256 + Category-5 Classic McEliece 6688128f + Directional Mutual Commit-Reveal Shannon OTP**), dual signatures (**Ed25519 + NIST FIPS 205 SLH-DSA-SHAKE-256f**), and a **3×256-bit independent AEAD cascade** (`XChaCha20-Poly1305 → AES-256-GCM → Ascon-AEAD128`).
 - **Forensic & Coercion Resilience:** Single-file headerless A/B crash-safe container (`blob_cache_0.bin`, ~`7.995` bits/byte Shannon entropy), **3 plausible deniability slots** (`Real`, `DuressDecoy`, `HiddenSecondary`), 6-digit PIN or 12+ character strong passphrase + **CTAP2 NFC FIDO2**, functional **Calculator / Notes** OS camouflage, **Panic Wipe**, Dead-Man TTL, and synchronous Android StrongBox key destruction.
-- **Zero-Click & Biometric Anonymization:** Pure-Rust `#![forbid(unsafe_code)]` media CDR running inside `android:isolatedProcess="true"`, Non-Rigid Anti-PRNU CMOS sensor scrubbing, allowlist MP4 scrubber, Pure-Rust **Codec2 700C/1200** + Anti-ENF 50/60 Hz + LPC-pole McAdams voice anonymizer, default-on in-app zero-log QWERTY keyboard, and default-locked Zero-Export `/Downloads` protection.
+- **Zero-Click & Biometric Anonymization:** Pure-Rust `#![forbid(unsafe_code)]` media CDR running inside `android:isolatedProcess="true"`, Non-Rigid Anti-PRNU CMOS sensor scrubbing, allowlist MP4 scrubber, Pure-Rust **`Codec2`-compatible (`700C`/`1200`)** parametric vocoder + Anti-ENF 50/60 Hz + LPC-pole McAdams voice anonymizer, default-on in-app zero-log QWERTY keyboard, and default-locked Zero-Export `/Downloads` protection.
 
 ---
 
@@ -65,7 +65,7 @@ flowchart TB
     subgraph Networks["5-Network Zero-Server & Anti-DPI Fabric (shadow-public-net + shadow-transport)"]
         TOR["Plane 1: Embedded Tor\n(arti-client + Vanguards)"]
         I2P["Plane 2: Embedded I2P\n(emissary-core)"]
-        VEILID["Plane 3: Veilid P2P\n(DHT + Private Routes)"]
+        VEILID["Plane 3: Veilid-Compatible\n(WSS TLS 1.3 Private Routes)"]
         DHT["Plane 4: Mainline BEP-44\n(Signed Mutable DHT)"]
         MIX["Plane 5: Live 5-Hop PQ-Sphinx Mixnet\n(13,248 B cells · XTLS REALITY / WebTunnel / QUIC-MASQUE / AmneziaWG)"]
     end
@@ -102,7 +102,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete 21-crate dependency map 
 
 ### 2. Zero Metadata & Global Passive Adversary Defense (`shadow-transport`, `shadow-public-net`, `shadow-omr`, `shadow-aont`)
 - **Live 5-Hop Constant-Size PQ-Sphinx Mixnet (`13,248 B`):** `servers/shadow-mixnode` implements Danezis–Goldberg PRG tail restoration, full-packet Dual-PRF MACs, persistent replay protection, Poisson mixing delays, and honest `real_mixnet_hops` telemetry.
-- **5-Network Embedded Zero-Server Routing (`shadow-public-net`):** Runs native embedded `Tor (arti-client)`, `I2P (emissary-core)`, `Veilid`, `Mainline BEP-44 DHT`, and 5-hop PQ-Sphinx across disjoint AS/jurisdiction planes with `(3, 5)` verifiable AONT + Shamir splitting, Byzantine poisoned-share elimination, and `CanaryMonitor` auto-quarantine.
+- **5-Network Embedded Zero-Server Routing (`shadow-public-net`):** Runs native embedded `Tor (arti-client)`, `I2P (emissary-core)`, a `Veilid`-compatible WSS TLS 1.3 private-route plane, `Mainline BEP-44 DHT`, and 5-hop PQ-Sphinx across disjoint AS/jurisdiction planes with `(3, 5)` verifiable AONT + Shamir splitting, Byzantine poisoned-share elimination, and `CanaryMonitor` auto-quarantine.
 - **Compressed `N = 2048` Ring-LWE PIR & Zero-Leak OMR (`shadow-omr`):** Single-server 128-bit post-quantum homomorphic Private Information Retrieval & two-phase Oblivious Message Retrieval (`< 96 KiB` compressed queries), alongside deterministic 2-Server IT XOR-PIR and sliding-window `BACAP` mailboxes (`LOOKAHEAD = 64`, `MAX_GAP = 12`).
 - **Continuous Cover & Active Traffic Defense:** `AsyncPoissonDriver` + `Maybenot` (`FRONT + RegulaTor`) active defense machines, outer-AEAD sealed uniform `4096 B` wire cells (zero plaintext wire headers), 24/7 `shadow-delegate` DP-jittered cover traffic, 5-minute timestamp quantization, and Dual-Signed `DC-Net` ring (`shadow-dcnet`).
 
@@ -113,7 +113,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete 21-crate dependency map 
 
 ### 4. Zero-Click, Biometric & Supply-Chain Hardening (`shadow-cdr`, `shadow-media`, `shadow-airgap`, `shadow-tuf`)
 - **Isolated Pure-Rust CDR:** Decodes untrusted `PNG`, `JPEG`, `WebP`, and `GIF` files strictly inside `android:isolatedProcess="true"` (streamed via `ParcelFileDescriptor` up to 64 MiB — zero 1 MB Binder cap) into clean RGBA8 pixels, scrubs camera sensor fingerprints via **Non-Rigid Anti-PRNU**, and rewrites MP4 files through a strict ISO-BMFF allowlist (`stco`/`co64` offset rewrite + H.264/HEVC SEI strip).
-- **Invisible Voice & Live OPSEC Guard:** Pure-Rust **Codec2 700C/1200** ultra-low-bitrate CBR voice & live 5-hop CBR calls with 8-harmonic **Anti-ENF** 50/60 Hz hum stripping, true **LPC-pole McAdams formant warping**, and pre-send OPSEC leak detection (emails, phone numbers, zero-width/Tag-Plane watermarks, stylometry normalization).
+- **Invisible Voice & Live OPSEC Guard:** Pure-Rust **`Codec2`-compatible (`700C`/`1200`)** ultra-low-bitrate CBR voice & live 5-hop CBR calls with 8-harmonic **Anti-ENF** 50/60 Hz hum stripping, true **LPC-pole McAdams formant warping**, and pre-send OPSEC leak detection (emails, phone numbers, zero-width/Tag-Plane watermarks, stylometry normalization).
 - **Hardware Air-Gap & Platform Lock:** Bidirectional keyed `GF(2)` Optical QR Fountain (`OfflineAirGappedVault ↔ UntrustedOnlineCarrier`), default-on in-app zero-log QWERTY keyboard & reshuffling PIN pad, default-locked **Zero-Export** `/Downloads` guard, `FLAG_SECURE` + Android 12/14/15 `HIDE_OVERLAY_WINDOWS` / `DETECT_SCREEN_CAPTURE` / `DETECT_SCREEN_RECORDING`, and `m-of-n` dual-signed **TUF + RFC 6962 Binary Transparency** release verification.
 
 ---
