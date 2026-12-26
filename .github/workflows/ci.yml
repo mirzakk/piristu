@@ -175,7 +175,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: "fuzz -> fuzz/target"
-      - uses: taiki-e/install-action@cargo-fuzz
+      - name: Install cargo-fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            cargo install cargo-fuzz --locked
+          fi
+          cargo fuzz --version
       - name: Execute Real Coverage-Guided LibFuzzer Mutations (ASan) on Core Targets
         shell: bash
         run: |
