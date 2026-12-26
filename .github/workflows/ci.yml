@@ -86,7 +86,14 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ocaml build-essential
-          curl -fsSL https://proverif.inria.fr/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
+          for url in \
+            "https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz" \
+            "https://distfiles.gentoo.org/distfiles/9c/proverif2.05.tar.gz" \
+            "https://proverif.inria.fr/proverif2.05.tar.gz"; do
+            if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 "$url" -o /tmp/proverif2.05.tar.gz; then
+              break
+            fi
+          done
           echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif2.05.tar.gz" | sha256sum -c -
           tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
           (cd /tmp/proverif2.05 && ./build -nointeract)
