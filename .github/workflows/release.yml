@@ -28,11 +28,13 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: android-actions/setup-android@v4
-        with:
-          packages: |
-            ndk;28.2.13676358
-            platforms;android-36
-            build-tools;36.0.0
+
+      - name: Install Pinned Android NDK 28.2.13676358 & API 36 SDK Packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Build Reproducible 3-ABI JNI & Android APKs
         shell: bash
