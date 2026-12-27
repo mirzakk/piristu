@@ -63,4 +63,4 @@ In addition to CI gates, the following end-to-end tests are executed locally on 
 3. **Android Window & Process Hardening:**
    - Verified `FLAG_SECURE` blocks OS `screencap` (returns 0 bytes on release/default builds), `IsolatedCdrService` executes media scrubbing in `android:isolatedProcess="true"`, and default-locked Zero-Export blocks plaintext `/Downloads` writes.
 
-To reproduce the Android emulator suite locally, boot an API 35 AVD (`x86_64`), build the 3-ABI JNI libraries (`./scripts/build-android-jni.sh`), install the APK, and run the live cluster tests via `cargo test --workspace --test live_network_e2e -- --nocapture`.
+To reproduce the Android emulator suite locally, boot an API 34/35/36 AVD (`x86_64`), build the 3-ABI JNI libraries (`./scripts/build-android-jni.sh` or `.\android\build-rust-android.ps1`), sign the Release APK with `./scripts/sign-apk.sh` / `.\scripts\sign-apk.ps1`, install it via `adb install -r`, and run the live cluster tests via `cargo test --workspace --test live_network_e2e -- --nocapture`.

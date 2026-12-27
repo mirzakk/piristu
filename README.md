@@ -182,8 +182,9 @@ Prebuilt reproducible CI artifacts (3-ABI Android APKs + Linux `x86_64` hardened
 sha256sum -c SHA256SUMS.txt
 ```
 
-- `piristu-<tag>-android-release-unsigned.apk` — R8-hardened, 3-ABI stripped, bit-for-bit reproducible Release APK (sign locally with `apksigner` or verify against your own clean build; see [docs/INSTALL_ANDROID.md](docs/INSTALL_ANDROID.md))
-- `piristu-<tag>-android-debug.apk` — **Testing & evaluation only** *(debug-signed; never use for sensitive communications)*
+- `piristu-<tag>-android-release.apk` *(when release signing secrets are configured)* — Directly phone-installable R8-hardened, 3-ABI stripped Release APK signed with APK Signature Scheme v2 + v3
+- `piristu-<tag>-android-release-unsigned.apk` — Bit-for-bit reproducible unsigned Release APK (**Android rejects unsigned APKs directly with `INSTALL_PARSE_FAILED_NO_CERTIFICATES`**; sign in 1 command with `./scripts/sign-apk.sh` or `.\scripts\sign-apk.ps1` — see [docs/INSTALL_ANDROID.md](docs/INSTALL_ANDROID.md))
+- `piristu-<tag>-android-debug.apk` — **Testing & evaluation only** *(directly installable debug-signed APK; never use for sensitive communications)*
 - `piristu-<tag>-daemons-linux-x86_64.tar.gz` — Prebuilt `shadow-mixnode`, `shadow-box`, and `shadow-delegate` Linux `x86_64` binaries
 
 ---
@@ -192,7 +193,7 @@ sha256sum -c SHA256SUMS.txt
 
 ### Prerequisites
 - **Rust:** `stable` (Edition 2024, `rustfmt`, `clippy`) — configured automatically via [rust-toolchain.toml](rust-toolchain.toml)
-- **Android Builds:** JDK 21 (Eclipse Temurin), Android SDK (API 35), Android NDK `28.2.13676358`, Rust targets:
+- **Android Builds:** JDK 21 (Eclipse Temurin), Android SDK (API 36), Android NDK `28.2.13676358`, Rust targets:
   ```bash
   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
   ```
