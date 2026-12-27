@@ -637,6 +637,14 @@ impl SmpSession {
 ///   via uniform Ristretto255 generator `G_pw = RistrettoPoint::from_uniform_bytes(...)` (CPace)
 ///   combined with ML-KEM-1024 `ss_pq` into a Dual-PRF session key + mutual confirmation MACs!
 /// - Strictly one-shot with full `finalize_responder` verification and bounded deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PakePhase {
+    Fresh,
+    InitiatorSent,
+    ResponderSent,
+    Completed,
+}
+
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PqHybridPakeSession {
     #[zeroize(skip)]
@@ -651,13 +659,13 @@ pub struct PqHybridPakeSession {
     #[zeroize(skip)]
     expected_confirm_a: Option<[u8; 32]>,
     #[zeroize(skip)]
-    completed: bool,
+    phase: PakePhase,
 }
 
 impl core::fmt::Debug for PqHybridPakeSession {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PqHybridPakeSession")
-            .field("completed", &self.completed)
+            .field("phase", &self.phase)
             .finish()
     }
 }
@@ -755,7 +763,7 @@ impl PqHybridPakeSession {
             init_nonce_a: None,
             init_point_a: None,
             expected_confirm_a: None,
-            completed: false,
+            phase: PakePhase::Fresh,
         })
     }
 
@@ -763,12 +771,13 @@ impl PqHybridPakeSession {
         self.stretched_secret.zeroize();
         self.cpace_scalar.zeroize();
         self.eph_kem = None;
-        self.completed = true;
+        self.expected_confirm_a = None;
+        self.phase = PakePhase::Completed;
     }
 
     /// Step 1 (Initiator): Emit `A = a * G_pw` + password-independent ephemeral ML-KEM-1024 EK.
     pub fn initiate(&mut self) -> Result<PqPakeInitFrame, ShadowError> {
-        if self.completed || self.eph_kem.is_some() {
+        if self.phase != PakePhase::Fresh {
             return Err(ShadowError::Crypto("PQ-PAKE session already used"));
         }
         let kp = HybridKemKeypair::generate()?;
@@ -780,6 +789,7 @@ impl PqHybridPakeSession {
         self.eph_kem = Some(kp);
         self.init_nonce_a = Some(nonce_a);
         self.init_point_a = Some(point_a);
+        self.phase = PakePhase::InitiatorSent;
         Ok(PqPakeInitFrame {
             protocol_version: PROTOCOL_VERSION_V2,
             nonce_a,
@@ -794,7 +804,7 @@ impl PqHybridPakeSession {
         &mut self,
         init: &PqPakeInitFrame,
     ) -> Result<(PqPakeRespondFrame, [u8; 32]), ShadowError> {
-        if self.completed || init.protocol_version != PROTOCOL_VERSION_V2 {
+        if self.phase != PakePhase::Fresh || init.protocol_version != PROTOCOL_VERSION_V2 {
             self.scrub_all();
             return Err(ShadowError::Crypto("invalid PQ-PAKE state or version"));
         }
@@ -806,6 +816,9 @@ impl PqHybridPakeSession {
                 &init.nonce_a,
             );
             let point_b = (self.cpace_scalar * g_pw).compress().to_bytes();
+            if point_b == init.cpace_point_a {
+                return Err(ShadowError::Crypto("PQ-PAKE reflection point rejected"));
+            }
             let shared_pt = self.cpace_scalar * p_a;
             if shared_pt == RistrettoPoint::default() {
                 return Err(ShadowError::Crypto("degenerate CPace shared point"));
@@ -814,6 +827,9 @@ impl PqHybridPakeSession {
 
             let (ct, ss_pq) = encapsulate_ml_kem_only(&init.ml_kem_pk)?;
             let nonce_b = hybrid_random_array::<32>()?;
+            if nonce_b == init.nonce_a {
+                return Err(ShadowError::Crypto("PQ-PAKE nonce collision rejected"));
+            }
             let (confirm_b, expected_a) = derive_pake_confirmations(
                 &self.transcript_hash,
                 &self.stretched_secret,
@@ -841,8 +857,9 @@ impl PqHybridPakeSession {
         self.stretched_secret.zeroize();
         self.cpace_scalar.zeroize();
         if res.is_err() {
-            self.completed = true;
-            self.expected_confirm_a = None;
+            self.scrub_all();
+        } else {
+            self.phase = PakePhase::ResponderSent;
         }
         res
     }
@@ -853,8 +870,8 @@ impl PqHybridPakeSession {
         init_nonce_a: &[u8; 32],
         resp: &PqPakeRespondFrame,
     ) -> Result<(bool, PqPakeFinalizeFrame), ShadowError> {
-        if self.completed {
-            return Err(ShadowError::Crypto("PQ-PAKE session already completed"));
+        if self.phase != PakePhase::InitiatorSent {
+            return Err(ShadowError::Crypto("PQ-PAKE session not awaiting response"));
         }
         let res = (|| -> Result<(bool, PqPakeFinalizeFrame), ShadowError> {
             let kp = self
@@ -866,6 +883,11 @@ impl PqHybridPakeSession {
                 .ok_or(ShadowError::Crypto("PQ-PAKE missing initiator point A"))?;
             if self.init_nonce_a != Some(*init_nonce_a) {
                 return Err(ShadowError::Crypto("PQ-PAKE nonce_a mismatch"));
+            }
+            if resp.cpace_point_b == point_a || resp.nonce_b == *init_nonce_a {
+                return Err(ShadowError::Crypto(
+                    "PQ-PAKE reflection attack rejected (point_b == point_a or nonce_b == nonce_a)",
+                ));
             }
             let p_b = decompress_non_identity(&resp.cpace_point_b)?;
             let shared_pt = self.cpace_scalar * p_b;
@@ -895,8 +917,10 @@ impl PqHybridPakeSession {
 
     /// Step 4 (Responder): Verify Initiator's `PqPakeFinalizeFrame` in constant time (`CRYPTO-01`).
     pub fn finalize_responder(&mut self, fin: &PqPakeFinalizeFrame) -> Result<bool, ShadowError> {
-        if self.completed {
-            return Err(ShadowError::Crypto("PQ-PAKE responder already finalized"));
+        if self.phase != PakePhase::ResponderSent {
+            return Err(ShadowError::Crypto(
+                "PQ-PAKE responder not awaiting finalize",
+            ));
         }
         let expected = self.expected_confirm_a.take().ok_or(ShadowError::Crypto(
             "PQ-PAKE responder not awaiting finalize",

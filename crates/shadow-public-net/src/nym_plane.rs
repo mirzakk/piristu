@@ -6,6 +6,7 @@
 //! and `servers/shadow-delegate`.
 
 use crate::config::{PlaneBootstrapState, PlaneStatusReport};
+use crate::roaming::RoamingController;
 use shadow_aont::NetworkShare;
 use shadow_crypto::dual_prf::dual_prf_combine_parts;
 use shadow_transport::canary::DisjointNetworkPlane;
@@ -71,8 +72,22 @@ impl NymOrClusterPlane {
         Arc::clone(&self.local_store)
     }
 
+    pub fn set_disabled(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Disabled;
+    }
+
     pub fn on_roaming_purge(&self) {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn spawn_roaming_watcher(self: &Arc<Self>, roaming: &RoamingController) {
+        let mut rx = roaming.subscribe_purge();
+        let plane = Arc::clone(self);
+        tokio::spawn(async move {
+            while rx.recv().await.is_ok() {
+                plane.on_roaming_purge();
+            }
+        });
     }
 
     pub fn status_report(&self) -> PlaneStatusReport {
@@ -105,9 +120,16 @@ impl PlaneShareTransport for NymOrClusterPlane {
         target_epoch: BlindedEpochId,
         share: NetworkShare,
     ) -> Result<(), ShadowError> {
+        const MAX_NYM_STORE_KEYS: usize = 4_096;
         let key = Self::slot_key(&target_epoch);
         {
             let mut store = self.local_store.lock().unwrap_or_else(|e| e.into_inner());
+            if store.len() >= MAX_NYM_STORE_KEYS
+                && !store.contains_key(&key)
+                && let Some(evict_k) = store.keys().next().copied()
+            {
+                store.remove(&evict_k);
+            }
             let q = store.entry(key).or_default();
             if q.len() >= 64 {
                 q.pop_front();

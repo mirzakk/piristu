@@ -16,4 +16,5 @@ image-webp.workspace = true
 png.workspace = true
 shadow-crypto.workspace = true
 shadow-types.workspace = true
+zeroize.workspace = true
 zune-jpeg.workspace = true

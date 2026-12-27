@@ -417,7 +417,10 @@ impl StegozoaWebRtcCarrier {
             return Err(ShadowError::Crypto("truncated Stegozoa payload"));
         }
         let payload_len = u32::from_be_bytes([stream[0], stream[1], stream[2], stream[3]]) as usize;
-        if payload_len == 0 || 4 + STEGO_AUTH_TAG_BYTES + payload_len > stream.len() {
+        let payload_end = 4usize
+            .checked_add(STEGO_AUTH_TAG_BYTES)
+            .and_then(|n| n.checked_add(payload_len));
+        if payload_len == 0 || payload_end.is_none_or(|end| end > stream.len()) {
             return Err(ShadowError::Crypto("invalid Stegozoa payload length"));
         }
 
@@ -854,7 +857,10 @@ impl LoraRadioFragmenter {
         }
         let data_shards = payload.len().div_ceil(LORA_FEC_MAX_SHARD_BYTES).max(1);
         let parity_shards = parity_shards.max(1);
-        if data_shards + parity_shards > 255 {
+        if data_shards
+            .checked_add(parity_shards)
+            .is_none_or(|total| total > 255)
+        {
             return Err(ShadowError::Transport(
                 "LoRa RS-FEC total shard count exceeds GF(2^8) limit (255)".into(),
             ));

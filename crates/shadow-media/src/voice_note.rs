@@ -18,9 +18,12 @@ use crate::attachment::{BlindedFileChunk, prepare_presanitized_attachment_unifor
 use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_types::ShadowError;
 use shadow_types::model::AttachmentManifest;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Standard sample rate for SHADOW Voice Notes and Mixnet CBR Voice Calls (16 kHz wideband speech).
 pub const VOICE_SAMPLE_RATE_HZ: u32 = 16_000;
+/// Hard ceiling on a single voice note (10 minutes @ 16 kHz = 9,600,000 samples).
+pub const MAX_VOICE_NOTE_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 600;
 
 /// Magic header for clean metadata-free SHADOW ADPCM audio frames (`SHDA`).
 const AUDIO_MAGIC: &[u8; 4] = b"SHDA";
@@ -39,13 +42,30 @@ pub enum VoiceAnonymizerProfile {
 }
 
 impl VoiceAnonymizerProfile {
-    pub fn from_setting_str(s: &str) -> Self {
+    pub fn try_from_setting_str(s: &str) -> Result<Self, ShadowError> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" | "false" => Self::Off,
-            "high" | "high_shift" | "highshift" => Self::HighShift,
-            "synthetic" | "synthetic_flat" | "syntheticflat" | "flat" => Self::SyntheticFlat,
-            _ => Self::DeepShift,
+            "off" | "none" | "false" => Ok(Self::Off),
+            "deep" | "deep_shift" | "deepshift" => Ok(Self::DeepShift),
+            "high" | "high_shift" | "highshift" => Ok(Self::HighShift),
+            "synthetic" | "synthetic_flat" | "syntheticflat" | "flat" => Ok(Self::SyntheticFlat),
+            other => Err(ShadowError::MediaSanitizationRejected(format!(
+                "unrecognized voice anonymizer profile '{other}'"
+            ))),
         }
+    }
+
+    pub fn resolve_checked(
+        override_str: Option<&str>,
+        default_setting: &str,
+    ) -> Result<Self, ShadowError> {
+        match override_str.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Self::try_from_setting_str(s),
+            None => Ok(Self::from_setting_str(default_setting)),
+        }
+    }
+
+    pub fn from_setting_str(s: &str) -> Self {
+        Self::try_from_setting_str(s).unwrap_or(Self::DeepShift)
     }
 
     pub fn as_setting_str(self) -> &'static str {
@@ -223,9 +243,9 @@ pub struct SessionVoiceAnonymizer {
 }
 
 impl SessionVoiceAnonymizer {
-    pub fn new(profile: VoiceAnonymizerProfile) -> Self {
-        let mut rng_seed = [0u8; 4];
-        let _ = fill_hybrid_random(&mut rng_seed);
+    pub fn try_new(profile: VoiceAnonymizerProfile) -> Result<Self, ShadowError> {
+        let mut rng_seed = Zeroizing::new([0u8; 4]);
+        fill_hybrid_random(&mut *rng_seed)?;
         let u_pitch = f64::from(rng_seed[0]) / 255.0;
         let u_alpha = f64::from(rng_seed[1]) / 255.0;
 
@@ -234,19 +254,38 @@ impl SessionVoiceAnonymizer {
             VoiceAnonymizerProfile::DeepShift => (0.80 + u_pitch * 0.08, 1.12 + u_alpha * 0.12),
             VoiceAnonymizerProfile::HighShift => (1.14 + u_pitch * 0.10, 0.76 + u_alpha * 0.10),
             VoiceAnonymizerProfile::SyntheticFlat => {
-                // Strong formant anonymization + cadence flattening
                 let dir = if (rng_seed[2] & 1) == 0 { 1.18 } else { 0.80 };
                 (0.95 + u_pitch * 0.10, dir)
             }
         };
 
-        Self {
+        Ok(Self {
             profile,
             pitch_ratio,
             mcadams_alpha,
             pre_emph_prev: 0.0,
             de_emph_prev: 0.0,
-        }
+        })
+    }
+
+    pub fn new(profile: VoiceAnonymizerProfile) -> Self {
+        Self::try_new(profile).unwrap_or(Self {
+            profile,
+            pitch_ratio: match profile {
+                VoiceAnonymizerProfile::Off => 1.0,
+                VoiceAnonymizerProfile::DeepShift => 0.84,
+                VoiceAnonymizerProfile::HighShift => 1.18,
+                VoiceAnonymizerProfile::SyntheticFlat => 1.0,
+            },
+            mcadams_alpha: match profile {
+                VoiceAnonymizerProfile::Off => 1.0,
+                VoiceAnonymizerProfile::DeepShift => 1.18,
+                VoiceAnonymizerProfile::HighShift => 0.80,
+                VoiceAnonymizerProfile::SyntheticFlat => 1.18,
+            },
+            pre_emph_prev: 0.0,
+            de_emph_prev: 0.0,
+        })
     }
 
     pub fn profile(&self) -> VoiceAnonymizerProfile {
@@ -265,29 +304,35 @@ impl SessionVoiceAnonymizer {
 
     /// Process a PCM16 frame through true Levinson-Durbin LPC -> Durand-Kerner McAdams Pole Warping ->
     /// All-Pole Synthesis -> OLA Pitch Perturbation -> Hybrid CSPRNG TPDF Dither!
+    /// Zero-pads short non-empty frames (`1..320` samples) so brief bursts never bypass anonymization!
     pub fn process_frame_checked(&mut self, pcm: &[i16]) -> Result<Vec<i16>, ShadowError> {
-        if matches!(self.profile, VoiceAnonymizerProfile::Off) || pcm.len() < 320 {
+        if matches!(self.profile, VoiceAnonymizerProfile::Off) || pcm.is_empty() {
             return Ok(pcm.to_vec());
         }
+        const FRAME: usize = 320;
+        const HOP: usize = 160;
+        let orig_len = pcm.len();
+        let padded_len = orig_len.max(FRAME);
 
         // 1. Pre-emphasis filter (`x[n] - 0.95 * x[n-1]`) for accurate vocal-tract LPC estimation
-        let mut pre = Vec::with_capacity(pcm.len());
-        for &s in pcm {
+        let mut pre = Vec::with_capacity(padded_len);
+        for &s in pcm
+            .iter()
+            .chain(core::iter::repeat_n(&0i16, padded_len - orig_len))
+        {
             let x = f64::from(s) / 32768.0;
             pre.push(x - 0.95 * self.pre_emph_prev);
             self.pre_emph_prev = x;
         }
 
         // 2. Frame-wise LPC Analysis -> McAdams Pole-Angle Warping -> All-Pole Synthesis (20 ms Hann OLA)
-        const FRAME: usize = 320;
-        const HOP: usize = 160;
         let mut hann = [0.0_f64; FRAME];
         for (i, w) in hann.iter_mut().enumerate() {
             *w = 0.5 * (1.0 - (2.0 * core::f64::consts::PI * (i as f64) / (FRAME as f64)).cos());
         }
 
-        let mut synth_acc = vec![0.0_f64; pcm.len()];
-        let mut norm_acc = vec![0.0_f64; pcm.len()];
+        let mut synth_acc = vec![0.0_f64; padded_len];
+        let mut norm_acc = vec![0.0_f64; padded_len];
         let mut pos = 0usize;
 
         while pos + FRAME <= pre.len() {
@@ -348,16 +393,16 @@ impl SessionVoiceAnonymizer {
         }
 
         // 3. De-emphasis (`y[n] = x[n] + 0.95 * y[n-1]`) + streaming hybrid CSPRNG TPDF dither
-        let mut seed = [0u8; 32];
-        fill_hybrid_random(&mut seed)?;
+        let mut seed = Zeroizing::new([0u8; 32]);
+        fill_hybrid_random(&mut *seed)?;
         let mut xof = blake3::Hasher::new_keyed(&seed)
             .update(b"SHADOW-MCADAMS-DITHER-V2")
             .finalize_xof();
-        let mut d_buf = [0u8; 1024];
+        let mut d_buf = Zeroizing::new([0u8; 1024]);
         let mut d_pos = d_buf.len();
 
-        let mut out = Vec::with_capacity(pcm.len());
-        for i in 0..pcm.len() {
+        let mut out = Vec::with_capacity(orig_len);
+        for i in 0..orig_len {
             let base = if norm_acc[i] > 1e-4 {
                 synth_acc[i] / norm_acc[i]
             } else {
@@ -366,7 +411,7 @@ impl SessionVoiceAnonymizer {
             let de = (base + 0.95 * self.de_emph_prev).tanh();
             self.de_emph_prev = de * 0.98;
             if d_pos + 2 > d_buf.len() {
-                xof.fill(&mut d_buf);
+                xof.fill(&mut *d_buf);
                 d_pos = 0;
             }
             let r1 = (f64::from(d_buf[d_pos]) / 255.0) - 0.5;
@@ -375,6 +420,9 @@ impl SessionVoiceAnonymizer {
             let sample = (de * 32767.0 + (r1 + r2) * 14.0).round();
             out.push(sample.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
         }
+        pre.zeroize();
+        synth_acc.zeroize();
+        norm_acc.zeroize();
         Ok(out)
     }
 
@@ -548,8 +596,13 @@ pub fn prepare_voice_note_with_codec(
     anonymizer: VoiceAnonymizerProfile,
     codec: crate::codec2_voice::VoiceCodecMode,
 ) -> Result<PreparedVoiceNote, ShadowError> {
-    let enf_clean = crate::enf_scrubber::scrub_forensic_audio_pcm16_checked(pcm_16khz)?;
-    let (processed, encoded_bytes, mime, fname) = match codec {
+    if pcm_16khz.is_empty() || pcm_16khz.len() > MAX_VOICE_NOTE_SAMPLES {
+        return Err(ShadowError::MediaSanitizationRejected(
+            "voice note must be between 1 sample and 10 minutes @ 16 kHz".into(),
+        ));
+    }
+    let mut enf_clean = crate::enf_scrubber::scrub_forensic_audio_pcm16_checked(pcm_16khz)?;
+    let (mut processed, encoded_bytes, mime, fname) = match codec {
         crate::codec2_voice::VoiceCodecMode::Codec2_700C
         | crate::codec2_voice::VoiceCodecMode::Codec2_1200 => {
             // Parametric Codec2 synthesis inherently strips waveform/glottal biometrics + applies pitch/LAR warp!
@@ -557,10 +610,13 @@ pub fn prepare_voice_note_with_codec(
             (enf_clean, shc2, "audio/shadow-codec2", "voice.shc2")
         }
         crate::codec2_voice::VoiceCodecMode::AdpcmCbr => {
-            let mut sess = SessionVoiceAnonymizer::new(anonymizer);
-            let warped = sess.process_frame_checked(&enf_clean)?;
+            let mut sess = SessionVoiceAnonymizer::try_new(anonymizer)?;
+            let mut warped = sess.process_frame_checked(&enf_clean)?;
+            enf_clean.zeroize();
             let post = if anonymizer != VoiceAnonymizerProfile::Off {
-                crate::enf_scrubber::scrub_forensic_audio_pcm16_checked(&warped)?
+                let cleaned = crate::enf_scrubber::scrub_forensic_audio_pcm16_checked(&warped)?;
+                warped.zeroize();
+                cleaned
             } else {
                 warped
             };
@@ -570,6 +626,7 @@ pub fn prepare_voice_note_with_codec(
     };
     let waveform_peaks_64 = extract_waveform_peaks_64(&processed);
     let duration_ms = ((processed.len() as u64 * 1000) / u64::from(VOICE_SAMPLE_RATE_HZ)) as u32;
+    processed.zeroize();
 
     let (manifest, chunks) = prepare_presanitized_attachment_uniform_4096(
         &encoded_bytes,

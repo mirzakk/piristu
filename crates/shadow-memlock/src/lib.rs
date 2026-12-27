@@ -127,14 +127,10 @@ fn lock_single_page(page_addr: usize, ps: usize) -> bool {
     {
         let ptr = page_addr as *mut libc::c_void;
         // SAFETY: `page_addr..page_addr+ps` is a live OS memory page backing an active slice.
-        let locked = unsafe { libc::mlock(ptr as *const libc::c_void, ps) } == 0;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            // SAFETY: Page-aligned MADV_DONTDUMP & MADV_WIPEONFORK exclude secrets from dumps/forks.
-            let _ = unsafe { libc::madvise(ptr, ps, libc::MADV_DONTDUMP) };
-            let _ = unsafe { libc::madvise(ptr, ps, libc::MADV_WIPEONFORK) };
-        }
-        locked
+        // Do NOT apply `MADV_WIPEONFORK` or `MADV_DONTDUMP` on shared heap allocator pages
+        // (doing so zeroes unrelated heap allocator metadata on `fork()` -> SIGSEGV); those
+        // advisories are restricted strictly to dedicated private `GuardPagedMmap` pages!
+        unsafe { libc::mlock(ptr as *const libc::c_void, ps) == 0 }
     }
     #[cfg(windows)]
     {

@@ -100,34 +100,105 @@ async fn main() {
         build_obfuscator_for_mode(mode, key)
     });
 
-    let engine = MixNodeEngine::new(node_id.clone(), Arc::clone(&identity), mean_delay_ms);
+    let replay_db_path = std::env::var("SHADOW_MIXNODE_REPLAY_DB")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let engine = match MixNodeEngine::new_with_persistence(
+        node_id.clone(),
+        Arc::clone(&identity),
+        mean_delay_ms,
+        replay_db_path,
+    ) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("shadow-mixnode fatal replay db init: {e}");
+            std::process::exit(1);
+        }
+    };
 
     // Register downstream peers (`kind|addr|pub_b64,...` where kind is `mix`, `box`, or `delegate`)
     if let Ok(peers_env) = std::env::var("SHADOW_MIXNODE_PEERS") {
         for entry in peers_env.split(',').filter(|s| !s.trim().is_empty()) {
-            let parts: Vec<&str> = entry.split('|').collect();
+            let parts: Vec<&str> = entry.split('|').map(str::trim).collect();
             let (kind, addr, b64) = match parts.as_slice() {
-                [k, a, p] => (*k, *a, *p),
-                [a, p] => ("mix", *a, *p),
-                _ => continue,
+                [k, a, p] if !a.is_empty() && !p.is_empty() => (*k, *a, *p),
+                [a, p] if !a.is_empty() && !p.is_empty() => ("mix", *a, *p),
+                _ => {
+                    eprintln!("shadow-mixnode warn ignoring malformed SHADOW_MIXNODE_PEERS entry");
+                    continue;
+                }
             };
-            if let Ok(peer_pub) = PqNoisePublicIdentity::from_b64(b64) {
-                let domain = match kind {
-                    "box" => "SHADOW-BOX-DPI-KEY-V2",
-                    "delegate" => "SHADOW-DELEGATE-DPI-KEY-V2",
-                    _ => "SHADOW-MIXNODE-DPI-KEY-V2",
-                };
-                engine
-                    .register_peer(MixPeerEndpoint::new(
-                        addr.trim().to_string(),
-                        peer_pub,
-                        dpi_mode,
-                        domain,
-                    ))
-                    .await;
+            match PqNoisePublicIdentity::from_b64(b64) {
+                Ok(peer_pub) => {
+                    let domain = match kind {
+                        "box" => "SHADOW-BOX-DPI-KEY-V2",
+                        "delegate" => "SHADOW-DELEGATE-DPI-KEY-V2",
+                        "mix" => "SHADOW-MIXNODE-DPI-KEY-V2",
+                        other => {
+                            eprintln!(
+                                "shadow-mixnode warn unknown peer kind '{other}', defaulting to mix"
+                            );
+                            "SHADOW-MIXNODE-DPI-KEY-V2"
+                        }
+                    };
+                    engine
+                        .register_peer(MixPeerEndpoint::new(
+                            addr.to_string(),
+                            peer_pub,
+                            dpi_mode,
+                            domain,
+                        ))
+                        .await;
+                }
+                Err(e) => {
+                    eprintln!("shadow-mixnode warn invalid peer pubkey for '{addr}': {e}");
+                }
             }
         }
     }
+
+    // Register exit `shadow-box` peers (`addr|pub_b64,...`) from `SHADOW_MIXNODE_BOX_PEERS`
+    if let Ok(box_peers_env) = std::env::var("SHADOW_MIXNODE_BOX_PEERS") {
+        for entry in box_peers_env.split(',').filter(|s| !s.trim().is_empty()) {
+            let Some((raw_addr, raw_b64)) = entry.split_once('|') else {
+                eprintln!(
+                    "shadow-mixnode warn SHADOW_MIXNODE_BOX_PEERS entry missing '|pub_b64' pinning"
+                );
+                continue;
+            };
+            let addr = raw_addr.trim();
+            let b64 = raw_b64.trim();
+            if addr.is_empty() || b64.is_empty() {
+                continue;
+            }
+            match PqNoisePublicIdentity::from_b64(b64) {
+                Ok(peer_pub) => {
+                    engine
+                        .register_peer(MixPeerEndpoint::new(
+                            addr.to_string(),
+                            peer_pub,
+                            dpi_mode,
+                            "SHADOW-BOX-DPI-KEY-V2",
+                        ))
+                        .await;
+                }
+                Err(e) => {
+                    eprintln!("shadow-mixnode warn invalid box peer pubkey for '{addr}': {e}");
+                }
+            }
+        }
+    }
+
+    // Periodic encrypted replay-cache flush to disk across restarts
+    let flush_engine = Arc::clone(&engine);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let _ = flush_engine.flush_replay_cache().await;
+        }
+    });
 
     // Optional signed ConsensusDirectory file to serve on `FetchDirectory` RPCs (`MIS-02`)
     if let Ok(dir_path) = std::env::var("SHADOW_MIXNODE_DIRECTORY_PATH")
@@ -153,6 +224,7 @@ async fn main() {
                 );
                 wait_shutdown_signal().await;
                 handle.abort();
+                let _ = engine.flush_replay_cache().await;
             }
             Err(e) => {
                 eprintln!("shadow-mixnode fatal bind error: {e}");

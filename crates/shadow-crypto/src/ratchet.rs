@@ -730,10 +730,12 @@ impl TripleRatchetState {
                 "unsupported ratchet header protocol version",
             ));
         }
-
-        if header.spqr_epoch < self.min_accepted_spqr_epoch {
+        if header.dh_public == self.dh_self_public {
+            return Err(ShadowError::Crypto("rejected self-reflected DH public key"));
+        }
+        if header.dh_spqr_epoch > header.spqr_epoch {
             return Err(ShadowError::Crypto(
-                "rejected rolled-back SPQR epoch below monotonic floor",
+                "rejected inconsistent dh_spqr_epoch > spqr_epoch",
             ));
         }
 
@@ -750,6 +752,8 @@ impl TripleRatchetState {
         ]
         .concat();
 
+        // Allow already-buffered out-of-order skipped keys to decrypt against retained
+        // `spqr_epoch_keys` before enforcing the fresh-chain `min_accepted_spqr_epoch` floor.
         if let Some(mk_dr) = self
             .skipped_keys
             .remove(&(header.dh_public, header.msg_num))
@@ -765,9 +769,29 @@ impl TripleRatchetState {
             return Ok(pt);
         }
 
+        if header.spqr_epoch < self.min_accepted_spqr_epoch {
+            return Err(ShadowError::Crypto(
+                "rejected rolled-back SPQR epoch below monotonic floor",
+            ));
+        }
+
         if used_skipped_hk {
             return Err(ShadowError::Crypto(
                 "replayed or expired packet from previous DH epoch rejected",
+            ));
+        }
+
+        if !used_next_hk
+            && self.dh_remote_public.is_some()
+            && self.dh_remote_public != Some(header.dh_public)
+        {
+            return Err(ShadowError::Crypto(
+                "unexpected DH public key under current receive header key",
+            ));
+        }
+        if used_next_hk && self.dh_remote_public == Some(header.dh_public) {
+            return Err(ShadowError::Crypto(
+                "next header key presented without advancing DH public key",
             ));
         }
 
@@ -776,7 +800,13 @@ impl TripleRatchetState {
             || self.recv_chain_key.is_none();
 
         if need_dh_ratchet {
-            self.skip_message_keys(header.prev_chain_len)?;
+            if self.recv_chain_key.is_some() {
+                self.skip_message_keys(header.prev_chain_len)?;
+            } else if header.prev_chain_len != 0 {
+                return Err(ShadowError::Crypto(
+                    "non-zero prev_chain_len before initial receive chain",
+                ));
+            }
             self.observe_peer_spqr_ack(header.spqr_ack_epoch);
             self.dh_ratchet(header.dh_public, header.dh_spqr_epoch)?;
         }
@@ -843,6 +873,8 @@ impl TripleRatchetState {
                 while self.skipped_keys.len() >= MAX_SKIPPED_KEYS {
                     if let Some(oldest_k) = self.skipped_keys_fifo.pop_front() {
                         self.skipped_keys.remove(&oldest_k);
+                    } else if let Some(fallback_k) = self.skipped_keys.keys().next().copied() {
+                        self.skipped_keys.remove(&fallback_k);
                     } else {
                         break;
                     }
@@ -946,6 +978,7 @@ impl TripleRatchetState {
                 >= chunk
                     .total_chunks
                     .saturating_add(SPQR_ERASURE_PARITY_CHUNKS)
+            || chunk.fragment.is_empty()
             || chunk.fragment.len() > SPQR_CHUNK_BYTES
         {
             return Err(ShadowError::Crypto("malformed SPQR chunk bounds"));
@@ -1009,6 +1042,10 @@ impl TripleRatchetState {
                 }
             }
             SpqrChunkKind::Ciphertext => {
+                // Ignore unsolicited SPQR ciphertexts when we did not initiate a keypair!
+                if self.local_spqr_keypair.is_none() || self.local_spqr_hqc.is_none() {
+                    return Ok(());
+                }
                 if let Some(first) = self.outbound_spqr_chunks.first()
                     && first.kind == SpqrChunkKind::PublicKey
                     && first.epoch <= chunk.epoch
@@ -1091,8 +1128,15 @@ impl TripleRatchetState {
         self.spqr_epoch_keys.insert(self.spqr_epoch, next_key);
 
         while self.spqr_epoch_keys.len() > MAX_RETAINED_SPQR_EPOCHS {
-            if let Some(oldest) = self.spqr_epoch_keys.keys().next().copied() {
+            let evict_candidate = self
+                .spqr_epoch_keys
+                .keys()
+                .copied()
+                .find(|&ep| ep < self.peer_confirmed_spqr_epoch && ep < self.spqr_epoch);
+            if let Some(oldest) = evict_candidate {
                 self.spqr_epoch_keys.remove(&oldest);
+            } else {
+                break;
             }
         }
     }
@@ -1173,14 +1217,18 @@ impl TripleRatchetState {
         for (dh, n, k) in &snap.skipped_keys {
             skipped_keys.insert((*dh, *n), SecretBytes::from_array(*k));
         }
-        let skipped_keys_fifo: VecDeque<([u8; 32], u32)> = if snap.skipped_keys_fifo.is_empty() {
-            snap.skipped_keys
-                .iter()
-                .map(|(dh, n, _)| (*dh, *n))
-                .collect()
-        } else {
-            snap.skipped_keys_fifo.iter().copied().collect()
-        };
+        let mut skipped_keys_fifo: VecDeque<([u8; 32], u32)> = VecDeque::new();
+        let mut seen_fifo = std::collections::BTreeSet::new();
+        for &k in &snap.skipped_keys_fifo {
+            if skipped_keys.contains_key(&k) && seen_fifo.insert(k) {
+                skipped_keys_fifo.push_back(k);
+            }
+        }
+        for &k in skipped_keys.keys() {
+            if seen_fifo.insert(k) {
+                skipped_keys_fifo.push_back(k);
+            }
+        }
         let skipped_header_keys: VecDeque<SecretBytes<32>> = snap
             .skipped_header_keys
             .iter()

@@ -12,6 +12,7 @@ fn rt_and_delegate() -> (
     static ENG: OnceLock<Arc<ObliviousDelegateEngine>> = OnceLock::new();
     let rt = RT.get_or_init(|| {
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
     });

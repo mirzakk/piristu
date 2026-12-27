@@ -4,24 +4,88 @@
 
 use crate::bep44_plane::Bep44MainlinePlane;
 use crate::config::{GlobalNetProfile, PlaneStatusReport, PublicNetConfig};
-use crate::i2p_plane::I2pHiddenPlane;
+use crate::i2p_plane::{DEFAULT_TOR_PROXIED_I2P_RESEEDS, I2pHiddenPlane};
 use crate::nym_plane::NymOrClusterPlane;
 use crate::roaming::{RoamingController, StaggerSchedule};
 use crate::tor_plane::TorNostrDeadDropPlane;
 use crate::veilid_plane::VeilidDhtWssPlane;
+use shadow_aont::NetworkShare;
 use shadow_transport::diversity::MixNodeDescriptor;
 use shadow_transport::loopback_mixnet::MixnetFabric;
 use shadow_transport::multipath::{FivePlaneSplitRouter, PlaneShareTransport};
 use shadow_transport::obfuscation::DpiObfuscationMode;
 use shadow_types::{BlindedEpochId, ShadowError, WireEnvelope};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+const MAX_FANOUT_EPOCHS: usize = 1_024;
+
+#[derive(Debug, Clone, Copy)]
+struct EnabledPlanes {
+    tor: bool,
+    i2p: bool,
+    veilid: bool,
+    bep44: bool,
+    nym: bool,
+}
+
+impl EnabledPlanes {
+    fn for_profile(profile: GlobalNetProfile) -> Self {
+        match profile {
+            GlobalNetProfile::SinglePlaneTorOnly => Self {
+                tor: true,
+                i2p: false,
+                veilid: false,
+                bep44: false,
+                nym: false,
+            },
+            GlobalNetProfile::BalancedDualPlane => Self {
+                tor: true,
+                i2p: false,
+                veilid: false,
+                bep44: true,
+                nym: false,
+            },
+            GlobalNetProfile::MaxParanoiaMultiPlane => Self {
+                tor: true,
+                i2p: true,
+                veilid: true,
+                bep44: true,
+                nym: false,
+            },
+            GlobalNetProfile::CustomShadowCluster => Self {
+                tor: false,
+                i2p: false,
+                veilid: false,
+                bep44: false,
+                nym: true,
+            },
+            GlobalNetProfile::HybridGlobalPlusCluster => Self {
+                tor: true,
+                i2p: true,
+                veilid: true,
+                bep44: true,
+                nym: true,
+            },
+        }
+    }
+
+    fn count(self) -> usize {
+        usize::from(self.tor)
+            + usize::from(self.i2p)
+            + usize::from(self.veilid)
+            + usize::from(self.bep44)
+            + usize::from(self.nym)
+    }
+}
 
 /// Unified Zero-Server Global Multi-Network Fabric usable directly as `Arc<dyn MixnetFabric>`!
 pub struct GlobalZeroServerFabric {
     config: PublicNetConfig,
+    enabled: EnabledPlanes,
     roaming: Arc<RoamingController>,
+    watchers_spawned: AtomicBool,
     stagger: StaggerSchedule,
     tor_plane: Arc<TorNostrDeadDropPlane>,
     i2p_plane: Arc<I2pHiddenPlane>,
@@ -48,8 +112,9 @@ impl core::fmt::Debug for GlobalZeroServerFabric {
 }
 
 impl GlobalZeroServerFabric {
-    /// Construct a new `GlobalZeroServerFabric` wired to ALL 5 orthogonal public planes!
+    /// Construct a new `GlobalZeroServerFabric` wired strictly to the planes enabled by `config.profile`!
     pub fn new(config: PublicNetConfig) -> Result<Arc<Self>, ShadowError> {
+        let enabled = EnabledPlanes::for_profile(config.profile);
         let roaming = Arc::new(RoamingController::new());
         let stagger = if config.local_simulation_only {
             StaggerSchedule::immediate_for_test()
@@ -84,50 +149,81 @@ impl GlobalZeroServerFabric {
         ));
 
         let mut router = FivePlaneSplitRouter::new()?;
-        router.register_plane_transport(Arc::clone(&tor_plane) as Arc<dyn PlaneShareTransport>);
-        router.register_plane_transport(Arc::clone(&i2p_plane) as Arc<dyn PlaneShareTransport>);
-        router.register_plane_transport(Arc::clone(&veilid_plane) as Arc<dyn PlaneShareTransport>);
-        router.register_plane_transport(Arc::clone(&bep44_plane) as Arc<dyn PlaneShareTransport>);
-        router.register_plane_transport(Arc::clone(&nym_plane) as Arc<dyn PlaneShareTransport>);
-
-        let route_descriptors = vec![
-            MixNodeDescriptor {
+        let mut route_descriptors = Vec::new();
+        if enabled.tor {
+            router.register_plane_transport(Arc::clone(&tor_plane) as Arc<dyn PlaneShareTransport>);
+            route_descriptors.push(MixNodeDescriptor {
                 node_id: "plane1-tor-arti".into(),
                 asn: 0,
                 hosting_org: "Tor Global Volunteer Network".into(),
                 jurisdiction_iso2: "GL".into(),
                 supports_pq_tls: true,
                 supports_pq_sphinx: true,
-            },
-            MixNodeDescriptor {
+            });
+        } else {
+            tor_plane.set_disabled();
+        }
+        if enabled.i2p {
+            router.register_plane_transport(Arc::clone(&i2p_plane) as Arc<dyn PlaneShareTransport>);
+            route_descriptors.push(MixNodeDescriptor {
                 node_id: "plane2-i2p-emissary".into(),
                 asn: 0,
                 hosting_org: "I2P Hidden NTCP2 Elligator2".into(),
                 jurisdiction_iso2: "GL".into(),
                 supports_pq_tls: true,
                 supports_pq_sphinx: true,
-            },
-            MixNodeDescriptor {
+            });
+        } else {
+            i2p_plane.set_disabled();
+        }
+        if enabled.veilid {
+            router.register_plane_transport(
+                Arc::clone(&veilid_plane) as Arc<dyn PlaneShareTransport>
+            );
+            route_descriptors.push(MixNodeDescriptor {
                 node_id: "plane3-veilid-wss".into(),
                 asn: 0,
                 hosting_org: "Veilid Safety-Route DHT".into(),
                 jurisdiction_iso2: "GL".into(),
                 supports_pq_tls: true,
                 supports_pq_sphinx: true,
-            },
-            MixNodeDescriptor {
+            });
+        } else {
+            veilid_plane.set_disabled();
+        }
+        if enabled.bep44 {
+            router
+                .register_plane_transport(Arc::clone(&bep44_plane) as Arc<dyn PlaneShareTransport>);
+            route_descriptors.push(MixNodeDescriptor {
                 node_id: "plane4-bep44-dht".into(),
                 asn: 0,
                 hosting_org: "BitTorrent Mainline BEP-44".into(),
                 jurisdiction_iso2: "GL".into(),
                 supports_pq_tls: true,
                 supports_pq_sphinx: true,
-            },
-        ];
+            });
+        } else {
+            bep44_plane.set_disabled();
+        }
+        if enabled.nym {
+            router.register_plane_transport(Arc::clone(&nym_plane) as Arc<dyn PlaneShareTransport>);
+            route_descriptors.push(MixNodeDescriptor {
+                node_id: "plane5-nym-cluster".into(),
+                asn: 0,
+                hosting_org: "Nym Mainnet / Shadow Cluster".into(),
+                jurisdiction_iso2: "GL".into(),
+                supports_pq_tls: true,
+                supports_pq_sphinx: true,
+            });
+        } else {
+            nym_plane.set_disabled();
+        }
 
         Ok(Arc::new(Self {
             config,
+            enabled,
             roaming,
+            watchers_spawned: AtomicBool::new(false),
             stagger,
             tor_plane,
             i2p_plane,
@@ -143,51 +239,125 @@ impl GlobalZeroServerFabric {
         }))
     }
 
-    /// Spawn staggered multi-network activation tasks (`8..=45s` randomized jitter between planes!)
-    /// and wire every plane to `RoamingController`!
+    /// Spawn staggered multi-network activation tasks (`8..=45s` randomized jitter between enabled
+    /// planes!) and wire every enabled plane to `RoamingController` (exactly once)!
     pub fn spawn_staggered_bootstrap(self: &Arc<Self>) {
-        self.tor_plane.spawn_roaming_watcher(&self.roaming);
-        self.i2p_plane.spawn_roaming_watcher(&self.roaming);
-        self.veilid_plane.spawn_roaming_watcher(&self.roaming);
-        self.bep44_plane.spawn_roaming_watcher(&self.roaming);
+        if self.watchers_spawned.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.enabled.tor {
+            self.tor_plane.spawn_roaming_watcher(&self.roaming);
+        }
+        if self.enabled.i2p {
+            self.i2p_plane.spawn_roaming_watcher(&self.roaming);
+        }
+        if self.enabled.veilid {
+            self.veilid_plane.spawn_roaming_watcher(&self.roaming);
+        }
+        if self.enabled.bep44 {
+            self.bep44_plane.spawn_roaming_watcher(&self.roaming);
+        }
+        if self.enabled.nym {
+            self.nym_plane.spawn_roaming_watcher(&self.roaming);
+        }
 
         let d0 = self.stagger.plane_delays[0];
+        let d1 = self.stagger.plane_delays[1];
         let d2 = self.stagger.plane_delays[2];
         let d3 = self.stagger.plane_delays[3];
 
-        let tor = Arc::clone(&self.tor_plane);
-        tokio::spawn(async move {
-            if !d0.is_zero() {
-                tokio::time::sleep(d0).await;
-            }
-            let _ = tor.bootstrap_embedded_tor().await;
-        });
+        if self.enabled.tor {
+            let tor = Arc::clone(&self.tor_plane);
+            tokio::spawn(async move {
+                if !d0.is_zero() {
+                    tokio::time::sleep(d0).await;
+                }
+                let _ = tor.bootstrap_embedded_tor().await;
+            });
+        }
 
-        let veilid = Arc::clone(&self.veilid_plane);
-        tokio::spawn(async move {
-            if !d2.is_zero() {
-                tokio::time::sleep(d2).await;
-            }
-            let _ = veilid.probe_wss_bootstrap().await;
-        });
+        if self.enabled.i2p {
+            let i2p = Arc::clone(&self.i2p_plane);
+            let tor = Arc::clone(&self.tor_plane);
+            let local_sim = self.config.local_simulation_only;
+            tokio::spawn(async move {
+                if !d1.is_zero() {
+                    tokio::time::sleep(d1).await;
+                }
+                if local_sim {
+                    i2p.mark_reseeded_and_ready(Vec::new());
+                    return;
+                }
+                #[cfg(feature = "embedded-tor")]
+                {
+                    // Wait briefly for Tor plane readiness before Tor-proxied .su3 reseed fetch
+                    for _ in 0..30 {
+                        if tor.is_ready() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    if tor.is_ready() {
+                        for host in DEFAULT_TOR_PROXIED_I2P_RESEEDS {
+                            if let Ok(su3) = i2p
+                                .fetch_su3_reseed_via_tor(&tor, host, "/i2pseeds.su3")
+                                .await
+                            {
+                                i2p.mark_reseeded_and_ready(vec![su3]);
+                                break;
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "embedded-tor"))]
+                {
+                    let _ = (&tor, DEFAULT_TOR_PROXIED_I2P_RESEEDS);
+                }
+            });
+        }
 
-        let bep44 = Arc::clone(&self.bep44_plane);
-        tokio::spawn(async move {
-            if !d3.is_zero() {
-                tokio::time::sleep(d3).await;
-            }
-            let _ = bep44.start_live_mainline_dht();
-        });
+        if self.enabled.veilid {
+            let veilid = Arc::clone(&self.veilid_plane);
+            tokio::spawn(async move {
+                if !d2.is_zero() {
+                    tokio::time::sleep(d2).await;
+                }
+                let _ = veilid.probe_wss_bootstrap().await;
+            });
+        }
+
+        if self.enabled.bep44 {
+            let bep44 = Arc::clone(&self.bep44_plane);
+            tokio::spawn(async move {
+                if !d3.is_zero() {
+                    tokio::time::sleep(d3).await;
+                }
+                let _ = bep44.start_live_mainline_dht();
+            });
+        }
     }
 
-    /// Trigger instant circuit & socket purge across ALL 5 planes (called on Wi-Fi ↔ 4G/5G roaming!).
+    /// Trigger instant circuit & socket purge across all enabled planes (called on Wi-Fi ↔ 4G/5G roaming!).
+    /// Avoids double-purging when `spawn_staggered_bootstrap` watchers are already subscribed.
     pub fn notify_network_roaming_change(&self) -> u64 {
         let ep = self.roaming.purge_all_circuits_and_sockets();
-        self.tor_plane.on_roaming_purge();
-        self.i2p_plane.on_roaming_purge();
-        self.veilid_plane.on_roaming_purge();
-        self.bep44_plane.on_roaming_purge();
-        self.nym_plane.on_roaming_purge();
+        if !self.watchers_spawned.load(Ordering::Acquire) {
+            if self.enabled.tor {
+                self.tor_plane.on_roaming_purge();
+            }
+            if self.enabled.i2p {
+                self.i2p_plane.on_roaming_purge();
+            }
+            if self.enabled.veilid {
+                self.veilid_plane.on_roaming_purge();
+            }
+            if self.enabled.bep44 {
+                self.bep44_plane.on_roaming_purge();
+            }
+            if self.enabled.nym {
+                self.nym_plane.on_roaming_purge();
+            }
+        }
         ep
     }
 
@@ -225,8 +395,33 @@ impl MixnetFabric for GlobalZeroServerFabric {
         envelope: WireEnvelope,
         is_real: bool,
     ) -> Result<(), ShadowError> {
-        let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = r.dispatch_split_3_of_5(epoch_id, &envelope)?;
+        if self.enabled.count() >= 3 {
+            let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = r.dispatch_split_3_of_5(epoch_id, &envelope)?;
+        } else {
+            // Single- or dual-plane profile: replicate whole encrypted cell directly across enabled planes
+            let share = NetworkShare {
+                plane_blinded_tag: epoch_id.0,
+                share_x: 1,
+                threshold_k: 1,
+                y_bytes: envelope.as_bytes().to_vec(),
+            };
+            let mut sent = 0usize;
+            if self.enabled.tor && self.tor_plane.send_share(epoch_id, share.clone()).is_ok() {
+                sent += 1;
+            }
+            if self.enabled.bep44 && self.bep44_plane.send_share(epoch_id, share.clone()).is_ok() {
+                sent += 1;
+            }
+            if self.enabled.nym && self.nym_plane.send_share(epoch_id, share).is_ok() {
+                sent += 1;
+            }
+            if sent == 0 {
+                return Err(ShadowError::Transport(
+                    "no enabled public transport plane accepted envelope".into(),
+                ));
+            }
+        }
         if is_real {
             self.real_emitted.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -242,6 +437,12 @@ impl MixnetFabric for GlobalZeroServerFabric {
     ) -> Result<(), ShadowError> {
         {
             let mut fm = self.fanout_mirror.lock().unwrap_or_else(|e| e.into_inner());
+            if fm.len() >= MAX_FANOUT_EPOCHS
+                && !fm.contains_key(&epoch_id)
+                && let Some(evict_k) = fm.keys().next().copied()
+            {
+                fm.remove(&evict_k);
+            }
             let q = fm.entry(epoch_id).or_default();
             if q.len() >= 128 {
                 q.pop_front();
@@ -252,8 +453,33 @@ impl MixnetFabric for GlobalZeroServerFabric {
     }
 
     fn fetch_once(&self, epoch_id: &BlindedEpochId) -> Option<WireEnvelope> {
-        let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
-        r.receive_reconstructed(epoch_id).ok().flatten()
+        if self.enabled.count() >= 3 {
+            let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+            return r.receive_reconstructed(epoch_id).ok().flatten();
+        }
+        let candidates = [(
+            self.enabled.tor,
+            &self.tor_plane as &Arc<TorNostrDeadDropPlane>,
+        )];
+        if candidates[0].0
+            && let Ok(Some(sh)) = self.tor_plane.poll_share(epoch_id)
+            && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+        {
+            return Some(env);
+        }
+        if self.enabled.bep44
+            && let Ok(Some(sh)) = self.bep44_plane.poll_share(epoch_id)
+            && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+        {
+            return Some(env);
+        }
+        if self.enabled.nym
+            && let Ok(Some(sh)) = self.nym_plane.poll_share(epoch_id)
+            && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+        {
+            return Some(env);
+        }
+        None
     }
 
     fn read_all_fanout(&self, epoch_id: &BlindedEpochId) -> Vec<WireEnvelope> {
@@ -399,11 +625,27 @@ mod tests {
 
         // 5. Full 5-plane GlobalZeroServerFabric AONT (3-of-5) split -> Tor + I2P + Veilid + BEP-44 + Nym -> Reconstruct!
         let cfg = PublicNetConfig {
+            profile: GlobalNetProfile::HybridGlobalPlusCluster,
             local_simulation_only: true,
             ..Default::default()
         };
         let fabric = GlobalZeroServerFabric::new(cfg).unwrap();
         assert_eq!(fabric.active_planes(), 5);
+        // Verify profile-aware plane counts (MaxParanoia = 4, Balanced = 2, SingleTor = 1)
+        let f4 = GlobalZeroServerFabric::new(PublicNetConfig {
+            profile: GlobalNetProfile::MaxParanoiaMultiPlane,
+            local_simulation_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(f4.active_planes(), 4);
+        let f1 = GlobalZeroServerFabric::new(PublicNetConfig {
+            profile: GlobalNetProfile::SinglePlaneTorOnly,
+            local_simulation_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(f1.active_planes(), 1);
         // Honest telemetry: local simulation mode must report 0 real network hops.
         assert_eq!(fabric.real_mixnet_hops(), 0);
         assert_eq!(

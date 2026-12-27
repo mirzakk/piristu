@@ -76,15 +76,15 @@ impl ControlPiggybacker {
         conv_id: ConversationId,
         primary: MessageBody,
     ) -> MessageBody {
+        let Some(flat) = primary.to_flat() else {
+            return primary;
+        };
         let Some(entry) = self.pending.remove(&conv_id) else {
             return primary;
         };
         if entry.delivered.is_empty() && entry.read.is_empty() && !entry.is_typing {
             return primary;
         }
-        let Some(flat) = primary.to_flat() else {
-            return primary;
-        };
         MessageBody::BundledWithControl {
             primary: Box::new(flat),
             delivered_up_to: entry.delivered,

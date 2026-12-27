@@ -55,8 +55,9 @@ enum BackupRecord {
 
 /// Helper serializing a `LocalMessengerStore` WITHOUT any single-use `OtpPadPool`s (`OTP-01`!).
 fn serialize_store_without_otp(store: &LocalMessengerStore) -> Result<Vec<u8>, ShadowError> {
-    let raw =
-        postcard::to_allocvec(store).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+    let raw = Zeroizing::new(
+        postcard::to_allocvec(store).map_err(|e| ShadowError::Serialization(e.to_string()))?,
+    );
     let mut scrubbed: LocalMessengerStore =
         postcard::from_bytes(&raw).map_err(|e| ShadowError::Serialization(e.to_string()))?;
     for bundle in scrubbed.contact_sessions.values_mut() {
@@ -66,6 +67,10 @@ fn serialize_store_without_otp(store: &LocalMessengerStore) -> Result<Vec<u8>, S
     }
     postcard::to_allocvec(&BackupRecord::Store(Box::new(scrubbed)))
         .map_err(|e| ShadowError::Serialization(e.to_string()))
+}
+
+fn is_valid_backup_blob_key(key: &[u8]) -> bool {
+    key.starts_with(b"blob:") && key.len() == 37
 }
 
 struct FixedFrameEncryptWriter<'a, W: Write> {
@@ -241,7 +246,7 @@ impl<'a, R: Read> FixedFrameDecryptReader<'a, R> {
             return Ok(None);
         }
         let rec_len = u32::from_be_bytes(len_buf) as usize;
-        if rec_len == 0 || rec_len > 32 * 1024 * 1024 {
+        if rec_len == 0 || rec_len > 64 * 1024 * 1024 + 4096 {
             return Err(ShadowError::VaultAuthFailed);
         }
         let mut raw = Zeroizing::new(vec![0u8; rec_len]);
@@ -251,6 +256,15 @@ impl<'a, R: Read> FixedFrameDecryptReader<'a, R> {
         let rec: BackupRecord =
             postcard::from_bytes(&raw).map_err(|_| ShadowError::VaultAuthFailed)?;
         Ok(Some(rec))
+    }
+    fn ensure_no_trailing_data(&mut self) -> Result<(), ShadowError> {
+        if self.pos < self.buf.len() {
+            return Err(ShadowError::VaultAuthFailed);
+        }
+        if self.refill()? {
+            return Err(ShadowError::VaultAuthFailed);
+        }
+        Ok(())
     }
 }
 
@@ -344,6 +358,9 @@ impl AirGappedBackup {
                         store_opt = Some(*s);
                     }
                     BackupRecord::Blob { key, data } => {
+                        if !is_valid_backup_blob_key(&key) {
+                            return Err(ShadowError::VaultAuthFailed);
+                        }
                         let mut staged_key =
                             Vec::with_capacity(STAGED_BLOB_PREFIX.len() + key.len());
                         staged_key.extend_from_slice(STAGED_BLOB_PREFIX);
@@ -355,6 +372,7 @@ impl AirGappedBackup {
                         if staged_keys.len() != total_blobs as usize {
                             return Err(ShadowError::VaultAuthFailed);
                         }
+                        dec.ensure_no_trailing_data()?;
                         saw_eof = true;
                         break;
                     }
@@ -377,15 +395,28 @@ impl AirGappedBackup {
         }
 
         // Verified 100%! Promote staged blobs atomically into `blob:*` and remove temporary streams.
+        // Clean up any remaining `import_tmp:` keys even if a write fails mid-promotion!
         let blob_count = staged_keys.len();
-        for orig_key in staged_keys {
+        let mut promote_err: Option<ShadowError> = None;
+        for orig_key in &staged_keys {
             let mut staged_key = Vec::with_capacity(STAGED_BLOB_PREFIX.len() + orig_key.len());
             staged_key.extend_from_slice(STAGED_BLOB_PREFIX);
-            staged_key.extend_from_slice(&orig_key);
-            if let Some(data) = handle.read_stream_bytes(pool, &staged_key)? {
-                handle.write_stream_bytes(pool, &orig_key, &data)?;
+            staged_key.extend_from_slice(orig_key);
+            if promote_err.is_none() {
+                match handle.read_stream_bytes(pool, &staged_key) {
+                    Ok(Some(data)) => {
+                        if let Err(e) = handle.write_stream_bytes(pool, orig_key, &data) {
+                            promote_err = Some(e);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => promote_err = Some(e),
+                }
             }
             let _ = handle.shred_stream(pool, &staged_key);
+        }
+        if let Some(err) = promote_err {
+            return Err(err);
         }
 
         let store = store_opt.ok_or(ShadowError::VaultAuthFailed)?;
@@ -414,11 +445,17 @@ impl AirGappedBackup {
                     }
                     store_opt = Some(*s);
                 }
-                BackupRecord::Blob { key, data } => blobs.push((key, data)),
+                BackupRecord::Blob { key, data } => {
+                    if !is_valid_backup_blob_key(&key) {
+                        return Err(ShadowError::VaultAuthFailed);
+                    }
+                    blobs.push((key, data));
+                }
                 BackupRecord::EndOfArchive { total_blobs } => {
                     if blobs.len() != total_blobs as usize {
                         return Err(ShadowError::VaultAuthFailed);
                     }
+                    dec.ensure_no_trailing_data()?;
                     saw_eof = true;
                     break;
                 }
@@ -504,11 +541,11 @@ fn derive_backup_key(
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(32))
         .map_err(|_| ShadowError::Crypto("invalid backup Argon2id params"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     argon
-        .hash_password_into(passphrase, salt, &mut out)
+        .hash_password_into(passphrase, salt, &mut *out)
         .map_err(|_| ShadowError::Crypto("backup Argon2id failed"))?;
-    Ok(SecretBytes::from_array(out))
+    Ok(SecretBytes::from_array(*out))
 }
 
 #[cfg(test)]

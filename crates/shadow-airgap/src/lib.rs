@@ -103,10 +103,10 @@ fn default_clock_skew_secs() -> u64 {
 }
 
 impl AirGapTransferBundle {
-    /// Validate offline/carrier RTC clock-skew tolerance window (`MIS-23`).
+    /// Validate offline/carrier RTC clock-skew tolerance window (fails closed on missing/zero timestamps).
     pub fn validate_clock_skew(offline_unix: u64, carrier_unix: u64, max_skew_secs: u64) -> bool {
         if offline_unix == 0 || carrier_unix == 0 {
-            return true;
+            return false;
         }
         offline_unix.abs_diff(carrier_unix) <= max_skew_secs.max(60)
     }
@@ -271,10 +271,15 @@ impl OpticalFountainDroplet {
         uri: &str,
         integrity_key: Option<&SecretBytes<32>>,
     ) -> Result<Self, ShadowError> {
-        let encoded = uri
-            .trim()
+        let trimmed = uri.trim();
+        if trimmed.len() > 6000 {
+            return Err(ShadowError::Serialization(
+                "oversized QR droplet URI".into(),
+            ));
+        }
+        let encoded = trimmed
             .strip_prefix(QR_URI_PREFIX)
-            .or_else(|| uri.trim().strip_prefix(LEGACY_QR_URI_PREFIX))
+            .or_else(|| trimmed.strip_prefix(LEGACY_QR_URI_PREFIX))
             .ok_or_else(|| ShadowError::Serialization("missing shadow-qr:// prefix".into()))?;
         let raw = URL_SAFE_NO_PAD
             .decode(encoded)
@@ -284,6 +289,11 @@ impl OpticalFountainDroplet {
         }
         let droplet: Self =
             postcard::from_bytes(&raw).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        if droplet.protocol_version != PROTOCOL_VERSION_V2 {
+            return Err(ShadowError::Crypto(
+                "unsupported QR droplet protocol_version",
+            ));
+        }
         if !droplet.verify_integrity_keyed(integrity_key) {
             return Err(ShadowError::Crypto("QR droplet MAC verification failed"));
         }
@@ -297,6 +307,7 @@ impl OpticalFountainDroplet {
     pub fn verify_integrity_keyed(&self, integrity_key: Option<&SecretBytes<32>>) -> bool {
         let expected = compute_droplet_mac16(
             integrity_key,
+            self.protocol_version,
             &self.transfer_id,
             self.droplet_seq,
             self.coeff_seed,
@@ -447,6 +458,7 @@ impl OpticalFountainEncoder {
 
         droplet.integrity_mac16 = compute_droplet_mac16(
             self.integrity_key.as_ref(),
+            droplet.protocol_version,
             &droplet.transfer_id,
             droplet.droplet_seq,
             droplet.coeff_seed,
@@ -683,6 +695,7 @@ fn xor_slice_in_place(dst: &mut [u8], src: &[u8]) {
 #[allow(clippy::too_many_arguments)]
 fn compute_droplet_mac16(
     integrity_key: Option<&SecretBytes<32>>,
+    protocol_version: u16,
     transfer_id: &[u8; 16],
     seq: u32,
     coeff_seed: u32,
@@ -696,6 +709,7 @@ fn compute_droplet_mac16(
         None => blake3::Hasher::new_derive_key("SHADOW-OMEGA-AIRGAP-QR-FOUNTAIN-V2"),
     };
     h.update(b"SHADOW-OMEGA-AIRGAP-QR-V2");
+    h.update(&protocol_version.to_be_bytes());
     h.update(transfer_id);
     h.update(&seq.to_be_bytes());
     h.update(&coeff_seed.to_be_bytes());

@@ -226,6 +226,59 @@ pub struct ShadowMessengerService {
     in_progress_attachments: HashMap<AttachmentId, ChunkedAttachmentAssembler>,
 }
 
+impl Drop for ShadowMessengerService {
+    fn drop(&mut self) {
+        for msgs in self.ephemeral_ram_messages.values_mut() {
+            for msg in msgs.iter_mut() {
+                zeroize_chat_message_ram(msg);
+            }
+            msgs.clear();
+        }
+        self.ephemeral_ram_messages.clear();
+        self.ephemeral_ram_blobs.clear();
+        self.in_progress_attachments.clear();
+    }
+}
+
+fn zeroize_chat_message_ram(msg: &mut ChatMessage) {
+    use zeroize::Zeroize;
+    msg.sender_display_tag.zeroize();
+    match &mut msg.body {
+        MessageBody::Text { text, .. } => text.zeroize(),
+        MessageBody::FileAttachment {
+            caption: Some(c), ..
+        } => c.zeroize(),
+        MessageBody::Edit { new_text, .. } => new_text.zeroize(),
+        MessageBody::Poll {
+            question, options, ..
+        } => {
+            question.zeroize();
+            for o in options.iter_mut() {
+                o.zeroize();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_attachment_id_from_body(body: &MessageBody) -> Option<AttachmentId> {
+    match body {
+        MessageBody::FileAttachment { manifest, .. } | MessageBody::VoiceNote { manifest, .. } => {
+            Some(manifest.attachment_id)
+        }
+        MessageBody::BundledWithControl { primary, .. } => match primary.as_ref() {
+            shadow_types::model::FlatMessageBody::FileAttachment { manifest, .. }
+            | shadow_types::model::FlatMessageBody::VoiceNote { manifest, .. } => {
+                Some(manifest.attachment_id)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+const MAX_PENDING_NETWORK_OUTBOX: usize = 256;
+
 fn group_outer_cell_key(
     epoch_secret: &SecretBytes<32>,
     mbox_id: &BlindedEpochId,
@@ -301,13 +354,40 @@ impl ShadowMessengerService {
         panic_creds: Option<&VaultCredentials<'_>>,
         fabric: Arc<dyn MixnetFabric>,
     ) -> Result<Self, ShadowError> {
-        let vault = ForensicVaultSession::initialize_directory_with_hidden(
+        Self::initialize_on_disk_with_hidden_and_lang(
+            vault_dir,
+            config,
+            pool_config,
+            real_creds,
+            duress_creds,
+            hidden_creds,
+            panic_creds,
+            fabric,
+            "tr",
+        )
+    }
+
+    /// Initialize ALL 3 plausible-deniability vault slots localized to `language_code` (`"tr"` | `"en"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_on_disk_with_hidden_and_lang(
+        vault_dir: &Path,
+        config: MaxParanoiaConfig,
+        pool_config: PoolConfig,
+        real_creds: &VaultCredentials<'_>,
+        duress_creds: Option<&VaultCredentials<'_>>,
+        hidden_creds: Option<&VaultCredentials<'_>>,
+        panic_creds: Option<&VaultCredentials<'_>>,
+        fabric: Arc<dyn MixnetFabric>,
+        language_code: &str,
+    ) -> Result<Self, ShadowError> {
+        let vault = ForensicVaultSession::initialize_directory_with_hidden_and_lang(
             vault_dir,
             pool_config,
             real_creds,
             duress_creds,
             hidden_creds,
             panic_creds,
+            language_code,
         )?;
         Self::from_vault(config, vault, fabric)
     }
@@ -360,14 +440,88 @@ impl ShadowMessengerService {
         omega.verified_tuf_version = vault.store.runtime.tuf_last_version;
 
         // VLN-25 FIX: Auto-reconnect persisted live network endpoints (`box_endpoints`, `mixnode_endpoints`,
-        // `delegate_endpoint`) on unlock so restarting/unlocking NEVER silently drops back to loopback!
+        // `delegate_endpoint`) OR persisted Serverless Global Zero-Server Network on unlock so
+        // restarting/unlocking NEVER silently drops back to loopback!
         let mut live_fabric_ref: Option<Arc<LiveNetworkMixnetFabric>> = None;
-        if !fabric.is_live_network()
-            && !vault.store.settings.box_endpoints.is_empty()
-            && let Ok(live) = reconnect_persisted_live_network(&vault.store.settings, &config)
-        {
-            fabric = Arc::clone(&live) as Arc<dyn MixnetFabric>;
-            live_fabric_ref = Some(live);
+        let mut public_net_ref: Option<Arc<GlobalZeroServerFabric>> = None;
+        if !fabric.is_live_network() {
+            if !vault.store.settings.box_endpoints.is_empty()
+                && let Ok(live) = reconnect_persisted_live_network(&vault.store.settings, &config)
+            {
+                fabric = Arc::clone(&live) as Arc<dyn MixnetFabric>;
+                live_fabric_ref = Some(live);
+            } else if vault.store.settings.global_zero_server_enabled {
+                let profile =
+                    GlobalNetProfile::parse_strict(&vault.store.settings.global_net_profile)
+                        .unwrap_or(GlobalNetProfile::MaxParanoiaMultiPlane);
+                let parsed_bridges: Vec<BridgeLineSpec> = vault
+                    .store
+                    .settings
+                    .global_bridge_lines
+                    .iter()
+                    .filter_map(|l| BridgeLineSpec::parse(l).ok())
+                    .collect();
+                let pt_mode = vault
+                    .store
+                    .settings
+                    .global_pluggable_transport
+                    .trim()
+                    .to_ascii_lowercase();
+                let pluggable_transport = match pt_mode.as_str() {
+                    "snowflake" => PluggableTransportConfig::Snowflake {
+                        broker_url: "https://snowflake-broker.torproject.net/".into(),
+                        fronts: vec!["cdn.sstatic.net".into(), "www.phpmyadmin.net".into()],
+                        stun_servers: vec!["stun:stun.l.google.com:19302".into()],
+                    },
+                    "webtunnel" => parsed_bridges
+                        .iter()
+                        .find_map(|b| match &b.transport {
+                            PluggableTransportConfig::WebTunnel { .. } => Some(b.transport.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(PluggableTransportConfig::WebTunnel {
+                            bridge_url: "https://bridges.torproject.org/".into(),
+                            sni: "bridges.torproject.org".into(),
+                            secret_path: "/ws".into(),
+                        }),
+                    "conjure" => PluggableTransportConfig::Conjure {
+                        registration_url: "https://registration.refraction.network/api".into(),
+                        front: "cdn.ampproject.org".into(),
+                    },
+                    "obfs4" => parsed_bridges
+                        .iter()
+                        .find_map(|b| match &b.transport {
+                            PluggableTransportConfig::Obfs4 { .. } => Some(b.transport.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(PluggableTransportConfig::DirectTor),
+                    "reality" | "xtls_reality" | "xtls-reality" => parsed_bridges
+                        .iter()
+                        .find_map(|b| match &b.transport {
+                            PluggableTransportConfig::XtlsReality { .. } => {
+                                Some(b.transport.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(PluggableTransportConfig::DirectTor),
+                    _ => PluggableTransportConfig::DirectTor,
+                };
+                let cfg = PublicNetConfig {
+                    profile,
+                    pluggable_transport,
+                    custom_bridges: parsed_bridges,
+                    nym_gateway_uri: vault.store.settings.global_nym_gateway_uri.clone(),
+                    local_simulation_only: false,
+                    cache_dir: vault
+                        .vault_dir()
+                        .map(|d| d.join("public_net_cache").to_string_lossy().into_owned()),
+                    ..Default::default()
+                };
+                if let Ok(global_fab) = GlobalZeroServerFabric::new(cfg) {
+                    fabric = Arc::clone(&global_fab) as Arc<dyn MixnetFabric>;
+                    public_net_ref = Some(global_fab);
+                }
+            }
         }
 
         let applied_sync_seqs: HashMap<[u8; 16], u64> = vault
@@ -389,7 +543,7 @@ impl ShadowMessengerService {
             vault,
             fabric,
             live_fabric_ref,
-            public_net_ref: None,
+            public_net_ref,
             shaper,
             piggybacker: ControlPiggybacker::default(),
             cdr: StrictCdrGuard::default(),
@@ -791,8 +945,13 @@ impl ShadowMessengerService {
             .get_mut(&conv_id)
             .ok_or_else(|| ShadowError::NotFound("conversation".into()))?;
         conv.ephemeral_ram_only = enabled;
-        if !enabled {
-            self.ephemeral_ram_messages.remove(&conv_id);
+        if !enabled && let Some(mut msgs) = self.ephemeral_ram_messages.remove(&conv_id) {
+            for m in msgs.iter_mut() {
+                if let Some(att) = extract_attachment_id_from_body(&m.body) {
+                    self.ephemeral_ram_blobs.remove(&att);
+                }
+                zeroize_chat_message_ram(m);
+            }
         }
         self.vault.commit()
     }
@@ -2086,12 +2245,24 @@ impl ShadowMessengerService {
         msg_id: MessageId,
         target_conv_id: ConversationId,
     ) -> Result<MessageId, ShadowError> {
-        let body = self
+        let src_ram_only = self
             .vault
             .store
-            .messages_by_conv
+            .conversations
             .get(&source_conv_id)
-            .and_then(|list| list.iter().find(|m| m.id == msg_id))
+            .is_some_and(|c| c.ephemeral_ram_only);
+        let msg_opt = if src_ram_only {
+            self.ephemeral_ram_messages
+                .get(&source_conv_id)
+                .and_then(|list| list.iter().find(|m| m.id == msg_id))
+        } else {
+            self.vault
+                .store
+                .messages_by_conv
+                .get(&source_conv_id)
+                .and_then(|list| list.iter().find(|m| m.id == msg_id))
+        };
+        let body = msg_opt
             .map(|m| match &m.body {
                 MessageBody::BundledWithControl { primary, .. } => primary.to_message_body(),
                 other => other.clone(),
@@ -2120,9 +2291,39 @@ impl ShadowMessengerService {
         emoji: String,
         remove: bool,
     ) -> Result<(), ShadowError> {
-        self.vault
+        let is_ram_only = self
+            .vault
             .store
-            .apply_reaction(conv_id, target, [0u8; 32], emoji.clone(), remove)?;
+            .conversations
+            .get(&conv_id)
+            .is_some_and(|c| c.ephemeral_ram_only);
+        if is_ram_only {
+            let list = self
+                .ephemeral_ram_messages
+                .get_mut(&conv_id)
+                .ok_or_else(|| ShadowError::NotFound("conversation".into()))?;
+            let msg = list
+                .iter_mut()
+                .find(|m| m.id == target)
+                .ok_or_else(|| ShadowError::NotFound("message".into()))?;
+            if remove {
+                msg.reactions
+                    .retain(|r| !(r.sender_tag == [0u8; 32] && r.emoji == emoji));
+            } else if !msg
+                .reactions
+                .iter()
+                .any(|r| r.sender_tag == [0u8; 32] && r.emoji == emoji)
+            {
+                msg.reactions.push(shadow_types::model::ReactionEntry {
+                    sender_tag: [0u8; 32],
+                    emoji: emoji.clone(),
+                });
+            }
+        } else {
+            self.vault
+                .store
+                .apply_reaction(conv_id, target, [0u8; 32], emoji.clone(), remove)?;
+        }
         let _ = self.send_message_body(
             conv_id,
             MessageBody::Reaction {
@@ -2140,13 +2341,25 @@ impl ShadowMessengerService {
         target: MessageId,
         new_text: String,
     ) -> Result<(), ShadowError> {
-        let is_own = self
+        let is_ram_only = self
             .vault
             .store
-            .messages_by_conv
+            .conversations
             .get(&conv_id)
-            .and_then(|list| list.iter().find(|m| m.id == target))
-            .is_some_and(|m| m.sender_is_self);
+            .is_some_and(|c| c.ephemeral_ram_only);
+        let is_own = if is_ram_only {
+            self.ephemeral_ram_messages
+                .get(&conv_id)
+                .and_then(|list| list.iter().find(|m| m.id == target))
+                .is_some_and(|m| m.sender_is_self)
+        } else {
+            self.vault
+                .store
+                .messages_by_conv
+                .get(&conv_id)
+                .and_then(|list| list.iter().find(|m| m.id == target))
+                .is_some_and(|m| m.sender_is_self)
+        };
         if !is_own {
             return Err(ShadowError::Crypto(
                 "cannot edit a message authored by another participant",
@@ -2157,13 +2370,23 @@ impl ShadowMessengerService {
         let clean_text = sanitized.clean_text;
 
         let now = quantize_timestamp_5min(now_unix());
-        self.vault
-            .store
-            .edit_message_text(conv_id, target, clean_text.clone(), now)?;
-        self.vault.search_index.remove_message(conv_id, target);
-        self.vault
-            .search_index
-            .index_message(conv_id, target, &clean_text);
+        if is_ram_only {
+            if let Some(list) = self.ephemeral_ram_messages.get_mut(&conv_id)
+                && let Some(msg) = list.iter_mut().find(|m| m.id == target)
+                && let MessageBody::Text { text, .. } = &mut msg.body
+            {
+                *text = clean_text.clone();
+                msg.edited_at_unix = Some(now);
+            }
+        } else {
+            self.vault
+                .store
+                .edit_message_text(conv_id, target, clean_text.clone(), now)?;
+            self.vault.search_index.remove_message(conv_id, target);
+            self.vault
+                .search_index
+                .index_message(conv_id, target, &clean_text);
+        }
         let _ = self.send_message_body(
             conv_id,
             MessageBody::Edit {
@@ -2180,14 +2403,26 @@ impl ShadowMessengerService {
         target: MessageId,
         for_everyone: bool,
     ) -> Result<(), ShadowError> {
+        let is_ram_only = self
+            .vault
+            .store
+            .conversations
+            .get(&conv_id)
+            .is_some_and(|c| c.ephemeral_ram_only);
         if for_everyone {
-            let is_own = self
-                .vault
-                .store
-                .messages_by_conv
-                .get(&conv_id)
-                .and_then(|list| list.iter().find(|m| m.id == target))
-                .is_some_and(|m| m.sender_is_self);
+            let is_own = if is_ram_only {
+                self.ephemeral_ram_messages
+                    .get(&conv_id)
+                    .and_then(|list| list.iter().find(|m| m.id == target))
+                    .is_some_and(|m| m.sender_is_self)
+            } else {
+                self.vault
+                    .store
+                    .messages_by_conv
+                    .get(&conv_id)
+                    .and_then(|list| list.iter().find(|m| m.id == target))
+                    .is_some_and(|m| m.sender_is_self)
+            };
             let is_group_admin = self
                 .vault
                 .store
@@ -2213,10 +2448,22 @@ impl ShadowMessengerService {
                 ));
             }
         }
-        if let Some(blob_id) = self.vault.store.delete_message(conv_id, target) {
-            self.vault.shred_encrypted_blob(blob_id)?;
+        if is_ram_only {
+            if let Some(list) = self.ephemeral_ram_messages.get_mut(&conv_id)
+                && let Some(pos) = list.iter().position(|m| m.id == target)
+            {
+                let mut removed = list.remove(pos);
+                if let Some(blob_id) = extract_attachment_id_from_body(&removed.body) {
+                    self.ephemeral_ram_blobs.remove(&blob_id);
+                }
+                zeroize_chat_message_ram(&mut removed);
+            }
+        } else {
+            if let Some(blob_id) = self.vault.store.delete_message(conv_id, target) {
+                self.vault.shred_encrypted_blob(blob_id)?;
+            }
+            self.vault.search_index.remove_message(conv_id, target);
         }
-        self.vault.search_index.remove_message(conv_id, target);
         if for_everyone {
             let _ = self.send_message_body(
                 conv_id,
@@ -2376,8 +2623,21 @@ impl ShadowMessengerService {
     ) -> Result<(MessageId, AttachmentManifest), ShadowError> {
         let codec = VoiceCodecMode::from_setting_str(&self.vault.store.settings.voice_codec_mode);
         let prepared = prepare_voice_note_with_codec(pcm_16khz, anonymizer, codec)?;
-        self.vault
-            .put_encrypted_blob(prepared.manifest.attachment_id, &prepared.encoded_bytes)?;
+        let is_ram_only = self
+            .vault
+            .store
+            .conversations
+            .get(&conv_id)
+            .is_some_and(|c| c.ephemeral_ram_only);
+        if is_ram_only {
+            self.ephemeral_ram_blobs.insert(
+                prepared.manifest.attachment_id,
+                zeroize::Zeroizing::new(prepared.encoded_bytes),
+            );
+        } else {
+            self.vault
+                .put_encrypted_blob(prepared.manifest.attachment_id, &prepared.encoded_bytes)?;
+        }
 
         for chunk in prepared.chunks {
             self.emit_fanout_through_mixnet_with_cover(chunk.epoch_id, chunk.envelope)?;
@@ -2398,10 +2658,20 @@ impl ShadowMessengerService {
         &mut self,
         manifest: &AttachmentManifest,
     ) -> Result<Vec<u8>, ShadowError> {
+        self.download_and_verify_attachment_inner(manifest, true)
+    }
+
+    fn download_and_verify_attachment_inner(
+        &mut self,
+        manifest: &AttachmentManifest,
+        persist_to_disk: bool,
+    ) -> Result<Vec<u8>, ShadowError> {
         if let Some(ram_blob) = self.ephemeral_ram_blobs.get(&manifest.attachment_id) {
             return Ok(ram_blob.to_vec());
         }
-        if let Some(cached) = self.vault.get_encrypted_blob(manifest.attachment_id)? {
+        if persist_to_disk
+            && let Some(cached) = self.vault.get_encrypted_blob(manifest.attachment_id)?
+        {
             return Ok(cached);
         }
         self.omega.airgap_guard.require_network_radio_allowed()?;
@@ -2438,14 +2708,22 @@ impl ShadowMessengerService {
             )));
         }
         let verified_bytes = assembler.finalize_verified()?;
-        self.vault
-            .put_encrypted_blob(manifest.attachment_id, &verified_bytes)?;
-        self.vault.commit()?;
+        if persist_to_disk {
+            self.vault
+                .put_encrypted_blob(manifest.attachment_id, &verified_bytes)?;
+            self.vault.commit()?;
+        } else {
+            self.ephemeral_ram_blobs.insert(
+                manifest.attachment_id,
+                zeroize::Zeroizing::new(verified_bytes.clone()),
+            );
+        }
         Ok(verified_bytes)
     }
 
     /// Zero-Key-Leakage attachment download by `(conv_id, msg_id)`: keeps `file_encryption_key` &
     /// `chunk_capability_seed` strictly inside Rust memory without ever shuttling key JSON across JNI!
+    /// When `ephemeral_ram_only == true`, downloaded media NEVER touches disk at any point!
     pub fn download_attachment_by_message_id(
         &mut self,
         conv_id: ConversationId,
@@ -2484,20 +2762,7 @@ impl ShadowMessengerService {
                 ));
             }
         };
-        let bytes = if is_ram_only {
-            if let Some(cached) = self.ephemeral_ram_blobs.get(&manifest.attachment_id) {
-                cached.to_vec()
-            } else {
-                let raw = self.download_and_verify_attachment(&manifest)?;
-                // Move strictly to RAM-only store and shred from disk immediately!
-                let _ = self.vault.shred_encrypted_blob(manifest.attachment_id);
-                self.ephemeral_ram_blobs
-                    .insert(manifest.attachment_id, zeroize::Zeroizing::new(raw.clone()));
-                raw
-            }
-        } else {
-            self.download_and_verify_attachment(&manifest)?
-        };
+        let bytes = self.download_and_verify_attachment_inner(&manifest, !is_ram_only)?;
         Ok((
             manifest.safe_filename.clone(),
             manifest.sanitized_mime.clone(),
@@ -3154,6 +3419,11 @@ impl ShadowMessengerService {
             ));
         }
         self.applied_sync_seqs.insert(device_id, delta.sync_seq);
+        self.vault
+            .store
+            .runtime
+            .applied_sync_seqs
+            .insert(device_id, delta.sync_seq);
 
         self.vault.store.settings.self_display_name = delta.self_display_name;
         self.vault.store.settings.self_bio = delta.self_bio;
@@ -3559,17 +3829,20 @@ impl ShadowMessengerService {
                         if let Ok(Some((EnvelopeKind::DirectMessage, raw))) = self
                             .reassembler_for(cid.0)
                             .ingest_sealed_envelope(&outer_key, &rx_ticket.epoch_id, &env)
-                            && self
-                                .ingest_raw_dm_payload(
-                                    cid,
-                                    conv_id,
-                                    epoch_num,
-                                    rx_ticket.e2e_subkey,
-                                    &raw,
-                                )
-                                .unwrap_or(false)
                         {
-                            events += 1;
+                            match self.ingest_raw_dm_payload(
+                                cid,
+                                conv_id,
+                                epoch_num,
+                                rx_ticket.e2e_subkey,
+                                &raw,
+                            ) {
+                                Ok(true) => events += 1,
+                                Err(ShadowError::VaultPanicWiped) => {
+                                    return Err(ShadowError::VaultPanicWiped);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     let mut fetch_iters = 0usize;
@@ -3583,18 +3856,23 @@ impl ShadowMessengerService {
                         if let Ok(Some((EnvelopeKind::DirectMessage, raw))) = self
                             .reassembler_for(cid.0)
                             .ingest_sealed_envelope(&outer_key, &rx_ticket.epoch_id, &env)
-                            && self
-                                .ingest_raw_dm_payload(
-                                    cid,
-                                    conv_id,
-                                    epoch_num,
-                                    rx_ticket.e2e_subkey,
-                                    &raw,
-                                )
-                                .unwrap_or(false)
                         {
-                            events += 1;
-                            break;
+                            match self.ingest_raw_dm_payload(
+                                cid,
+                                conv_id,
+                                epoch_num,
+                                rx_ticket.e2e_subkey,
+                                &raw,
+                            ) {
+                                Ok(true) => {
+                                    events += 1;
+                                    break;
+                                }
+                                Err(ShadowError::VaultPanicWiped) => {
+                                    return Err(ShadowError::VaultPanicWiped);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     if hit_this_epoch {
@@ -4125,10 +4403,23 @@ impl ShadowMessengerService {
             LockedBackgroundSpooler::wipe_spool_file_secure(spool_path);
             return Ok(0);
         };
-        let exp: HybridKemSecretExport =
-            postcard::from_bytes(&raw_kp).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        let exp: HybridKemSecretExport = match postcard::from_bytes(&raw_kp) {
+            Ok(e) => e,
+            Err(e) => {
+                LockedBackgroundSpooler::wipe_spool_file_secure(spool_path);
+                let _ = self.vault.shred_encrypted_blob(locked_spool_kp_blob_id());
+                return Err(ShadowError::Serialization(e.to_string()));
+            }
+        };
         let kp = HybridKemKeypair::from_vault_export(exp);
-        let entries = LockedBackgroundSpooler::drain_disk_container_only(&kp, spool_path)?;
+        let entries = match LockedBackgroundSpooler::drain_disk_container_only(&kp, spool_path) {
+            Ok(v) => v,
+            Err(e) => {
+                LockedBackgroundSpooler::wipe_spool_file_secure(spool_path);
+                let _ = self.vault.shred_encrypted_blob(locked_spool_kp_blob_id());
+                return Err(e);
+            }
+        };
         let _ = self.vault.shred_encrypted_blob(locked_spool_kp_blob_id());
         let count = self.ingest_spooled_envelopes(entries)?;
         self.vault.commit()?;
@@ -4143,12 +4434,32 @@ impl ShadowMessengerService {
         spool_path: Option<&Path>,
     ) -> Result<usize, ShadowError> {
         let Some(raw_kp) = self.vault.get_encrypted_blob(locked_spool_kp_blob_id())? else {
+            if let Some(p) = spool_path {
+                LockedBackgroundSpooler::wipe_spool_file_secure(p);
+            }
             return Ok(0);
         };
-        let exp: HybridKemSecretExport =
-            postcard::from_bytes(&raw_kp).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        let exp: HybridKemSecretExport = match postcard::from_bytes(&raw_kp) {
+            Ok(e) => e,
+            Err(e) => {
+                if let Some(p) = spool_path {
+                    LockedBackgroundSpooler::wipe_spool_file_secure(p);
+                }
+                let _ = self.vault.shred_encrypted_blob(locked_spool_kp_blob_id());
+                return Err(ShadowError::Serialization(e.to_string()));
+            }
+        };
         let kp = HybridKemKeypair::from_vault_export(exp);
-        let entries = spooler.drain_and_decrypt(&kp, spool_path)?;
+        let entries = match spooler.drain_and_decrypt(&kp, spool_path) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(p) = spool_path {
+                    LockedBackgroundSpooler::wipe_spool_file_secure(p);
+                }
+                let _ = self.vault.shred_encrypted_blob(locked_spool_kp_blob_id());
+                return Err(e);
+            }
+        };
         let _ = self.vault.shred_encrypted_blob(locked_spool_kp_blob_id());
         let count = self.ingest_spooled_envelopes(entries)?;
         self.vault.commit()?;
@@ -4264,11 +4575,20 @@ impl ShadowMessengerService {
                 if let Ok(Some((EnvelopeKind::DirectMessage, raw))) = self
                     .reassembler_for(cid.0)
                     .ingest_sealed_envelope(&outer_key, &ep, &env)
-                    && self
-                        .ingest_raw_dm_payload(cid, conv_id, epoch_num, ticket.e2e_subkey, &raw)
-                        .unwrap_or(false)
                 {
-                    events += 1;
+                    match self.ingest_raw_dm_payload(
+                        cid,
+                        conv_id,
+                        epoch_num,
+                        ticket.e2e_subkey,
+                        &raw,
+                    ) {
+                        Ok(true) => events += 1,
+                        Err(ShadowError::VaultPanicWiped) => {
+                            return Err(ShadowError::VaultPanicWiped);
+                        }
+                        _ => {}
+                    }
                 }
                 continue;
             }
@@ -4564,7 +4884,13 @@ impl ShadowMessengerService {
             .iter()
             .map(|h| format!("{} (AS{} · {})", h.node_id, h.asn, h.jurisdiction_iso2))
             .collect();
-        let backend_name = if self.fabric.is_live_network() {
+        let backend_name = if self.public_net_ref.is_some() {
+            if real_hops > 0 {
+                format!("Zero-Server Global Multi-Net ({real_hops} Live Hops)")
+            } else {
+                "Zero-Server Global Multi-Net (Bootstrapping)".into()
+            }
+        } else if self.fabric.is_live_network() {
             if real_hops >= 5 {
                 format!("Live {real_hops}-Hop PQ-Sphinx Mixnet")
             } else if real_hops > 0 {
@@ -5012,7 +5338,10 @@ impl ShadowMessengerService {
                 bundle.otp_pool.as_mut()
             };
             let (otp_offset, stage_bytes) = if let Some(otp) = otp_opt
-                && otp.remaining_bytes() >= inner_plain.len()
+                && otp.remaining_bytes()
+                    >= inner_plain
+                        .len()
+                        .saturating_add(shadow_crypto::otp::OTP_AUTH_MAC_LEN)
             {
                 let (off, xored) = otp.otp_seal(&inner_plain)?;
                 (Some(off), xored)
@@ -5092,6 +5421,9 @@ impl ShadowMessengerService {
         }
         let base_outbox_idx = self.vault.store.runtime.pending_network_outbox.len();
         for env in &cells {
+            if self.vault.store.runtime.pending_network_outbox.len() >= MAX_PENDING_NETWORK_OUTBOX {
+                self.vault.store.runtime.pending_network_outbox.remove(0);
+            }
             self.vault
                 .store
                 .runtime
@@ -5116,11 +5448,9 @@ impl ShadowMessengerService {
             }
         }
         if all_sent && self.vault.store.runtime.pending_network_outbox.len() >= base_outbox_idx {
-            self.vault
-                .store
-                .runtime
-                .pending_network_outbox
-                .truncate(base_outbox_idx);
+            self.vault.store.runtime.pending_network_outbox.truncate(
+                base_outbox_idx.min(self.vault.store.runtime.pending_network_outbox.len()),
+            );
         }
         Ok(())
     }
@@ -5256,7 +5586,9 @@ impl ShadowMessengerService {
             },
             DirectWirePayload::GroupWelcome(_w) => {}
             DirectWirePayload::RemoteKillPill(pill) => {
-                let _ = self.process_remote_kill_pill(&pill);
+                if self.process_remote_kill_pill(&pill).is_ok() {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
             }
             DirectWirePayload::OmegaTripleAndOtpEnvelope {
                 triple_salt,
@@ -5374,56 +5706,101 @@ impl ShadowMessengerService {
         }
 
         let now = quantize_timestamp_5min(now_unix());
+        let is_ram_only = self
+            .vault
+            .store
+            .conversations
+            .get(&conv_id)
+            .is_some_and(|c| c.ephemeral_ram_only);
         match &body {
             MessageBody::Edit { target, new_text } => {
-                // CRITICAL DM & GROUP AUTHOR CHECK: Peer can NEVER edit YOUR own messages!
-                if !sender_is_group_admin {
-                    let existing = self
-                        .vault
+                // CRITICAL DM & GROUP AUTHOR CHECK: ONLY the original author may edit their own message!
+                // Even group admins cannot forge/rewrite another member's words!
+                let existing = if is_ram_only {
+                    self.ephemeral_ram_messages
+                        .get(&conv_id)
+                        .and_then(|list| list.iter().find(|m| m.id == *target))
+                } else {
+                    self.vault
                         .store
                         .messages_by_conv
                         .get(&conv_id)
-                        .and_then(|list| list.iter().find(|m| m.id == *target));
-                    let authorized = existing.is_some_and(|m| {
-                        !m.sender_is_self && m.author_tag == Some(sender_voter_tag)
-                    });
-                    if !authorized {
-                        return Ok(());
-                    }
+                        .and_then(|list| list.iter().find(|m| m.id == *target))
+                };
+                let authorized = existing
+                    .is_some_and(|m| !m.sender_is_self && m.author_tag == Some(sender_voter_tag));
+                if !authorized {
+                    return Ok(());
                 }
-                self.vault
-                    .store
-                    .edit_message_text(conv_id, *target, new_text.clone(), now)?;
-                self.vault.search_index.remove_message(conv_id, *target);
-                self.vault
-                    .search_index
-                    .index_message(conv_id, *target, new_text);
+                if is_ram_only {
+                    if let Some(list) = self.ephemeral_ram_messages.get_mut(&conv_id)
+                        && let Some(msg) = list.iter_mut().find(|m| m.id == *target)
+                        && let MessageBody::Text { text, .. } = &mut msg.body
+                    {
+                        *text = new_text.clone();
+                        msg.edited_at_unix = Some(now);
+                    }
+                } else {
+                    self.vault
+                        .store
+                        .edit_message_text(conv_id, *target, new_text.clone(), now)?;
+                    self.vault.search_index.remove_message(conv_id, *target);
+                    self.vault
+                        .search_index
+                        .index_message(conv_id, *target, new_text);
+                }
             }
             MessageBody::Reaction {
                 target,
                 emoji,
                 remove,
             } => {
-                self.vault.store.apply_reaction(
-                    conv_id,
-                    *target,
-                    sender_voter_tag,
-                    emoji.clone(),
-                    *remove,
-                )?;
+                if is_ram_only {
+                    if let Some(list) = self.ephemeral_ram_messages.get_mut(&conv_id)
+                        && let Some(msg) = list.iter_mut().find(|m| m.id == *target)
+                    {
+                        if *remove {
+                            msg.reactions.retain(|r| {
+                                !(r.sender_tag == sender_voter_tag && r.emoji == *emoji)
+                            });
+                        } else if !msg
+                            .reactions
+                            .iter()
+                            .any(|r| r.sender_tag == sender_voter_tag && r.emoji == *emoji)
+                        {
+                            msg.reactions.push(shadow_types::model::ReactionEntry {
+                                sender_tag: sender_voter_tag,
+                                emoji: emoji.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    self.vault.store.apply_reaction(
+                        conv_id,
+                        *target,
+                        sender_voter_tag,
+                        emoji.clone(),
+                        *remove,
+                    )?;
+                }
             }
             MessageBody::Delete {
                 target,
                 for_everyone: true,
             } => {
-                // CRITICAL DM & GROUP AUTHOR CHECK: Peer can NEVER delete YOUR own messages!
+                // CRITICAL DM & GROUP AUTHOR CHECK: Peer can NEVER delete YOUR own messages unless group admin!
                 if !sender_is_group_admin {
-                    let existing = self
-                        .vault
-                        .store
-                        .messages_by_conv
-                        .get(&conv_id)
-                        .and_then(|list| list.iter().find(|m| m.id == *target));
+                    let existing = if is_ram_only {
+                        self.ephemeral_ram_messages
+                            .get(&conv_id)
+                            .and_then(|list| list.iter().find(|m| m.id == *target))
+                    } else {
+                        self.vault
+                            .store
+                            .messages_by_conv
+                            .get(&conv_id)
+                            .and_then(|list| list.iter().find(|m| m.id == *target))
+                    };
                     let authorized = existing.is_some_and(|m| {
                         !m.sender_is_self && m.author_tag == Some(sender_voter_tag)
                     });
@@ -5431,10 +5808,22 @@ impl ShadowMessengerService {
                         return Ok(());
                     }
                 }
-                if let Some(blob) = self.vault.store.delete_message(conv_id, *target) {
-                    self.vault.shred_encrypted_blob(blob)?;
+                if is_ram_only {
+                    if let Some(list) = self.ephemeral_ram_messages.get_mut(&conv_id)
+                        && let Some(pos) = list.iter().position(|m| m.id == *target)
+                    {
+                        let mut removed = list.remove(pos);
+                        if let Some(blob) = extract_attachment_id_from_body(&removed.body) {
+                            self.ephemeral_ram_blobs.remove(&blob);
+                        }
+                        zeroize_chat_message_ram(&mut removed);
+                    }
+                } else {
+                    if let Some(blob) = self.vault.store.delete_message(conv_id, *target) {
+                        self.vault.shred_encrypted_blob(blob)?;
+                    }
+                    self.vault.search_index.remove_message(conv_id, *target);
                 }
-                self.vault.search_index.remove_message(conv_id, *target);
             }
             MessageBody::PollVote {
                 poll_id,

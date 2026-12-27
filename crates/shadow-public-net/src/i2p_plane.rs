@@ -115,6 +115,43 @@ pub fn validate_i2p_su3_reseed_header(su3_bytes: &[u8]) -> Result<(), ShadowErro
     Ok(())
 }
 
+/// Strictly bounded HTTP/1.1 `Transfer-Encoding: chunked` body decoder (RFC 9112 §7.1).
+#[cfg(any(feature = "embedded-tor", test))]
+fn decode_http_chunked_bounded(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, ShadowError> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = input
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| ShadowError::Transport("truncated HTTP chunked size line".into()))?;
+        let size_line = core::str::from_utf8(&input[..crlf])
+            .map_err(|_| ShadowError::Transport("non-UTF8 HTTP chunk size line".into()))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || hex_part.len() > 16 {
+            return Err(ShadowError::Transport("invalid HTTP chunk size".into()));
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| ShadowError::Transport("non-hex HTTP chunk size".into()))?;
+        input = &input[crlf + 2..];
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(ShadowError::Transport(
+                "HTTP chunked body exceeds safety cap".into(),
+            ));
+        }
+        if input.len() < chunk_len.saturating_add(2) || &input[chunk_len..chunk_len + 2] != b"\r\n"
+        {
+            return Err(ShadowError::Transport(
+                "truncated HTTP chunk payload or missing CRLF".into(),
+            ));
+        }
+        out.extend_from_slice(&input[..chunk_len]);
+        input = &input[chunk_len + 2..];
+    }
+}
+
 type I2pSlotStore = HashMap<[u8; 32], VecDeque<NetworkShare>>;
 
 /// Plane 2: Embedded `emissary-core` I2P Hidden Mode + Tor-Proxied Reseed + Garlic Blind Store!
@@ -175,8 +212,8 @@ impl I2pHiddenPlane {
     }
 
     /// Fetch an I2P `.su3` reseed bundle EXCLUSIVELY through Plane 1's embedded Tor circuit +
-    /// TLS 1.3 (`webpki-roots`), validating the `I2Psu3` container magic so the local ISP NEVER
-    /// observes cleartext I2P reseed traffic!
+    /// TLS 1.3 (`webpki-roots`), with strict timeouts, HTTP 200 status verification, optional
+    /// `Transfer-Encoding: chunked` decoding, and `I2Psu3` magic validation!
     #[cfg(feature = "embedded-tor")]
     pub async fn fetch_su3_reseed_via_tor(
         &self,
@@ -185,50 +222,95 @@ impl I2pHiddenPlane {
         reseed_path: &str,
     ) -> Result<Vec<u8>, ShadowError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const MAX_SU3_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+
         let tor_stream = tor_plane.open_tor_stream(reseed_host, 443).await?;
         let tls_cfg = crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()?;
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let server_name = rustls_pki_types::ServerName::try_from(reseed_host.to_string())
             .map_err(|_| ShadowError::Transport("invalid I2P reseed SNI".into()))?;
-        let mut tls = connector
-            .connect(server_name, tor_stream)
-            .await
-            .map_err(|e| ShadowError::Transport(format!("Tor-proxied I2P reseed TLS: {e}")))?;
+        let mut tls = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            connector.connect(server_name, tor_stream),
+        )
+        .await
+        .map_err(|_| ShadowError::Transport("Tor-proxied I2P reseed TLS timeout".into()))?
+        .map_err(|e| ShadowError::Transport(format!("Tor-proxied I2P reseed TLS: {e}")))?;
+
         let req = format!(
-            "GET {reseed_path} HTTP/1.1\r\nHost: {reseed_host}\r\nUser-Agent: Wget/1.21.4\r\nConnection: close\r\n\r\n"
+            "GET {reseed_path} HTTP/1.1\r\nHost: {reseed_host}\r\nUser-Agent: Wget/1.21.4\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
-        tls.write_all(req.as_bytes())
-            .await
-            .map_err(|e| ShadowError::Transport(e.to_string()))?;
-        tls.flush()
-            .await
-            .map_err(|e| ShadowError::Transport(e.to_string()))?;
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        const MAX_SU3_BYTES: usize = 2 * 1024 * 1024;
-        loop {
-            let n = tls
-                .read(&mut chunk)
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            if n == 0 {
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await
+        })
+        .await
+        .map_err(|_| ShadowError::Transport("I2P reseed request write timeout".into()))?
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), tls.read(&mut chunk))
+                        .await
+                        .map_err(|_| {
+                            ShadowError::Transport("I2P reseed read stall timeout".into())
+                        })?
+                        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len().saturating_add(n) > MAX_SU3_BYTES + MAX_HTTP_HEADER_BYTES {
+                    return Err(ShadowError::Transport(
+                        "I2P .su3 reseed exceeds 2 MiB safety cap".into(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
             }
-            if raw.len().saturating_add(n) > MAX_SU3_BYTES {
-                return Err(ShadowError::Transport(
-                    "I2P .su3 reseed exceeds 2 MiB safety cap".into(),
-                ));
-            }
-            raw.extend_from_slice(&chunk[..n]);
-        }
-        let body_start = raw
+            Ok::<Vec<u8>, ShadowError>(buf)
+        })
+        .await
+        .map_err(|_| ShadowError::Transport("I2P reseed total download timeout".into()))??;
+
+        let hdr_end = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4)
             .ok_or_else(|| {
                 ShadowError::Transport("malformed HTTP response on I2P reseed".into())
             })?;
-        let body = raw[body_start..].to_vec();
+        if hdr_end > MAX_HTTP_HEADER_BYTES {
+            return Err(ShadowError::Transport(
+                "I2P reseed HTTP headers exceed 16 KiB cap".into(),
+            ));
+        }
+        let header_str = core::str::from_utf8(&raw[..hdr_end])
+            .map_err(|_| ShadowError::Transport("non-UTF8 I2P reseed HTTP headers".into()))?;
+        let status_line = header_str.split("\r\n").next().unwrap_or("");
+        if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+            return Err(ShadowError::Transport(format!(
+                "I2P reseed non-200 HTTP status: {status_line}"
+            )));
+        }
+        let is_chunked = header_str.split("\r\n").skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        let raw_body = &raw[hdr_end + 4..];
+        let body = if is_chunked {
+            decode_http_chunked_bounded(raw_body, MAX_SU3_BYTES)?
+        } else {
+            if raw_body.len() > MAX_SU3_BYTES {
+                return Err(ShadowError::Transport(
+                    "I2P .su3 reseed body exceeds 2 MiB safety cap".into(),
+                ));
+            }
+            raw_body.to_vec()
+        };
         validate_i2p_su3_reseed_header(&body)?;
         Ok(body)
     }
@@ -247,6 +329,10 @@ impl I2pHiddenPlane {
             circuit_hops: 3,
             rtt_ms: 240,
         };
+    }
+
+    pub fn set_disabled(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Disabled;
     }
 
     pub fn on_roaming_purge(&self) {
@@ -289,9 +375,16 @@ impl PlaneShareTransport for I2pHiddenPlane {
         target_epoch: BlindedEpochId,
         share: NetworkShare,
     ) -> Result<(), ShadowError> {
+        const MAX_I2P_STORE_KEYS: usize = 4_096;
         let key = Self::slot_key(&target_epoch);
         {
             let mut store = self.local_store.lock().unwrap_or_else(|e| e.into_inner());
+            if store.len() >= MAX_I2P_STORE_KEYS
+                && !store.contains_key(&key)
+                && let Some(evict_k) = store.keys().next().copied()
+            {
+                store.remove(&evict_k);
+            }
             let q = store.entry(key).or_default();
             if q.len() >= 64 {
                 q.pop_front();

@@ -259,7 +259,7 @@ impl OmegaSubsystem {
         let (mc_ct, mc_ss_tx) =
             ClassicMcElieceKeypair::encapsulate_to_pk_bytes(mc_kp.public_key_bytes())?;
         let mc_ss_rx = mc_kp.decapsulate_ct_bytes(&mc_ct)?;
-        if mc_ss_tx.as_bytes() != mc_ss_rx.as_bytes() {
+        if mc_ss_tx != mc_ss_rx {
             return Err(ShadowError::Crypto(
                 "Classic McEliece 6688128f self-verification mismatch",
             ));
@@ -271,7 +271,7 @@ impl OmegaSubsystem {
         };
         let (capsule, qss_tx) = encapsulate_omega(&responder.bundle, opt_a.take())?;
         let qss_rx = responder.decapsulate_omega(&capsule, opt_b.take())?;
-        if qss_tx.as_bytes() != qss_rx.as_bytes() {
+        if qss_tx != qss_rx {
             return Err(ShadowError::Crypto(
                 "Quad-Hybrid KEM self-verification mismatch",
             ));
@@ -310,6 +310,12 @@ impl OmegaSubsystem {
         message: &[u8],
         round_id: u64,
     ) -> Result<DcNetRoundReport, ShadowError> {
+        if message.len() > 4096 {
+            return Err(ShadowError::PayloadTooLarge {
+                max: 4096,
+                actual: message.len(),
+            });
+        }
         let n = member_count.clamp(3, 16);
         let speaker = speaker_index % n;
         let slot_bytes = message.len().max(64);

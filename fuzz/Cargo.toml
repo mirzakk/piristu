@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "time", "net"] }
 shadow-airgap = { path = "../crates/shadow-airgap" }
 shadow-aont = { path = "../crates/shadow-aont" }
 shadow-box = { path = "../servers/shadow-box" }

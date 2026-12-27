@@ -142,7 +142,8 @@ pub struct PoissonDriverStats {
 #[derive(Debug)]
 pub struct AsyncPoissonDriver {
     in_tx: mpsc::Sender<WireEnvelope>,
-    shutdown_tx: mpsc::Sender<()>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    abort_handle: tokio::task::AbortHandle,
     stats: Arc<PoissonDriverStats>,
 }
 
@@ -155,41 +156,77 @@ impl AsyncPoissonDriver {
         let cap = queue_capacity.max(16);
         let (in_tx, mut in_rx) = mpsc::channel::<WireEnvelope>(cap);
         let (wire_tx, wire_rx) = mpsc::channel::<(WireEnvelope, bool)>(cap);
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel::<bool>(false);
         let stats = Arc::new(PoissonDriverStats::default());
         let bg_stats = Arc::clone(&stats);
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut shaper = ConstantRatePoissonShaper::new(config);
             let mut maybenot_ctrl = MaybenotPaddingController::new_front_and_regulator().ok();
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 let mut delay = shaper
                     .sample_poisson_delay()
                     .unwrap_or_else(|_| Duration::from_millis(500));
+                let mut forced_maybenot_machine: Option<maybenot::MachineId> = None;
                 if let Some(ref mut ctrl) = maybenot_ctrl
-                    && let Some(pad_wait) = ctrl.next_scheduled_padding_delay(Instant::now())
+                    && let Some((pad_wait, mid)) = ctrl.peek_scheduled_padding_delay(Instant::now())
                     && pad_wait < delay
                 {
                     delay = pad_wait;
+                    forced_maybenot_machine = Some(mid);
                 }
 
                 tokio::select! {
                     biased;
-                    _ = shutdown_rx.recv() => break,
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     () = tokio::time::sleep(delay) => {
                         while let Ok(real_env) = in_rx.try_recv() {
                             shaper.enqueue_real(real_env);
                         }
-                        if let Ok((env, is_real)) = shaper.next_wire_envelope() {
+                        let emission = if let Some(mid) = forced_maybenot_machine {
+                            if let Some(ref mut ctrl) = maybenot_ctrl {
+                                ctrl.clear_scheduled_padding();
+                            }
+                            WireEnvelope::dummy_standard().map(|env| (env, false, Some(mid)))
+                        } else {
+                            shaper.next_wire_envelope().map(|(env, is_real)| (env, is_real, None))
+                        };
+                        if let Ok((env, is_real, pad_mid)) = emission {
                             if is_real {
                                 bg_stats.real_emitted.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 bg_stats.cover_emitted.fetch_add(1, Ordering::Relaxed);
                             }
                             if let Some(ref mut ctrl) = maybenot_ctrl {
-                                ctrl.record_wire_emission(is_real, Instant::now());
+                                ctrl.record_wire_emission_for_machine(is_real, pad_mid, Instant::now());
                             }
-                            if wire_tx.send((env, is_real)).await.is_err() {
+                            let send_done = loop {
+                                tokio::select! {
+                                    biased;
+                                    changed = shutdown_rx.changed() => {
+                                        if changed.is_err() || *shutdown_rx.borrow() {
+                                            break false;
+                                        }
+                                    }
+                                    permit = wire_tx.reserve() => {
+                                        match permit {
+                                            Ok(p) => {
+                                                p.send((env, is_real));
+                                                break true;
+                                            }
+                                            Err(_) => break false,
+                                        }
+                                    }
+                                }
+                            };
+                            if !send_done {
                                 break;
                             }
                         }
@@ -202,6 +239,7 @@ impl AsyncPoissonDriver {
             Self {
                 in_tx,
                 shutdown_tx,
+                abort_handle: handle.abort_handle(),
                 stats,
             },
             wire_rx,
@@ -234,13 +272,14 @@ impl AsyncPoissonDriver {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(()).await;
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
 impl Drop for AsyncPoissonDriver {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.try_send(());
+        let _ = self.shutdown_tx.send(true);
+        self.abort_handle.abort();
     }
 }
 
@@ -270,7 +309,7 @@ impl MaybenotRngCore for HybridMaybenotRng {
 /// state machines) eliminating DeepCorr / DeepCoFFEA burst & inter-arrival fingerprints!
 pub struct MaybenotPaddingController {
     framework: Framework<Vec<Machine>, HybridMaybenotRng, Instant>,
-    next_padding_at: Option<Instant>,
+    next_padding_at: Option<(Instant, maybenot::MachineId)>,
     padding_actions_scheduled: u64,
 }
 
@@ -364,34 +403,61 @@ impl MaybenotPaddingController {
 
     /// Feed a wire emission (`is_real`) into Maybenot and collect the earliest dynamic padding deadline!
     pub fn record_wire_emission(&mut self, is_real: bool, now: Instant) {
+        self.record_wire_emission_for_machine(is_real, None, now);
+    }
+
+    /// Feed a wire emission (`is_real`) into Maybenot, attributing `PaddingSent` to the exact
+    /// triggering `MachineId` (supporting both FRONT=0 and RegulaTor=1 machines!).
+    pub fn record_wire_emission_for_machine(
+        &mut self,
+        is_real: bool,
+        machine: Option<maybenot::MachineId>,
+        now: Instant,
+    ) {
         let ev = if is_real {
             TriggerEvent::NormalSent
         } else {
             TriggerEvent::PaddingSent {
-                machine: maybenot::MachineId::from_raw(0),
+                machine: machine.unwrap_or_else(|| maybenot::MachineId::from_raw(0)),
             }
         };
         for action in self.framework.trigger_events(&[ev], now) {
-            if let TriggerAction::SendPadding { timeout, .. } = action {
+            if let TriggerAction::SendPadding {
+                timeout, machine, ..
+            } = action
+            {
                 let candidate = now + *timeout;
                 self.padding_actions_scheduled = self.padding_actions_scheduled.saturating_add(1);
                 self.next_padding_at = Some(match self.next_padding_at {
-                    Some(existing) if existing < candidate => existing,
-                    _ => candidate,
+                    Some((existing, existing_m)) if existing < candidate => (existing, existing_m),
+                    _ => (candidate, *machine),
                 });
             }
         }
     }
 
-    /// Return how long until the next Maybenot-scheduled dynamic padding packet (if any).
-    pub fn next_scheduled_padding_delay(&mut self, now: Instant) -> Option<Duration> {
-        let target = self.next_padding_at?;
+    /// Peek how long until the next Maybenot-scheduled dynamic padding packet and its machine ID.
+    pub fn peek_scheduled_padding_delay(
+        &mut self,
+        now: Instant,
+    ) -> Option<(Duration, maybenot::MachineId)> {
+        let (target, mid) = self.next_padding_at?;
         if target <= now {
             self.next_padding_at = None;
-            Some(Duration::from_millis(10))
+            Some((Duration::from_millis(10), mid))
         } else {
-            Some(target.saturating_duration_since(now))
+            Some((target.saturating_duration_since(now), mid))
         }
+    }
+
+    /// Clear any pending Maybenot deadline once the scheduled padding tick fires.
+    pub fn clear_scheduled_padding(&mut self) {
+        self.next_padding_at = None;
+    }
+
+    /// Return how long until the next Maybenot-scheduled dynamic padding packet (if any).
+    pub fn next_scheduled_padding_delay(&mut self, now: Instant) -> Option<Duration> {
+        self.peek_scheduled_padding_delay(now).map(|(d, _)| d)
     }
 
     pub fn padding_actions_scheduled(&self) -> u64 {

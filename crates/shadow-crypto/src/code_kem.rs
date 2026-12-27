@@ -178,14 +178,38 @@ impl core::fmt::Debug for ClassicMcElieceKeypair {
     }
 }
 
+/// Minimum worker thread stack size for Category-5 Classic McEliece (`mceliece6688128f`).
+/// Android JVM threads default to a 1 MiB stack, which overflows inside `classic_mceliece_rust`
+/// matrix/syndrome generation (`SIGSEGV / SEGV_ACCERR`). Running on an 8 MiB worker thread
+/// guarantees zero stack overflows across Android ARM64, ARMv7, x86_64, Linux, and Windows.
+const MCELIECE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn run_on_mceliece_stack<T, F>(f: F) -> Result<T, ShadowError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ShadowError> + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("mceliece-kem".into())
+        .stack_size(MCELIECE_WORKER_STACK_BYTES)
+        .spawn(f)
+        .map_err(|_| ShadowError::Crypto("failed to spawn Classic McEliece worker thread"))?;
+    handle
+        .join()
+        .map_err(|_| ShadowError::Crypto("Classic McEliece worker thread panicked"))?
+}
+
 impl ClassicMcElieceKeypair {
-    /// Generate a fresh Category-5 Classic McEliece (`mceliece6688128f`) keypair using `HybridCryptoRng`.
+    /// Generate a fresh Category-5 Classic McEliece (`mceliece6688128f`) keypair using `HybridCryptoRng`
+    /// on a dedicated 8 MiB stack worker thread (safe on 1 MiB Android JVM stacks).
     pub fn generate() -> Result<Self, ShadowError> {
-        let mut rng = HybridCryptoRng;
-        let (pk, sk) = classic_mceliece_rust::keypair_boxed(&mut rng);
-        Ok(Self {
-            sk_bytes: sk.as_array().to_vec(),
-            pk_bytes: pk.as_array().to_vec(),
+        run_on_mceliece_stack(|| {
+            let mut rng = HybridCryptoRng;
+            let (pk, sk) = classic_mceliece_rust::keypair_boxed(&mut rng);
+            Ok(Self {
+                sk_bytes: sk.as_array().to_vec(),
+                pk_bytes: pk.as_array().to_vec(),
+            })
         })
     }
 
@@ -218,7 +242,8 @@ impl ClassicMcElieceKeypair {
         classic_mceliece_rust::CRYPTO_PRIMITIVE
     }
 
-    /// Encapsulate a 32-byte shared secret to a Category-5 Classic McEliece public key.
+    /// Encapsulate a 32-byte shared secret to a Category-5 Classic McEliece public key
+    /// on a dedicated 8 MiB stack worker thread.
     pub fn encapsulate_to_pk_bytes(
         peer_pk: &[u8],
     ) -> Result<(Vec<u8>, SecretBytes<32>), ShadowError> {
@@ -227,16 +252,19 @@ impl ClassicMcElieceKeypair {
             .into_boxed_slice()
             .try_into()
             .map_err(|_| ShadowError::Crypto("invalid Classic McEliece public key length"))?;
-        let pk = classic_mceliece_rust::PublicKey::from(arr);
-        let mut rng = HybridCryptoRng;
-        let (ct, ss) = classic_mceliece_rust::encapsulate_boxed(&pk, &mut rng);
-        Ok((
-            ct.as_array().to_vec(),
-            SecretBytes::from_array(*ss.as_array()),
-        ))
+        run_on_mceliece_stack(move || {
+            let pk = classic_mceliece_rust::PublicKey::from(arr);
+            let mut rng = HybridCryptoRng;
+            let (ct, ss) = classic_mceliece_rust::encapsulate_boxed(&pk, &mut rng);
+            Ok((
+                ct.as_array().to_vec(),
+                SecretBytes::from_array(*ss.as_array()),
+            ))
+        })
     }
 
-    /// Decapsulate a Category-5 Classic McEliece ciphertext with automatic secret zeroization.
+    /// Decapsulate a Category-5 Classic McEliece ciphertext with automatic secret zeroization
+    /// on a dedicated 8 MiB stack worker thread.
     pub fn decapsulate_ct_bytes(&self, ct_bytes: &[u8]) -> Result<SecretBytes<32>, ShadowError> {
         let ct_arr: [u8; classic_mceliece_rust::CRYPTO_CIPHERTEXTBYTES] = ct_bytes
             .try_into()
@@ -247,11 +275,13 @@ impl ClassicMcElieceKeypair {
                 .into_boxed_slice()
                 .try_into()
                 .map_err(|_| ShadowError::Crypto("invalid Classic McEliece secret key length"))?;
-        let sk = classic_mceliece_rust::SecretKey::from(sk_arr);
-        let ct = classic_mceliece_rust::Ciphertext::from(ct_arr);
-        let mut ss_buf = Zeroizing::new([0u8; classic_mceliece_rust::CRYPTO_BYTES]);
-        let ss = classic_mceliece_rust::decapsulate(&ct, &sk, &mut ss_buf);
-        Ok(SecretBytes::from_array(*ss.as_array()))
+        run_on_mceliece_stack(move || {
+            let sk = classic_mceliece_rust::SecretKey::from(sk_arr);
+            let ct = classic_mceliece_rust::Ciphertext::from(ct_arr);
+            let mut ss_buf = Zeroizing::new([0u8; classic_mceliece_rust::CRYPTO_BYTES]);
+            let ss = classic_mceliece_rust::decapsulate(&ct, &sk, &mut ss_buf);
+            Ok(SecretBytes::from_array(*ss.as_array()))
+        })
     }
 }
 
@@ -275,17 +305,26 @@ mod tests {
 
     #[test]
     fn classic_mceliece_cat5_6688128f_goppa_code_roundtrip_and_tamper_rejection() {
-        assert_eq!(ClassicMcElieceKeypair::primitive_name(), "mceliece6688128f");
-        let bob = ClassicMcElieceKeypair::generate().unwrap();
-        let (ct, alice_ss) =
-            ClassicMcElieceKeypair::encapsulate_to_pk_bytes(bob.public_key_bytes()).unwrap();
-        assert_eq!(ct.len(), classic_mceliece_rust::CRYPTO_CIPHERTEXTBYTES);
-        let bob_ss = bob.decapsulate_ct_bytes(&ct).unwrap();
-        assert_eq!(alice_ss, bob_ss);
+        // Explicitly execute from a 1 MiB caller stack (matching Android JVM default) to
+        // verify zero stack-overflow regressions!
+        let handle = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                assert_eq!(ClassicMcElieceKeypair::primitive_name(), "mceliece6688128f");
+                let bob = ClassicMcElieceKeypair::generate().unwrap();
+                let (ct, alice_ss) =
+                    ClassicMcElieceKeypair::encapsulate_to_pk_bytes(bob.public_key_bytes())
+                        .unwrap();
+                assert_eq!(ct.len(), classic_mceliece_rust::CRYPTO_CIPHERTEXTBYTES);
+                let bob_ss = bob.decapsulate_ct_bytes(&ct).unwrap();
+                assert_eq!(alice_ss, bob_ss);
 
-        let mut bad = ct.clone();
-        bad[0] ^= 0x55;
-        let bad_ss = bob.decapsulate_ct_bytes(&bad).unwrap();
-        assert_ne!(bad_ss, alice_ss);
+                let mut bad = ct.clone();
+                bad[0] ^= 0x55;
+                let bad_ss = bob.decapsulate_ct_bytes(&bad).unwrap();
+                assert_ne!(bad_ss, alice_ss);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

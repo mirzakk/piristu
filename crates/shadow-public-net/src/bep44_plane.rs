@@ -90,25 +90,51 @@ pub fn reassemble_bep44_chunks(chunks: &[Vec<u8>]) -> Result<NetworkShare, Shado
     let total_chunks = usize::from(chunks[0][1]);
     let total_len =
         u32::from_be_bytes([chunks[0][2], chunks[0][3], chunks[0][4], chunks[0][5]]) as usize;
+    let max_reassembled_bytes = usize::from(BEP44_SLOTS_PER_SHARE) * BEP44_SLOT_CHUNK_MAX;
     if total_chunks == 0
         || total_chunks > usize::from(BEP44_SLOTS_PER_SHARE)
+        || total_len == 0
+        || total_len > max_reassembled_bytes
+        || total_len.div_ceil(BEP44_SLOT_CHUNK_MAX) != total_chunks
         || chunks.len() < total_chunks
     {
-        return Err(ShadowError::Transport("incomplete BEP-44 chunk set".into()));
+        return Err(ShadowError::Transport(
+            "invalid or incomplete BEP-44 chunk set".into(),
+        ));
     }
     let mut ordered: Vec<Option<&[u8]>> = vec![None; total_chunks];
     for c in chunks {
         if c.len() < 6 {
-            continue;
+            return Err(ShadowError::Transport("truncated BEP-44 chunk".into()));
+        }
+        let c_total = usize::from(c[1]);
+        let c_len = u32::from_be_bytes([c[2], c[3], c[4], c[5]]) as usize;
+        if c_total != total_chunks || c_len != total_len {
+            return Err(ShadowError::Transport(
+                "inconsistent BEP-44 chunk header metadata".into(),
+            ));
         }
         let idx = usize::from(c[0]);
-        if idx < total_chunks {
-            ordered[idx] = Some(&c[6..]);
+        if idx >= total_chunks {
+            return Err(ShadowError::Transport(
+                "out-of-range BEP-44 chunk index".into(),
+            ));
         }
+        if ordered[idx].is_some() {
+            return Err(ShadowError::Transport(
+                "duplicate BEP-44 chunk index".into(),
+            ));
+        }
+        ordered[idx] = Some(&c[6..]);
     }
     let mut assembled = Vec::with_capacity(total_len);
     for part in ordered {
         let slice = part.ok_or_else(|| ShadowError::Transport("missing BEP-44 sub-slot".into()))?;
+        if assembled.len().saturating_add(slice.len()) > max_reassembled_bytes {
+            return Err(ShadowError::Transport(
+                "BEP-44 reassembled payload exceeds cap".into(),
+            ));
+        }
         assembled.extend_from_slice(slice);
     }
     if assembled.len() != total_len {
@@ -121,6 +147,8 @@ pub fn reassemble_bep44_chunks(chunks: &[Vec<u8>]) -> Result<NetworkShare, Shado
 
 type LocalBep44Dht = HashMap<([u8; 32], [u8; 8]), Vec<u8>>;
 
+const MAX_LOCAL_DHT_ENTRIES: usize = 8_192;
+
 /// Plane 4: BitTorrent Mainline DHT BEP-44 Decentralized Zero-Server Plane (`mainline` crate).
 pub struct Bep44MainlinePlane {
     bootstrap_nodes: Vec<String>,
@@ -128,7 +156,7 @@ pub struct Bep44MainlinePlane {
     state: Mutex<PlaneBootstrapState>,
     local_dht: Arc<Mutex<LocalBep44Dht>>,
     #[cfg(feature = "embedded-bep44")]
-    live_dht: Mutex<Option<mainline::Dht>>,
+    live_dht: Mutex<Option<Arc<mainline::Dht>>>,
     seq_counter: AtomicU64,
     shares_sent: AtomicU64,
     shares_received: AtomicU64,
@@ -192,7 +220,7 @@ impl Bep44MainlinePlane {
         {
             match mainline::Dht::client() {
                 Ok(dht) => {
-                    *self.live_dht.lock().unwrap_or_else(|e| e.into_inner()) = Some(dht);
+                    *self.live_dht.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(dht));
                     *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
                         PlaneBootstrapState::Ready {
                             circuit_hops: 1,
@@ -215,14 +243,21 @@ impl Bep44MainlinePlane {
         }
     }
 
+    pub fn set_disabled(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Disabled;
+    }
+
     pub fn on_roaming_purge(&self) {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "embedded-bep44")]
         {
-            // Drop old UDP socket so Mainline DHT rebinds cleanly on the new cellular/Wi-Fi interface!
-            let mut g = self.live_dht.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_some() {
-                *g = mainline::Dht::client().ok();
+            // Check & drop old socket outside blocking rebind so live_dht Mutex is NEVER held across network init!
+            let was_active = {
+                let mut g = self.live_dht.lock().unwrap_or_else(|e| e.into_inner());
+                g.take().is_some()
+            };
+            if was_active && let Ok(fresh) = mainline::Dht::client() {
+                *self.live_dht.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(fresh));
             }
         }
     }
@@ -262,23 +297,33 @@ impl PlaneShareTransport for Bep44MainlinePlane {
         let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let chunks = split_share_to_bep44_chunks(&target_epoch, &share, seq)?;
 
-        // Write to live Mainline DHT when active (best-effort alongside local mirror)
+        // Write to live Mainline DHT OUTSIDE the mutex so concurrent callers never stall on UDP I/O!
         #[cfg(feature = "embedded-bep44")]
         #[allow(deprecated)]
-        if !self.local_simulation_only
-            && let Ok(g) = self.live_dht.lock()
-            && let Some(ref dht) = *g
-        {
-            for (idx, chunk) in chunks.iter().enumerate() {
-                let (sk, salt) = derive_bep44_slot_keypair(&target_epoch, idx as u8);
-                let item = mainline::MutableItem::new(sk, &chunk.value, chunk.seq, Some(&salt));
-                let _ = dht.put_mutable(item, None);
+        if !self.local_simulation_only {
+            let dht_opt = self
+                .live_dht
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(dht) = dht_opt {
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    let (sk, salt) = derive_bep44_slot_keypair(&target_epoch, idx as u8);
+                    let item = mainline::MutableItem::new(sk, &chunk.value, chunk.seq, Some(&salt));
+                    let _ = dht.put_mutable(item, None);
+                }
             }
         }
 
         {
             let mut dht = self.local_dht.lock().unwrap_or_else(|e| e.into_inner());
             for chunk in chunks {
+                if dht.len() >= MAX_LOCAL_DHT_ENTRIES
+                    && !dht.contains_key(&(chunk.ed25519_pk, chunk.salt))
+                    && let Some(evict_k) = dht.keys().next().copied()
+                {
+                    dht.remove(&evict_k);
+                }
                 dht.insert((chunk.ed25519_pk, chunk.salt), chunk.value);
             }
         }
@@ -304,21 +349,24 @@ impl PlaneShareTransport for Bep44MainlinePlane {
             }
         }
 
-        // Fall back to live global Mainline DHT lookup when not yet in local cache!
+        // Fall back to live global Mainline DHT lookup OUTSIDE the mutex!
         #[cfg(feature = "embedded-bep44")]
         #[allow(deprecated)]
-        if found_chunks.is_empty()
-            && !self.local_simulation_only
-            && let Ok(g) = self.live_dht.lock()
-            && let Some(ref dht) = *g
-        {
-            for idx in 0..BEP44_SLOTS_PER_SHARE {
-                let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
-                let pk = sk.verifying_key().to_bytes();
-                if let Some(item) = dht.get_mutable_most_recent(&pk, Some(&salt)) {
-                    found_chunks.push(item.value().to_vec());
-                } else {
-                    break;
+        if found_chunks.is_empty() && !self.local_simulation_only {
+            let dht_opt = self
+                .live_dht
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(dht) = dht_opt {
+                for idx in 0..BEP44_SLOTS_PER_SHARE {
+                    let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
+                    let pk = sk.verifying_key().to_bytes();
+                    if let Some(item) = dht.get_mutable_most_recent(&pk, Some(&salt)) {
+                        found_chunks.push(item.value().to_vec());
+                    } else {
+                        break;
+                    }
                 }
             }
         }

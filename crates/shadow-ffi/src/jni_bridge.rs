@@ -35,7 +35,7 @@ fn is_emergency_wipe_or_lock_cmd(cmd_json: &str) -> bool {
     };
     matches!(
         v.get("cmd").and_then(|c| c.as_str()),
-        Some("panic_wipe_now" | "trigger_locked_panic_wipe" | "lock_vault")
+        Some("panic_wipe_now" | "trigger_locked_panic_wipe" | "lock_vault" | "lock_and_zeroize")
     )
 }
 
@@ -75,7 +75,8 @@ fn dispatch_with_poison_guard(cmd_json: &str) -> String {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let reply = if let Some(ref existing) = *guard {
-            existing.dispatch_json(cmd_json)
+            catch_unwind(AssertUnwindSafe(|| existing.dispatch_json(cmd_json)))
+                .unwrap_or_else(|_| panic_json_fallback())
         } else {
             POISONED_ERR_JSON.to_string()
         };
@@ -112,6 +113,7 @@ fn jbytes_to_zeroizing(
 }
 
 fn panic_json_fallback() -> String {
+    CONTROLLER_POISONED.store(true, Ordering::Release);
     r#"{"status":"error","code":"PANIC_CAUGHT","message":"internal panic caught safely at JNI boundary"}"#
         .to_string()
 }
@@ -305,7 +307,11 @@ pub extern "system" fn Java_org_shadow_app_bridge_ShadowCoreBridge_nativeInitial
         let hidden_opt = (!hidden_b.is_empty()).then_some(hidden_b.as_slice());
         let panic_opt = (!panic_b.is_empty()).then_some(panic_b.as_slice());
         let f2_opt = (!f2_b.is_empty()).then_some(f2_b.as_slice());
-        let ttl_opt = (deadman_ttl_secs > 0).then_some(deadman_ttl_secs as u64);
+        let ttl_opt = if deadman_ttl_secs > 0 {
+            Some(crate::normalize_deadman_ttl(deadman_ttl_secs as u64))
+        } else {
+            None
+        };
 
         let reply = catch_unwind(AssertUnwindSafe(|| match controller() {
             Ok(ctrl) => ctrl.initialize_vault_3slots_raw_bytes(

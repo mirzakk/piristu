@@ -21,7 +21,9 @@ use shadow_crypto::triple_aead::{
 use shadow_transport::adapters::write_secret_file_atomic;
 use shadow_transport::loopback_mixnet::MixnetFabric;
 use shadow_transport::shaper::{ConstantRatePoissonShaper, ShaperConfig};
+use shadow_types::bounded_serde::deserialize_bytes_max;
 use shadow_types::{BlindedEpochId, ShadowError, WireEnvelope};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -38,6 +40,7 @@ const SPOOL_DISK_AAD: &[u8] = b"SHADOW-V5-LOCKED-SPOOL-CONTAINER-2MIB";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InnerSpoolEntry {
     epoch_id: BlindedEpochId,
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 4096>")]
     wire_bytes: Vec<u8>,
 }
 
@@ -46,6 +49,7 @@ struct InnerSpoolEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedSpoolEntry {
     pub kem_ct: HybridKemCiphertext,
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 8192>")]
     pub sealed_inner: Vec<u8>,
 }
 
@@ -184,7 +188,9 @@ impl LockedBackgroundSpooler {
             return;
         }
         if let Ok(meta) = fs::metadata(spool_path) {
-            let len = (meta.len() as usize).clamp(64, FIXED_SPOOL_CONTAINER_BYTES);
+            let len = usize::try_from(meta.len())
+                .unwrap_or(FIXED_SPOOL_CONTAINER_BYTES)
+                .clamp(64, FIXED_SPOOL_CONTAINER_BYTES);
             let mut junk = vec![0u8; len.min(64 * 1024)];
             if let Ok(mut f) = OpenOptions::new().write(true).open(spool_path) {
                 for _ in 0..3 {
@@ -219,20 +225,37 @@ impl LockedBackgroundSpooler {
     }
 
     /// Called ONLY after Real Vault unlock: decrypts both in-RAM and on-disk spooled ciphertexts
-    /// using the private `HybridKemKeypair` and securely wipes RAM + disk!
+    /// using the private `HybridKemKeypair`, deduplicating overlaps, and securely wipes RAM + disk!
     pub fn drain_and_decrypt(
         &mut self,
         private_keypair: &HybridKemKeypair,
         spool_path: Option<&Path>,
     ) -> Result<Vec<(BlindedEpochId, WireEnvelope)>, ShadowError> {
         let mut entries = core::mem::take(&mut self.spooled);
+        let mut seen_digests: HashSet<[u8; 32]> = entries
+            .iter()
+            .map(|e| {
+                let mut h = blake3::Hasher::new();
+                h.update(&e.kem_ct.x25519_ephemeral_pk);
+                h.update(&e.sealed_inner);
+                *h.finalize().as_bytes()
+            })
+            .collect();
         if let Some(path) = spool_path
             && path.exists()
         {
-            if let Ok(mut disk_entries) = read_sealed_disk_container(private_keypair, path) {
-                let remaining = MAX_SPOOLED_ENTRIES.saturating_sub(entries.len());
-                disk_entries.truncate(remaining);
-                entries.append(&mut disk_entries);
+            if let Ok(disk_entries) = read_sealed_disk_container(private_keypair, path) {
+                for entry in disk_entries {
+                    if entries.len() >= MAX_SPOOLED_ENTRIES {
+                        break;
+                    }
+                    let mut h = blake3::Hasher::new();
+                    h.update(&entry.kem_ct.x25519_ephemeral_pk);
+                    h.update(&entry.sealed_inner);
+                    if seen_digests.insert(*h.finalize().as_bytes()) {
+                        entries.push(entry);
+                    }
+                }
             }
             Self::wipe_spool_file_secure(path);
         }
@@ -260,30 +283,39 @@ fn read_sealed_disk_container(
         len_bytes[i] = raw[i] ^ len_mask[i];
     }
     let outer_kem_len = u32::from_be_bytes(len_bytes) as usize;
-    if outer_kem_len == 0 || 20 + outer_kem_len >= raw.len() {
+    let Some(kem_end) = 20usize.checked_add(outer_kem_len) else {
+        raw.zeroize();
+        return Err(ShadowError::Storage("corrupt spool.enc KEM header".into()));
+    };
+    if outer_kem_len == 0 || kem_end >= raw.len() {
         raw.zeroize();
         return Err(ShadowError::Storage("corrupt spool.enc KEM header".into()));
     }
-    let outer_kem_ct: HybridKemCiphertext = postcard::from_bytes(&raw[20..20 + outer_kem_len])
+    let outer_kem_ct: HybridKemCiphertext = postcard::from_bytes(&raw[20..kem_end])
         .map_err(|e| ShadowError::Serialization(e.to_string()))?;
     let outer_key = private_keypair.decapsulate(&outer_kem_ct)?;
     let plain = Zeroizing::new(triple_cascade_open(
         &outer_key,
         &salt,
         SPOOL_DISK_AAD,
-        &raw[20 + outer_kem_len..],
+        &raw[kem_end..],
     )?);
     raw.zeroize();
     if plain.len() < 4 {
         return Err(ShadowError::Storage("truncated spool.enc body".into()));
     }
     let used_len = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]) as usize;
-    if 4 + used_len > plain.len() {
+    let Some(used_end) = 4usize.checked_add(used_len) else {
+        return Err(ShadowError::Storage(
+            "invalid spool.enc payload length".into(),
+        ));
+    };
+    if used_end > plain.len() {
         return Err(ShadowError::Storage(
             "invalid spool.enc payload length".into(),
         ));
     }
-    let entries: Vec<SealedSpoolEntry> = postcard::from_bytes(&plain[4..4 + used_len])
+    let entries: Vec<SealedSpoolEntry> = postcard::from_bytes(&plain[4..used_end])
         .map_err(|e| ShadowError::Serialization(e.to_string()))?;
     Ok(entries)
 }

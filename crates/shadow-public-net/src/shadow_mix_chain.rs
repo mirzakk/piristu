@@ -141,12 +141,14 @@ impl DelayedReleaseQueue {
         epoch_id: BlindedEpochId,
         envelope: WireEnvelope,
     ) -> Result<u64, ShadowError> {
-        let lo = min_delay_ms;
-        let hi = max_delay_ms.max(lo);
-        let span = hi - lo + 1;
+        const MAX_DELAY_MS: u64 = 86_400_000; // 24h hard cap preventing u64 overflow / div-by-zero
+        let lo = min_delay_ms.min(MAX_DELAY_MS);
+        let hi = max_delay_ms.clamp(lo, MAX_DELAY_MS);
+        let span = hi.saturating_sub(lo).saturating_add(1);
         let mut r = [0u8; 8];
         fill_hybrid_random(&mut r)?;
-        let release_at = now_ms.saturating_add(lo + (u64::from_le_bytes(r) % span));
+        let jitter = u64::from_le_bytes(r) % span;
+        let release_at = now_ms.saturating_add(lo.saturating_add(jitter));
         if self.items.len() >= 512 {
             self.items.pop_front();
         }

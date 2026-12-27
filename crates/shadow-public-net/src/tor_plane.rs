@@ -363,22 +363,63 @@ impl TorNostrDeadDropPlane {
 
     /// Open a real anonymous Tor circuit stream to `host:port` (used for `.onion` Nostr relays AND
     /// for Plane 2's **Tor-Proxied Hidden I2P Reseed** so ISP never sees cleartext reseed!).
+    /// Releases `arti_client` mutex BEFORE awaiting network connect (with strict 20s timeout!).
     #[cfg(feature = "embedded-tor")]
     pub async fn open_tor_stream(
         &self,
         host: &str,
         port: u16,
     ) -> Result<arti_client::DataStream, ShadowError> {
-        let guard = self.arti_client.lock().await;
-        let client = guard.as_ref().ok_or_else(|| {
-            ShadowError::Transport("embedded Tor client not bootstrapped yet".into())
-        })?;
-        // Isolate every dead-drop / reseed stream onto a fresh circuit isolation group!
-        let isolated = client.isolated_client();
-        isolated
-            .connect((host, port))
-            .await
-            .map_err(|e| ShadowError::Transport(format!("Tor connect {host}:{port}: {e}")))
+        let isolated = {
+            let guard = self.arti_client.lock().await;
+            let client = guard.as_ref().ok_or_else(|| {
+                ShadowError::Transport("embedded Tor client not bootstrapped yet".into())
+            })?;
+            client.isolated_client()
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            isolated.connect((host, port)),
+        )
+        .await
+        .map_err(|_| ShadowError::Transport(format!("Tor connect timeout {host}:{port}")))?
+        .map_err(|e| ShadowError::Transport(format!("Tor connect {host}:{port}: {e}")))
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    async fn read_ws_upgrade_101<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+        timeout_secs: u64,
+    ) -> Result<(), ShadowError> {
+        use tokio::io::AsyncReadExt;
+        let mut resp_hdr = Vec::with_capacity(256);
+        let mut b = [0u8; 1];
+        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+            while resp_hdr.len() < 4096 {
+                stream
+                    .read_exact(&mut b)
+                    .await
+                    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+                resp_hdr.push(b[0]);
+                if resp_hdr.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Ok::<(), ShadowError>(())
+        })
+        .await
+        .map_err(|_| ShadowError::Transport("Tor Nostr WS upgrade read timeout".into()))??;
+        if !resp_hdr.ends_with(b"\r\n\r\n") {
+            return Err(ShadowError::Transport(
+                "Tor Nostr WS upgrade header exceeded 4096 B or missing CRLFCRLF".into(),
+            ));
+        }
+        if !resp_hdr.starts_with(b"HTTP/1.1 101") {
+            return Err(ShadowError::Transport(
+                "Tor Nostr relay rejected WS upgrade".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Perform an authenticated RFC 6455 WebSocket `EVENT` publish directly over an isolated Tor
@@ -402,7 +443,7 @@ impl TorNostrDeadDropPlane {
         use_tls: bool,
         event_json: &str,
     ) -> Result<(), ShadowError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let mut ws_nonce = [0u8; 16];
         fill_hybrid_random(&mut ws_nonce)?;
         let ws_key = B64.encode(ws_nonce);
@@ -433,37 +474,45 @@ impl TorNostrDeadDropPlane {
             let connector = tokio_rustls::TlsConnector::from(tls_cfg);
             let server_name = rustls_pki_types::ServerName::try_from(relay_host.to_string())
                 .map_err(|_| ShadowError::Transport("invalid Tor relay TLS SNI".into()))?;
-            let mut tls = connector
-                .connect(server_name, tor_stream)
-                .await
-                .map_err(|e| ShadowError::Transport(format!("Tor relay TLS 1.3 handshake: {e}")))?;
-            tls.write_all(upgrade_req.as_bytes())
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            let mut hdr = [0u8; 256];
-            let _ = tls.read(&mut hdr).await;
-            tls.write_all(&ws_frame)
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            tls.flush()
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            let mut tls = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                connector.connect(server_name, tor_stream),
+            )
+            .await
+            .map_err(|_| ShadowError::Transport("Tor relay TLS 1.3 handshake timeout".into()))?
+            .map_err(|e| ShadowError::Transport(format!("Tor relay TLS 1.3 handshake: {e}")))?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tls.write_all(upgrade_req.as_bytes()),
+            )
+            .await
+            .map_err(|_| ShadowError::Transport("Tor relay WS upgrade write timeout".into()))?
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            Self::read_ws_upgrade_101(&mut tls, 10).await?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tls.write_all(&ws_frame).await?;
+                tls.flush().await
+            })
+            .await
+            .map_err(|_| ShadowError::Transport("Tor relay WS publish timeout".into()))?
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
         } else {
             let mut plain = tor_stream;
-            plain
-                .write_all(upgrade_req.as_bytes())
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            let mut hdr = [0u8; 256];
-            let _ = plain.read(&mut hdr).await;
-            plain
-                .write_all(&ws_frame)
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            plain
-                .flush()
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                plain.write_all(upgrade_req.as_bytes()),
+            )
+            .await
+            .map_err(|_| ShadowError::Transport("Tor relay WS upgrade write timeout".into()))?
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            Self::read_ws_upgrade_101(&mut plain, 10).await?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                plain.write_all(&ws_frame).await?;
+                plain.flush().await
+            })
+            .await
+            .map_err(|_| ShadowError::Transport("Tor relay WS publish timeout".into()))?
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
         }
         Ok(())
     }
@@ -563,7 +612,7 @@ impl TorNostrDeadDropPlane {
         relay_host: &str,
         bucket: &KAnonBucketTag,
     ) -> Result<Vec<EphemeralNostrDeadDrop>, ShadowError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let mut ws_nonce = [0u8; 16];
         fill_hybrid_random(&mut ws_nonce)?;
         let ws_key = B64.encode(ws_nonce);
@@ -574,24 +623,8 @@ impl TorNostrDeadDropPlane {
             .write_all(upgrade_req.as_bytes())
             .await
             .map_err(|e| ShadowError::Transport(e.to_string()))?;
-        // Read HTTP 101 response header up to \r\n\r\n
-        let mut resp_hdr = Vec::with_capacity(256);
-        let mut b = [0u8; 1];
-        while resp_hdr.len() < 4096 {
-            stream
-                .read_exact(&mut b)
-                .await
-                .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            resp_hdr.push(b[0]);
-            if resp_hdr.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        if !resp_hdr.starts_with(b"HTTP/1.1 101") {
-            return Err(ShadowError::Transport(
-                "Tor Nostr relay rejected WS upgrade".into(),
-            ));
-        }
+        // Read bounded HTTP 101 response header up to \r\n\r\n with strict timeout!
+        Self::read_ws_upgrade_101(stream, 10).await?;
 
         let sub_id = format!("sh_{:02x}{:02x}", ws_nonce[0], ws_nonce[1]);
         let req_json = EphemeralNostrDeadDrop::build_kanon_req_json(&sub_id, bucket);
@@ -664,9 +697,11 @@ impl TorNostrDeadDropPlane {
                 if let Ok(tls_cfg) =
                     crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()
                     && let Ok(sni) = rustls_pki_types::ServerName::try_from(host.clone())
-                    && let Ok(mut tls) = tokio_rustls::TlsConnector::from(tls_cfg)
-                        .connect(sni, tor_stream)
-                        .await
+                    && let Ok(Ok(mut tls)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        tokio_rustls::TlsConnector::from(tls_cfg).connect(sni, tor_stream),
+                    )
+                    .await
                 {
                     Self::poll_ws_bucket_over_stream(&mut tls, &host, bucket).await
                 } else {
@@ -693,6 +728,10 @@ impl TorNostrDeadDropPlane {
         }
         ingested
     }
+    pub fn set_disabled(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Disabled;
+    }
+
     pub fn on_roaming_purge(&self) {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "embedded-tor")]
@@ -854,9 +893,12 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
                         let events_res = if use_tls {
                             if let Ok(tls_cfg) = crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()
                                 && let Ok(sni) = rustls_pki_types::ServerName::try_from(host.clone())
-                                && let Ok(mut tls) = tokio_rustls::TlsConnector::from(tls_cfg)
-                                    .connect(sni, tor_stream)
-                                    .await
+                                && let Ok(Ok(mut tls)) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(12),
+                                    tokio_rustls::TlsConnector::from(tls_cfg)
+                                        .connect(sni, tor_stream),
+                                )
+                                .await
                             {
                                 Self::poll_ws_bucket_over_stream(&mut tls, &host, &bucket_clone).await
                             } else {

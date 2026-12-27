@@ -15,6 +15,7 @@
 use crate::voice_note::VOICE_SAMPLE_RATE_HZ;
 use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_types::ShadowError;
+use zeroize::Zeroizing;
 
 /// All global 50 Hz & 60 Hz power-grid harmonics up to 800 Hz scrubbed simultaneously (Hz).
 pub const ENF_NOTCH_HARMONICS_HZ: [f64; 27] = [
@@ -234,19 +235,19 @@ impl EnfAndMicScrubber {
         if pcm.is_empty() {
             return Ok(Vec::new());
         }
-        let mut seed = [0u8; 32];
-        fill_hybrid_random(&mut seed)?;
+        let mut seed = Zeroizing::new([0u8; 32]);
+        fill_hybrid_random(&mut *seed)?;
         let mut xof = blake3::Hasher::new_keyed(&seed)
             .update(b"SHADOW-ENF-TPDF-DITHER-V2")
             .finalize_xof();
-        let mut d_buf = [0u8; 1024];
+        let mut d_buf = Zeroizing::new([0u8; 1024]);
         let mut d_pos = d_buf.len();
 
         let mut out = Vec::with_capacity(pcm.len());
         for &s in pcm {
             let v = self.filter_sample(s);
             if d_pos + 2 > d_buf.len() {
-                xof.fill(&mut d_buf);
+                xof.fill(&mut *d_buf);
                 d_pos = 0;
             }
             let r1 = (f64::from(d_buf[d_pos]) / 255.0) - 0.5;

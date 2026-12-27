@@ -9,6 +9,7 @@ fn rt_and_store() -> (&'static tokio::runtime::Runtime, &'static Arc<BlindedSlot
     static STORE: OnceLock<Arc<BlindedSlotStore>> = OnceLock::new();
     let rt = RT.get_or_init(|| {
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
     });

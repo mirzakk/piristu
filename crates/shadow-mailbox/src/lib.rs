@@ -144,14 +144,18 @@ impl MailboxCapability {
         );
     }
 
-    /// Force-advance base epoch for missing-epoch resynchronization (`VLN-45`).
+    /// Force-advance base epoch for missing-epoch resynchronization (bounded skip prevents CPU hang).
     pub fn force_advance_to(&mut self, consumed: &mut BTreeSet<u64>, target_epoch: u64) {
-        while self.epoch < target_epoch {
+        const MAX_ADVANCE_STEPS: u64 = 4096;
+        let capped_target = target_epoch.min(self.epoch.saturating_add(MAX_ADVANCE_STEPS));
+        while self.epoch < capped_target {
             consumed.remove(&self.epoch);
             self.advance_epoch();
         }
-        while consumed.remove(&self.epoch) {
+        let mut drained = 0u64;
+        while drained < MAX_ADVANCE_STEPS && consumed.remove(&self.epoch) {
             self.advance_epoch();
+            drained += 1;
         }
     }
 

@@ -209,16 +209,16 @@ pub fn sp800_90b_health_check_samples(samples: &[u8]) -> bool {
         return false;
     }
 
-    // Adaptive Proportion Test (SP 800-90B §4.4.2): check dominant byte proportion within window.
-    let anchor = samples[0];
-    let mut matches = 0usize;
-    for &s in &samples[1..] {
-        if s == anchor {
-            matches += 1;
-        }
+    // Adaptive Proportion Test (SP 800-90B §4.4.2): check max byte frequency across ALL 256 symbols.
+    let mut freqs = [0u16; 256];
+    let mut max_count = 0usize;
+    for &s in samples {
+        let idx = usize::from(s);
+        freqs[idx] = freqs[idx].saturating_add(1);
+        max_count = max_count.max(usize::from(freqs[idx]));
     }
     let apt_cutoff = (samples.len() * 3) / 4; // 48 of 64
-    matches < apt_cutoff
+    max_count < apt_cutoff
 }
 
 fn harvest_cpu_jitter_16_checked() -> ([u8; 16], bool) {

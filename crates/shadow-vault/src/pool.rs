@@ -267,6 +267,25 @@ struct SlotManifest {
     standby_shred_blocks: Vec<u64>,
 }
 
+impl Zeroize for SlotManifest {
+    fn zeroize(&mut self) {
+        self.generation.zeroize();
+        for ext in self.streams.values_mut() {
+            ext.zeroize();
+        }
+        self.streams.clear();
+        if let Some(ref mut d) = self.decoy_reblind {
+            d.zeroize();
+        }
+        self.decoy_reblind = None;
+        if let Some(ref mut h) = self.hidden_reblind {
+            h.zeroize();
+        }
+        self.hidden_reblind = None;
+        self.standby_shred_blocks.zeroize();
+    }
+}
+
 /// Per-stream extent with an ephemeral 32-byte `extent_key` providing true At-Rest Forward Secrecy!
 /// Shredding or updating a stream deletes & zeroizes its `extent_key`, cryptographically erasing
 /// historical data even against post-compromise extraction of `master_block_key`!
@@ -629,24 +648,29 @@ impl UnifiedExtentPool {
         self.flush_superblock_in_place(idx)
     }
 
-    /// Dynamically update the Dead-Man Inactivity TTL (`FUT-13`) and rotate BOTH A & B superblocks immediately!
+    /// Dynamically update the Dead-Man Inactivity TTL (`FUT-13`) and rotate verified A & B superblocks immediately!
     pub fn update_deadman_inactivity_ttl(
         &mut self,
         new_ttl_secs: Option<u64>,
     ) -> Result<(), ShadowError> {
-        self.config.deadman_inactivity_ttl_secs = new_ttl_secs;
         let hw = self.hardware_pepper.clone();
-        let (meta, _) = self.read_verified_deadman_full(&hw);
-        let now = now_unix_secs();
-        let updated = DeadmanMeta {
-            fail_count: meta.fail_count,
-            last_unlock_unix: meta.last_unlock_unix.max(now),
-            inactivity_ttl_secs: new_ttl_secs.unwrap_or(0),
-            container_seq: meta.container_seq,
+        let Some((meta, _)) = self.try_read_verified_deadman_full(&hw) else {
+            return Err(ShadowError::VaultAuthFailed);
         };
+        self.config.deadman_inactivity_ttl_secs = new_ttl_secs;
+        let now = now_unix_secs();
+        let monotonic_unlock = meta.last_unlock_unix.max(now);
         for sb_idx in 0..2 {
-            rotate_superblock_in_place(self.superblock_mut(sb_idx), &hw, updated)?;
-            self.flush_superblock_in_place(sb_idx)?;
+            if let Ok(sb_meta) = read_deadman_meta(self.superblock(sb_idx), &hw) {
+                let updated = DeadmanMeta {
+                    fail_count: sb_meta.fail_count.max(meta.fail_count),
+                    last_unlock_unix: monotonic_unlock,
+                    inactivity_ttl_secs: new_ttl_secs.unwrap_or(0),
+                    container_seq: sb_meta.container_seq,
+                };
+                rotate_superblock_in_place(self.superblock_mut(sb_idx), &hw, updated)?;
+                self.flush_superblock_in_place(sb_idx)?;
+            }
         }
         Ok(())
     }
@@ -714,12 +738,12 @@ impl UnifiedExtentPool {
     ) -> Result<UnlockedSlotHandle, ShadowError> {
         self.remember_hardware_pepper(creds.hardware_pepper);
         let mut kdf_cache = HashMap::new();
-        if let Ok((existing, sb_idx)) =
+        if let Ok((existing, _sb_idx)) =
             self.try_unlock_specific_slot_best(slot, creds, &mut kdf_cache)
         {
             self.partition_seed = existing.partition_seed;
             let (_, freshest_sb) = self.read_verified_deadman_full(creds.hardware_pepper);
-            self.set_active_sb(freshest_sb.max(sb_idx).min(1));
+            self.set_active_sb(freshest_sb);
             return Ok(existing);
         }
 
@@ -775,8 +799,12 @@ impl UnifiedExtentPool {
     ) -> Result<UnlockedSlotHandle, ShadowError> {
         let now = now_unix_secs();
 
-        // 0. Check Dead-Man Inactivity TTL BEFORE granting access!
-        let (prev_meta, freshest_sb) = self.read_verified_deadman_full(creds.hardware_pepper);
+        // 0. Require at least ONE verified superblock under `hardware_pepper` BEFORE modifying anything!
+        let Some((prev_meta, freshest_sb)) =
+            self.try_read_verified_deadman_full(creds.hardware_pepper)
+        else {
+            return Err(ShadowError::VaultAuthFailed);
+        };
         if prev_meta.inactivity_ttl_secs > 0
             && prev_meta.last_unlock_unix > 0
             && now.saturating_sub(prev_meta.last_unlock_unix) >= prev_meta.inactivity_ttl_secs
@@ -787,9 +815,12 @@ impl UnifiedExtentPool {
 
         let mut kdf_cache: HashMap<[u8; 32], SecretBytes<32>> = HashMap::new();
 
-        // 1. Check Panic Wipe PIN against either intact superblock
+        // 1. Check Panic Wipe PIN against verified superblocks
         for sb_idx in 0..2 {
             let hdr = self.superblock(sb_idx);
+            if read_deadman_meta(hdr, creds.hardware_pepper).is_err() {
+                continue;
+            }
             let sb_nonce = read_sb_nonce(hdr);
             let (panic_salt, panic_tag) =
                 read_unmasked_panic(hdr, creds.hardware_pepper, &sb_nonce);
@@ -824,30 +855,52 @@ impl UnifiedExtentPool {
                     .unwrap_or(prev_meta.inactivity_ttl_secs);
                 // Anti-clock-rollback guard: `last_unlock_unix` NEVER moves backward!
                 let monotonic_unlock = prev_meta.last_unlock_unix.max(now);
+                let freshest_snapshot = self.superblock(freshest_sb).to_vec();
                 for sb_idx in 0..2 {
-                    let sb_seq = read_deadman_meta(self.superblock(sb_idx), creds.hardware_pepper)
-                        .map(|m| m.container_seq)
-                        .unwrap_or(prev_meta.container_seq);
-                    if rotate_superblock_in_place(
-                        self.superblock_mut(sb_idx),
-                        creds.hardware_pepper,
-                        DeadmanMeta {
-                            fail_count: 0,
-                            last_unlock_unix: monotonic_unlock,
-                            inactivity_ttl_secs: ttl,
-                            container_seq: sb_seq,
-                        },
-                    )
-                    .is_ok()
-                    {
-                        let _ = self.flush_superblock_in_place(sb_idx);
+                    match read_deadman_meta(self.superblock(sb_idx), creds.hardware_pepper) {
+                        Ok(sb_meta) => {
+                            if rotate_superblock_in_place(
+                                self.superblock_mut(sb_idx),
+                                creds.hardware_pepper,
+                                DeadmanMeta {
+                                    fail_count: 0,
+                                    last_unlock_unix: monotonic_unlock,
+                                    inactivity_ttl_secs: ttl,
+                                    container_seq: sb_meta.container_seq,
+                                },
+                            )
+                            .is_ok()
+                            {
+                                let _ = self.flush_superblock_in_place(sb_idx);
+                            }
+                        }
+                        Err(_) => {
+                            // Torn/corrupt alternate superblock: heal from verified `freshest_sb`
+                            // with a strictly lower container_seq and fresh rotated `sb_nonce`!
+                            self.superblock_mut(sb_idx)
+                                .copy_from_slice(&freshest_snapshot);
+                            if rotate_superblock_in_place(
+                                self.superblock_mut(sb_idx),
+                                creds.hardware_pepper,
+                                DeadmanMeta {
+                                    fail_count: 0,
+                                    last_unlock_unix: monotonic_unlock,
+                                    inactivity_ttl_secs: ttl,
+                                    container_seq: prev_meta.container_seq.saturating_sub(1),
+                                },
+                            )
+                            .is_ok()
+                            {
+                                let _ = self.flush_superblock_in_place(sb_idx);
+                            }
+                        }
                     }
                 }
                 return Ok(handle);
             }
         }
 
-        // 3. Increment dead-man fail count with FRESH rotated `sb_nonce` across BOTH A & B superblocks!
+        // 3. Increment dead-man fail count with FRESH rotated `sb_nonce` on verified superblocks ONLY!
         let fails = prev_meta.fail_count.saturating_add(1);
         if self.config.max_failed_attempts > 0 && fails >= self.config.max_failed_attempts {
             self.crypto_shred_all()?;
@@ -858,25 +911,27 @@ impl UnifiedExtentPool {
             .deadman_inactivity_ttl_secs
             .unwrap_or(prev_meta.inactivity_ttl_secs);
         for sb_idx in 0..2 {
-            let sb_seq = read_deadman_meta(self.superblock(sb_idx), creds.hardware_pepper)
-                .map(|m| m.container_seq)
-                .unwrap_or(prev_meta.container_seq);
-            let _ = rotate_superblock_in_place(
-                self.superblock_mut(sb_idx),
-                creds.hardware_pepper,
-                DeadmanMeta {
-                    fail_count: fails,
-                    last_unlock_unix: prev_meta.last_unlock_unix,
-                    inactivity_ttl_secs: ttl,
-                    container_seq: sb_seq,
-                },
-            );
-            let _ = self.flush_superblock_in_place(sb_idx);
+            if let Ok(sb_meta) = read_deadman_meta(self.superblock(sb_idx), creds.hardware_pepper) {
+                let _ = rotate_superblock_in_place(
+                    self.superblock_mut(sb_idx),
+                    creds.hardware_pepper,
+                    DeadmanMeta {
+                        fail_count: fails,
+                        last_unlock_unix: prev_meta.last_unlock_unix,
+                        inactivity_ttl_secs: ttl,
+                        container_seq: sb_meta.container_seq,
+                    },
+                );
+                let _ = self.flush_superblock_in_place(sb_idx);
+            }
         }
         Err(ShadowError::VaultAuthFailed)
     }
 
-    fn read_verified_deadman_full(&self, hardware_pepper: &[u8]) -> (DeadmanMeta, usize) {
+    fn try_read_verified_deadman_full(
+        &self,
+        hardware_pepper: &[u8],
+    ) -> Option<(DeadmanMeta, usize)> {
         let mut best_meta = DeadmanMeta {
             fail_count: 0,
             last_unlock_unix: 0,
@@ -899,7 +954,20 @@ impl UnifiedExtentPool {
                 }
             }
         }
-        (best_meta, freshest_sb)
+        best_seq.map(|_| (best_meta, freshest_sb))
+    }
+
+    fn read_verified_deadman_full(&self, hardware_pepper: &[u8]) -> (DeadmanMeta, usize) {
+        self.try_read_verified_deadman_full(hardware_pepper)
+            .unwrap_or((
+                DeadmanMeta {
+                    fail_count: 0,
+                    last_unlock_unix: 0,
+                    inactivity_ttl_secs: 0,
+                    container_seq: 0,
+                },
+                self.active_sb(),
+            ))
     }
 
     /// Nuclear instant crypto-shredding:
@@ -1024,12 +1092,16 @@ impl UnifiedExtentPool {
             .try_into()
             .map_err(|_| ShadowError::VaultAuthFailed)?;
         let len = u32::from_be_bytes(len_arr) as usize;
-        if 4 + len > plain.len() {
+        let Some(end) = 4usize.checked_add(len) else {
+            plain.zeroize();
+            return Err(ShadowError::VaultAuthFailed);
+        };
+        if end > plain.len() {
             plain.zeroize();
             return Err(ShadowError::VaultAuthFailed);
         }
         let parsed: SlotHeaderPayload =
-            postcard::from_bytes(&plain[4..4 + len]).map_err(|_| ShadowError::VaultAuthFailed)?;
+            postcard::from_bytes(&plain[4..end]).map_err(|_| ShadowError::VaultAuthFailed)?;
         plain.zeroize();
 
         let header_key = PinnedSecret::new(*header_key_raw.as_bytes());
@@ -1080,9 +1152,10 @@ impl UnifiedExtentPool {
                     && let Ok(len_arr) = plain[..4].try_into()
                 {
                     let len = u32::from_be_bytes(len_arr) as usize;
-                    if 4 + len <= plain.len()
+                    if let Some(end) = 4usize.checked_add(len)
+                        && end <= plain.len()
                         && let Ok(parsed) =
-                            postcard::from_bytes::<SlotHeaderPayload>(&plain[4..4 + len])
+                            postcard::from_bytes::<SlotHeaderPayload>(&plain[4..end])
                         && best
                             .as_ref()
                             .is_none_or(|(_, b)| parsed.manifest_generation > b.manifest_generation)
@@ -1382,54 +1455,47 @@ impl UnlockedSlotHandle {
     }
 
     /// Write a stream encrypted under a BRAND-NEW ephemeral 32-byte `extent_key` (At-Rest Forward Secrecy!).
+    /// Fully atomic: old stream extent & key are preserved untouched if block allocation or disk write fails!
     pub fn write_stream_bytes(
         &mut self,
         pool: &mut UnifiedExtentPool,
         stream_name: &[u8],
         data: &[u8],
     ) -> Result<(), ShadowError> {
-        let old_blocks = self
-            .manifest
-            .streams
-            .remove(stream_name)
-            .map(|mut e| {
-                let blocks = core::mem::take(&mut e.blocks);
-                e.zeroize();
-                blocks
-            })
-            .unwrap_or_default();
-        // CRITICAL: Record old blocks in `pending_shred_blocks` BEFORE computing `owned_blocks()`
-        // so `write_chain_blocks` can NEVER reallocate an old block that is queued for shredding!
-        self.pending_shred_blocks.extend(old_blocks);
-
-        self.manifest.generation += 1;
-        let generation = self.manifest.generation;
+        let next_generation = self.manifest.generation.saturating_add(1);
 
         // Fresh random per-extent key guarantees post-compromise forward secrecy when stream is later shredded!
-        let mut extent_key = [0u8; 32];
-        fill_hybrid_random(&mut extent_key)?;
+        let mut extent_key = Zeroizing::new([0u8; 32]);
+        fill_hybrid_random(&mut *extent_key)?;
         let chain_key = derive_extent_chain_key(self.master_block_key.as_bytes(), &extent_key);
 
+        // `owned_blocks()` STILL includes the old stream's blocks so `write_chain_blocks`
+        // can NEVER overwrite live blocks before the new extent succeeds and commits!
         let mut owned = self.owned_blocks();
         let (head_block, new_blocks) = write_chain_blocks(
             pool,
             self.slot,
             chain_key.as_bytes(),
             data,
-            generation,
+            next_generation,
             &mut owned,
         )?;
 
-        self.manifest.streams.insert(
+        // Commit in-memory state ONLY after all new blocks are written successfully!
+        self.manifest.generation = next_generation;
+        if let Some(mut old_ext) = self.manifest.streams.insert(
             stream_name.to_vec(),
             StreamExtent {
                 head_block,
                 blocks: new_blocks,
-                generation,
-                extent_key,
+                generation: next_generation,
+                extent_key: *extent_key,
             },
-        );
-        extent_key.zeroize();
+        ) {
+            self.pending_shred_blocks
+                .extend(core::mem::take(&mut old_ext.blocks));
+            old_ext.zeroize();
+        }
         Ok(())
     }
 
@@ -1473,21 +1539,26 @@ impl UnlockedSlotHandle {
     /// Crash-safe atomic A/B ping-pong commit with:
     /// - Monotonic `container_seq` arbitration (zero `DuressDecoy` rollback of `Real`!),
     /// - Fresh rotating `sb_nonce` + re-blinded `slot_salt`s (0 identical bytes between A & B, 0 `T1⊕T2` reuse!),
+    /// - Full failure atomicity (in-memory manifest/shred queues untouched if disk write or fsync fails!),
     /// - Immediate overwrite + `sync_data_file()` of shredded blocks!
     pub fn commit_root(&mut self, pool: &mut UnifiedExtentPool) -> Result<(), ShadowError> {
-        let old_manifest_blocks = self.manifest_blocks.clone();
-        let to_shred = core::mem::take(&mut self.manifest.standby_shred_blocks);
-        let mut next_standby = core::mem::take(&mut self.pending_shred_blocks);
-        next_standby.extend(old_manifest_blocks);
-        self.manifest.standby_shred_blocks = next_standby;
+        let to_shred = self.manifest.standby_shred_blocks.clone();
+        let mut next_standby = self.pending_shred_blocks.clone();
+        next_standby.extend(self.manifest_blocks.iter().copied());
+        let generation = self.manifest.generation.saturating_add(1);
 
-        self.manifest.generation += 1;
-        let generation = self.manifest.generation;
-
+        let mut staged_manifest = SlotManifest {
+            generation,
+            streams: self.manifest.streams.clone(),
+            decoy_reblind: self.manifest.decoy_reblind.clone(),
+            hidden_reblind: self.manifest.hidden_reblind.clone(),
+            standby_shred_blocks: next_standby.clone(),
+        };
         let manifest_bytes = Zeroizing::new(
-            postcard::to_allocvec(&self.manifest)
+            postcard::to_allocvec(&staged_manifest)
                 .map_err(|e| ShadowError::Serialization(e.to_string()))?,
         );
+        staged_manifest.zeroize();
 
         let mut owned = self.owned_blocks();
         for &b in &to_shred {
@@ -1620,11 +1691,19 @@ impl UnlockedSlotHandle {
         let tail_start = slot_header_offset(SLOT_COUNT);
         fill_hybrid_random(&mut next_hdr[tail_start..HEADER_BLOCK_BYTES])?;
 
+        let prev_next_sb = pool.superblock(next_sb).to_vec();
         pool.superblock_mut(next_sb).copy_from_slice(&next_hdr);
-        // Barrier 2: Flush alternate superblock durably to disk BEFORE shredding old blocks!
-        pool.flush_superblock_in_place(next_sb)?;
+        // Barrier 2: Flush alternate superblock durably to disk BEFORE updating in-memory state or shredding!
+        if let Err(e) = pool.flush_superblock_in_place(next_sb) {
+            pool.superblock_mut(next_sb).copy_from_slice(&prev_next_sb);
+            return Err(e);
+        }
         pool.set_active_sb(next_sb);
 
+        // Superblock flip succeeded durably -> commit in-memory manifest & shred queues!
+        self.manifest.generation = generation;
+        self.manifest.standby_shred_blocks = next_standby;
+        self.pending_shred_blocks.clear();
         self.manifest_head_block = new_head;
         self.manifest_blocks = new_blocks;
 
@@ -1777,12 +1856,15 @@ fn read_chain_blocks(
             .map_err(|_| ShadowError::Storage("invalid block len".into()))?;
         let next_block = u64::from_be_bytes(next_arr);
         let used_len = u32::from_be_bytes(len_arr) as usize;
-        if 12 + used_len > plain.len() {
+        let end = 12usize
+            .checked_add(used_len)
+            .ok_or_else(|| ShadowError::Storage("corrupted block payload length".into()))?;
+        if end > plain.len() {
             return Err(ShadowError::Storage(
                 "corrupted block payload length".into(),
             ));
         }
-        out.extend_from_slice(&plain[12..12 + used_len]);
+        out.extend_from_slice(&plain[12..end]);
         visited.push(cur);
         cur = next_block;
     }
@@ -1859,11 +1941,11 @@ fn derive_kdf_key(
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(32))
         .map_err(|_| ShadowError::Crypto("invalid Argon2id params"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     argon
-        .hash_password_into(combined.as_bytes(), salt, &mut out)
+        .hash_password_into(combined.as_bytes(), salt, &mut *out)
         .map_err(|_| ShadowError::Crypto("Argon2id derivation failed"))?;
-    Ok(SecretBytes::from_array(out))
+    Ok(SecretBytes::from_array(*out))
 }
 
 fn slot_header_offset(idx: usize) -> usize {

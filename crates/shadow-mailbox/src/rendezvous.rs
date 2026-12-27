@@ -304,15 +304,39 @@ pub struct GroupJoinRequestInner {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedGroupJoinRequest {
     pub kem_ct: HybridKemCiphertext,
+    #[serde(deserialize_with = "shadow_types::bounded_serde::deserialize_bytes_max::<_, 65536>")]
     pub ciphertext: Vec<u8>,
 }
 
-/// Joiner verifies invite signature & expiry, then builds a hybrid PQ sealed join request!
+/// Joiner verifies invite signature & expiry at `now_unix`, then builds a hybrid PQ sealed join request!
+pub fn build_group_join_request_at(
+    invite: &GroupJoinInvite,
+    joiner_key_package: PqMlsKeyPackage,
+    reply_surb: SurbReplyCarrier,
+    now_unix: u64,
+) -> Result<SealedGroupJoinRequest, ShadowError> {
+    invite.verify_at(now_unix)?;
+    let inner = GroupJoinRequestInner {
+        token_id: invite.token_id,
+        invite_capability_mac: invite.invite_capability_mac,
+        joiner_key_package,
+        reply_surb,
+    };
+    let raw =
+        postcard::to_allocvec(&inner).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+    let (kem_ct, key) = encapsulate(&invite.admin_join_hybrid_pk)?;
+    let ciphertext = seal(&key, &invite.group_id.0, &raw)?;
+    Ok(SealedGroupJoinRequest { kem_ct, ciphertext })
+}
+
+/// Joiner verifies invite signature (and non-zero expiry), then builds a hybrid PQ sealed join request!
 pub fn build_group_join_request(
     invite: &GroupJoinInvite,
     joiner_key_package: PqMlsKeyPackage,
     reply_surb: SurbReplyCarrier,
 ) -> Result<SealedGroupJoinRequest, ShadowError> {
+    // Always verify cryptographic signature & non-zero expiry even when caller does not pass wall clock!
+    invite.verify_at(invite.expires_at_unix)?;
     let inner = GroupJoinRequestInner {
         token_id: invite.token_id,
         invite_capability_mac: invite.invite_capability_mac,

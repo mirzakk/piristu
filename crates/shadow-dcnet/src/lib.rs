@@ -30,6 +30,7 @@ use shadow_crypto::dual_prf::dual_prf_combine_parts;
 use shadow_crypto::entropy::hybrid_random_array;
 use shadow_crypto::kem::{HybridKemCiphertext, HybridKemKeypair, HybridKemPublicKey, encapsulate};
 use shadow_crypto::slh_dsa::{DualSignature, DualSigningKeypair, DualVerifyingKey};
+use shadow_types::bounded_serde::deserialize_vec_max;
 use shadow_types::{SecretBytes, ShadowError};
 use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
@@ -38,6 +39,64 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub const MAX_DCNET_MEMBERS: usize = 32;
 pub const MIN_DCNET_MEMBERS: usize = 3; // Rejects zero-anonymity 2-member rings (`PRT-24`)!
 pub const RESERVATION_SLOTS: usize = 16;
+const MAX_DCNET_SLOT_BYTES: usize = 65_536;
+
+fn deserialize_bounded_slot_vecs<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct VisitorImpl;
+    impl<'de> serde::de::Visitor<'de> for VisitorImpl {
+        type Value = Vec<Vec<u8>>;
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "at most {RESERVATION_SLOTS} DC-Net slot buffers")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(RESERVATION_SLOTS));
+            while let Some(slot) = seq.next_element::<Vec<u8>>()? {
+                if out.len() >= RESERVATION_SLOTS {
+                    return Err(serde::de::Error::custom("too many DC-Net slots"));
+                }
+                if slot.len() > MAX_DCNET_SLOT_BYTES {
+                    return Err(serde::de::Error::custom("DC-Net slot exceeds 64 KiB cap"));
+                }
+                out.push(slot);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(VisitorImpl)
+}
+
+fn deserialize_peer_digest_map<'de, D>(deserializer: D) -> Result<BTreeMap<u8, [u8; 32]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct VisitorImpl;
+    impl<'de> serde::de::Visitor<'de> for VisitorImpl {
+        type Value = BTreeMap<u8, [u8; 32]>;
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "at most {MAX_DCNET_MEMBERS} DC-Net peer digest entries")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<u8, [u8; 32]>()? {
+                if out.len() >= MAX_DCNET_MEMBERS {
+                    return Err(serde::de::Error::custom("too many DC-Net peer map entries"));
+                }
+                out.insert(k, v);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_map(VisitorImpl)
+}
 
 /// Pairwise seed establishment envelope (`MIS-08`, `FAZ 5`: domain-bound hybrid `X25519 + ML-KEM-1024`!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +229,7 @@ impl DcNetPairwiseSetup {
 pub struct DcNetReservation {
     pub member_id: u8,
     pub round_id: u64,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, u8, 32>")]
     pub active_members: Vec<u8>,
     pub masked_slot_votes: [u8; RESERVATION_SLOTS],
     /// Commitment to member's raw `{0,1}` vote vector (enables verifiable anti-jamming blame!).
@@ -182,10 +242,13 @@ pub struct DcNetReservation {
 pub struct DcNetSubmission {
     pub member_id: u8,
     pub round_id: u64,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, u8, 32>")]
     pub active_members: Vec<u8>,
     /// Multi-slot masked broadcast buffers (one `slot_bytes` slot per granted Phase-1 reservation!).
+    #[serde(deserialize_with = "deserialize_bounded_slot_vecs")]
     pub masked_slots: Vec<Vec<u8>>,
     /// Per-peer commitments to this round's pairwise pads (enables privacy-preserving blame — `VLN-19`!).
+    #[serde(deserialize_with = "deserialize_peer_digest_map")]
     pub pad_commitments: BTreeMap<u8, [u8; 32]>,
     /// Cryptographic binding commitment tying `masked_slots` directly to `pad_commitments` (`FAZ 5`).
     #[serde(default)]
@@ -201,6 +264,7 @@ pub struct BlamePairOpening {
     pub member_id: u8,
     pub peer_id: u8,
     pub round_id: u64,
+    #[serde(deserialize_with = "deserialize_bounded_slot_vecs")]
     pub pairwise_round_pads: Vec<Vec<u8>>,
     pub signature: DualSignature,
 }
@@ -257,6 +321,7 @@ impl DcNetSubmission {
 pub struct RoundBlameReveal {
     pub member_id: u8,
     pub round_id: u64,
+    #[serde(deserialize_with = "deserialize_peer_digest_map")]
     pub peer_pad_digests: BTreeMap<u8, [u8; 32]>,
     pub signature: DualSignature,
 }
@@ -313,9 +378,12 @@ impl DcNetMember {
         pairwise_seeds: BTreeMap<u8, SecretBytes<32>>,
     ) -> Result<Self, ShadowError> {
         let min_ring = min_anonymity_set.max(MIN_DCNET_MEMBERS);
-        if pairwise_seeds.len() + 1 < min_ring || pairwise_seeds.len() >= MAX_DCNET_MEMBERS {
+        if pairwise_seeds.contains_key(&self_id)
+            || pairwise_seeds.len() + 1 < min_ring
+            || pairwise_seeds.len() >= MAX_DCNET_MEMBERS
+        {
             return Err(ShadowError::Group(
-                "DC-Net cell violates minimum anonymity-set floor (>= 3) or max cap (32)".into(),
+                "DC-Net cell violates minimum anonymity-set floor (>= 3), max cap (32), or contains self_id".into(),
             ));
         }
         Ok(Self {
@@ -722,6 +790,16 @@ pub fn aggregate_dcnet_multi_slot_round(
                 "duplicate or non-active DC-Net member submission".into(),
             ));
         }
+        // Require exact peer-set equality on `pad_commitments` (active_members \ {member_id})
+        // so a jammer cannot omit commitments to evade blame or frame honest peers!
+        if sub.pad_commitments.len() + 1 != active_set.len()
+            || sub.pad_commitments.contains_key(&sub.member_id)
+            || !sub.pad_commitments.keys().all(|p| active_set.contains(p))
+        {
+            return Err(ShadowError::Group(
+                "DC-Net submission pad_commitments must cover exact set of active peers".into(),
+            ));
+        }
         if sub.masked_slots.len() != expected_num_slots {
             return Err(ShadowError::Group("mismatched multi-slot count".into()));
         }
@@ -824,13 +902,32 @@ pub fn identify_disruptors_privacy_preserving(
             &s.pad_commitments,
         )?;
         vk.verify(&sb, &s.signature)?;
-        sub_by_id.insert(s.member_id, s);
+        if sub_by_id.insert(s.member_id, s).is_some() {
+            return Err(ShadowError::Group(
+                "duplicate DC-Net submission member_id in blame audit".into(),
+            ));
+        }
     }
 
     let mut definite_liars = BTreeSet::new();
-    // 1. Self-contradiction check: if member's blame digest disagrees with their own signed submission commitment -> 100% guilty!
+    let active_ids: BTreeSet<u8> = by_id.keys().copied().collect();
+    // 1. Completeness & self-contradiction check:
+    //    - Missing any active peer's digest/commitment OR including self -> immediate self-indictment!
+    //    - Disagreement with own signed submission commitment -> 100% guilty!
     for (&mid, rev) in &by_id {
+        let missing_peer_in_rev = active_ids
+            .iter()
+            .any(|&p| p != mid && !rev.peer_pad_digests.contains_key(&p));
+        if missing_peer_in_rev || rev.peer_pad_digests.contains_key(&mid) {
+            definite_liars.insert(mid);
+        }
         if let Some(sub) = sub_by_id.get(&mid) {
+            let missing_peer_in_sub = active_ids
+                .iter()
+                .any(|&p| p != mid && !sub.pad_commitments.contains_key(&p));
+            if missing_peer_in_sub || sub.pad_commitments.contains_key(&mid) {
+                definite_liars.insert(mid);
+            }
             for (&peer_id, sub_commit) in &sub.pad_commitments {
                 match rev.peer_pad_digests.get(&peer_id) {
                     Some(rev_d) if bool::from(rev_d.ct_eq(sub_commit)) => {}
@@ -842,11 +939,17 @@ pub fn identify_disruptors_privacy_preserving(
         }
     }
 
-    // 2. Pairwise disagreement counting: a single liar disputing multiple honest peers has disagreement_count > 1,
-    // while honest peers only disagree with that 1 liar!
+    // 2. Pairwise disagreement counting ONLY among non-self-indicted members so a jammer omitting
+    //    entries cannot inflate honest peers' dispute counts!
     let mut dispute_counts: BTreeMap<u8, usize> = BTreeMap::new();
     for (&mid, rev) in &by_id {
+        if definite_liars.contains(&mid) {
+            continue;
+        }
         for (&peer_id, my_digest) in &rev.peer_pad_digests {
+            if definite_liars.contains(&peer_id) {
+                continue;
+            }
             if let Some(peer_rev) = by_id.get(&peer_id) {
                 let agrees = peer_rev
                     .peer_pad_digests
@@ -859,8 +962,6 @@ pub fn identify_disruptors_privacy_preserving(
         }
     }
     for (mid, count) in dispute_counts {
-        // Only flag members whose commitment self-contradicted OR who disagree with >= 2 peers
-        // (avoids falsely accusing an honest victim of a single pairwise dispute!)
         if count >= 2 {
             definite_liars.insert(mid);
         }
@@ -961,9 +1062,13 @@ impl DcNetCoordinator {
         round_id: u64,
         online_members: Vec<u8>,
     ) -> Result<(), ShadowError> {
-        if round_id < self.current_round {
+        let already_had_traffic = !self.reservations.is_empty()
+            || !self.submissions.is_empty()
+            || !self.granted_slots.is_empty();
+        if round_id < self.current_round || (already_had_traffic && round_id <= self.current_round)
+        {
             return Err(ShadowError::Group(
-                "coordinator round rollback rejected".into(),
+                "coordinator round rollback or replay rejected".into(),
             ));
         }
         let set: BTreeSet<u8> = online_members
@@ -981,7 +1086,8 @@ impl DcNetCoordinator {
         Ok(())
     }
 
-    /// Ingest a Phase-1 reservation; returns `Ok(Some(outcome))` once all active members submitted.
+    /// Ingest a Phase-1 reservation; verifies active membership, no duplicate overwrite, and
+    /// dual PQ signature BEFORE inserting!
     pub fn ingest_reservation(
         &mut self,
         res: DcNetReservation,
@@ -989,6 +1095,27 @@ impl DcNetCoordinator {
         if res.round_id != self.current_round || res.active_members != self.active_members {
             return Err(ShadowError::Group("reservation round/view mismatch".into()));
         }
+        if !self.active_members.contains(&res.member_id) {
+            return Err(ShadowError::Group("non-active DC-Net reserver".into()));
+        }
+        if self.reservations.contains_key(&res.member_id) {
+            return Err(ShadowError::Group(
+                "duplicate DC-Net reservation rejected".into(),
+            ));
+        }
+        let vk = self
+            .verifying_keys
+            .get(&res.member_id)
+            .ok_or_else(|| ShadowError::Group("unknown DC-Net reserver".into()))?;
+        let sb = reservation_sign_bytes(
+            res.member_id,
+            res.round_id,
+            &res.active_members,
+            &res.masked_slot_votes,
+            &res.vote_commitment,
+        );
+        vk.verify(&sb, &res.signature)?;
+
         self.reservations.insert(res.member_id, res);
         if self.reservations.len() == self.active_members.len() {
             let batch: Vec<DcNetReservation> = self.reservations.values().cloned().collect();
@@ -999,7 +1126,8 @@ impl DcNetCoordinator {
         Ok(None)
     }
 
-    /// Ingest a Phase-2 multi-slot submission; returns `Ok(Some(decoded_slots))` when complete!
+    /// Ingest a Phase-2 multi-slot submission; verifies active membership, no duplicate overwrite,
+    /// slot binding, and dual PQ signature BEFORE inserting!
     pub fn ingest_submission(
         &mut self,
         sub: DcNetSubmission,
@@ -1007,6 +1135,66 @@ impl DcNetCoordinator {
         if sub.round_id != self.current_round || sub.active_members != self.active_members {
             return Err(ShadowError::Group("submission round/view mismatch".into()));
         }
+        if !self.active_members.contains(&sub.member_id) {
+            return Err(ShadowError::Group("non-active DC-Net submitter".into()));
+        }
+        if self.submissions.contains_key(&sub.member_id) {
+            return Err(ShadowError::Group(
+                "duplicate DC-Net submission rejected".into(),
+            ));
+        }
+        let expected_slot_count = if !self.granted_slots.is_empty() {
+            self.granted_slots.len()
+        } else if let Some(first) = self.submissions.values().next() {
+            first.masked_slots.len()
+        } else {
+            sub.masked_slots.len()
+        };
+        if expected_slot_count == 0
+            || expected_slot_count > RESERVATION_SLOTS
+            || sub.masked_slots.len() != expected_slot_count
+            || sub.masked_slots.iter().any(|s| s.len() != self.slot_bytes)
+        {
+            return Err(ShadowError::Group(
+                "DC-Net submission slot count/length mismatch".into(),
+            ));
+        }
+        let expected_peers: BTreeSet<u8> = self
+            .active_members
+            .iter()
+            .copied()
+            .filter(|&id| id != sub.member_id)
+            .collect();
+        let committed_peers: BTreeSet<u8> = sub.pad_commitments.keys().copied().collect();
+        if committed_peers != expected_peers {
+            return Err(ShadowError::Group(
+                "DC-Net submission pad_commitments peer set mismatch".into(),
+            ));
+        }
+        let expected_binding = compute_slot_binding_commitment(
+            sub.member_id,
+            sub.round_id,
+            &sub.masked_slots,
+            &sub.pad_commitments,
+        );
+        if !bool::from(expected_binding.ct_eq(&sub.slot_binding_commitment)) {
+            return Err(ShadowError::Group(
+                "DC-Net submission slot_binding_commitment mismatch".into(),
+            ));
+        }
+        let vk = self
+            .verifying_keys
+            .get(&sub.member_id)
+            .ok_or_else(|| ShadowError::Group("unknown DC-Net submitter".into()))?;
+        let sb = submission_sign_bytes(
+            sub.member_id,
+            sub.round_id,
+            &sub.active_members,
+            &sub.masked_slots,
+            &sub.pad_commitments,
+        )?;
+        vk.verify(&sb, &sub.signature)?;
+
         self.submissions.insert(sub.member_id, sub);
         if self.submissions.len() == self.active_members.len() {
             let batch: Vec<DcNetSubmission> = self.submissions.values().cloned().collect();

@@ -29,9 +29,9 @@ use crate::slh_dsa::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use shadow_types::bounded_serde::deserialize_bytes_max;
+use shadow_types::bounded_serde::{deserialize_bytes_max, deserialize_vec_max};
 use shadow_types::{CipherSuiteId, PROTOCOL_VERSION_V2, SecretBytes, ShadowError};
-use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -161,6 +161,53 @@ impl ConversationIdentityKeypair {
         }
     }
 
+    pub fn try_from_vault_export(exp: &ConversationIdentityExport) -> Result<Self, ShadowError> {
+        let derived_vk = SigningKey::from_bytes(&exp.ed_seed)
+            .verifying_key()
+            .to_bytes();
+        if derived_vk != exp.verifying_key {
+            return Err(ShadowError::Crypto(
+                "vault export ed_seed does not match verifying_key",
+            ));
+        }
+        let derived_dh = X25519PublicKey::from(&X25519StaticSecret::from(exp.x_secret)).to_bytes();
+        if derived_dh != exp.dh_public_key {
+            return Err(ShadowError::Crypto(
+                "vault export x_secret does not match dh_public_key",
+            ));
+        }
+        let dual_signing = match exp.dual_signing_keypair.clone() {
+            Some(d) => {
+                if d.public.ed25519_pk != derived_vk {
+                    return Err(ShadowError::Crypto(
+                        "vault export dual_signing_keypair ed25519_pk mismatch",
+                    ));
+                }
+                d
+            }
+            None => DualSigningKeypair::generate_from_ed_seed(exp.ed_seed)?,
+        };
+        let hybrid_pq_signing = match exp.hybrid_pq_signing_keypair.clone() {
+            Some(h) => {
+                if h.public.ed25519_pk != derived_vk {
+                    return Err(ShadowError::Crypto(
+                        "vault export hybrid_pq_signing_keypair ed25519_pk mismatch",
+                    ));
+                }
+                h
+            }
+            None => HybridPqSigningKeypair::generate_from_ed_seed(exp.ed_seed)?,
+        };
+        Ok(Self {
+            ed_seed: exp.ed_seed,
+            x_secret: exp.x_secret,
+            dual_signing,
+            hybrid_pq_signing,
+            verifying_key: derived_vk,
+            dh_public_key: derived_dh,
+        })
+    }
+
     pub fn from_vault_export(exp: &ConversationIdentityExport) -> Self {
         let dual_signing = exp.dual_signing_keypair.clone().unwrap_or_else(|| {
             DualSigningKeypair::generate_from_ed_seed(exp.ed_seed)
@@ -252,7 +299,7 @@ pub struct ResponderPrekeyExport {
     #[serde(default)]
     pub one_time_pq_kp: Option<HybridKemSecretExport>,
     #[zeroize(skip)]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_max::<_, [u8; 32], 64>")]
     pub consumed_init_digests: Vec<[u8; 32]>,
     #[zeroize(skip)]
     pub bundle: SignedPrekeyBundle,
@@ -276,7 +323,7 @@ pub struct ResponderPrekeyState {
     pub one_time_x_secret: Option<[u8; 32]>,
     pub one_time_pq_kp: Option<HybridKemKeypair>,
     #[zeroize(skip)]
-    consumed_init_digests: BTreeSet<[u8; 32]>,
+    consumed_init_digests: VecDeque<[u8; 32]>,
     #[zeroize(skip)]
     pub bundle: SignedPrekeyBundle,
 }
@@ -376,7 +423,7 @@ impl ResponderPrekeyState {
             signed_prekey_hqc256,
             one_time_x_secret,
             one_time_pq_kp,
-            consumed_init_digests: BTreeSet::new(),
+            consumed_init_digests: VecDeque::new(),
             bundle,
         })
     }
@@ -412,7 +459,12 @@ impl ResponderPrekeyState {
                 .one_time_pq_kp
                 .clone()
                 .map(HybridKemKeypair::from_vault_export),
-            consumed_init_digests: exp.consumed_init_digests.iter().copied().collect(),
+            consumed_init_digests: exp
+                .consumed_init_digests
+                .iter()
+                .copied()
+                .take(MAX_CONSUMED_INIT_DIGESTS)
+                .collect(),
             bundle: exp.bundle.clone(),
         }
     }
@@ -852,12 +904,10 @@ pub fn respond_pqxdh(
         burned_x.zeroize();
     }
     let _ = bob_state.one_time_pq_kp.take(); // ZeroizeOnDrop
-    if bob_state.consumed_init_digests.len() >= MAX_CONSUMED_INIT_DIGESTS
-        && let Some(&oldest) = bob_state.consumed_init_digests.iter().next()
-    {
-        bob_state.consumed_init_digests.remove(&oldest);
+    while bob_state.consumed_init_digests.len() >= MAX_CONSUMED_INIT_DIGESTS {
+        bob_state.consumed_init_digests.pop_front();
     }
-    bob_state.consumed_init_digests.insert(init_digest);
+    bob_state.consumed_init_digests.push_back(init_digest);
 
     Ok(derive_session_secrets(
         &dh1,

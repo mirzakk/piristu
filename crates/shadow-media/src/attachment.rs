@@ -18,7 +18,7 @@ use shadow_types::{
 };
 use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Hard maximum attachment transfer size (64 MiB).
 pub const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -103,15 +103,15 @@ pub fn prepare_presanitized_attachment_uniform_4096(
         let chunk_idx = idx as u32;
         let epoch_id = derive_chunk_epoch_id(chunk_seed.as_bytes(), chunk_idx);
 
-        let mut frame = Vec::with_capacity(4 + slice.len());
+        let mut frame = Zeroizing::new(Vec::with_capacity(4 + slice.len()));
         frame.extend_from_slice(&chunk_idx.to_be_bytes());
         frame.extend_from_slice(slice);
 
-        let padded = pad_exact(
+        let padded = Zeroizing::new(pad_exact(
             EnvelopeKind::MediaChunk,
             &frame,
             STANDARD_ENVELOPE_BYTES - XNONCE_LEN - TAG_LEN,
-        )?;
+        )?);
         let sealed = seal(&file_key, &epoch_id.0, &padded)?;
         let envelope = WireEnvelope::new_checked(sealed)?;
 
@@ -209,6 +209,7 @@ impl ChunkedAttachmentAssembler {
         envelope: &WireEnvelope,
     ) -> Result<(), ShadowError> {
         if self.manifest.total_bytes > MAX_ATTACHMENT_BYTES
+            || self.manifest.total_chunks == 0
             || self.manifest.total_chunks > MAX_ATTACHMENT_CHUNKS
         {
             return Err(ShadowError::MediaSanitizationRejected(
@@ -218,16 +219,25 @@ impl ChunkedAttachmentAssembler {
         if expected_index >= self.manifest.total_chunks {
             return Err(ShadowError::Crypto("chunk index out of manifest range"));
         }
+        if let Some(existing) = self.received_envelopes.get(&expected_index) {
+            if existing.as_slice() == envelope.as_bytes() {
+                return Ok(());
+            }
+            return Err(ShadowError::Crypto(
+                "conflicting duplicate attachment chunk rejected",
+            ));
+        }
         let epoch_id = derive_chunk_epoch_id(
             self.manifest.chunk_capability_seed.as_bytes(),
             expected_index,
         );
-        let padded = open(
+        let padded = Zeroizing::new(open(
             &self.manifest.file_encryption_key,
             &epoch_id.0,
             envelope.as_bytes(),
-        )?;
+        )?);
         let (kind, frame) = unpad_fixed(&padded)?;
+        let frame = Zeroizing::new(frame);
         if kind != EnvelopeKind::MediaChunk || frame.len() < 4 {
             return Err(ShadowError::Crypto(
                 "invalid attachment chunk envelope kind",
@@ -247,6 +257,7 @@ impl ChunkedAttachmentAssembler {
     /// Verify the full RFC 6962 BLAKE3 Merkle root (constant-time) and return reassembled file bytes.
     pub fn finalize_verified(&self) -> Result<Vec<u8>, ShadowError> {
         if self.manifest.total_bytes > MAX_ATTACHMENT_BYTES
+            || self.manifest.total_chunks == 0
             || self.manifest.total_chunks > MAX_ATTACHMENT_CHUNKS
         {
             return Err(ShadowError::MediaSanitizationRejected(

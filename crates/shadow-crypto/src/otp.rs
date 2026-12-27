@@ -14,6 +14,7 @@
 use crate::dual_prf::dual_prf_keyed_mac_32;
 use crate::entropy::fill_hybrid_random;
 use serde::{Deserialize, Serialize};
+use shadow_types::bounded_serde::deserialize_bytes_max;
 use shadow_types::{SecretBytes, ShadowError};
 use std::collections::VecDeque;
 use subtle::ConstantTimeEq;
@@ -25,17 +26,27 @@ const MAX_OTP_OOO_INTERVALS: usize = 512;
 /// Dedicated MAC key bytes consumed per authenticated OTP seal (32-byte key -> 32-byte tag).
 pub const OTP_AUTH_MAC_LEN: usize = 32;
 
+fn deserialize_burned_ooo_max<'de, D>(deserializer: D) -> Result<VecDeque<(usize, usize)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Vec<(usize, usize)> =
+        shadow_types::bounded_serde::deserialize_vec_max::<_, (usize, usize), 512>(deserializer)?;
+    Ok(v.into_iter().collect())
+}
+
 /// Consume-once physical One-Time Pad pool with strict irreversible burn cursor.
 /// Deliberately does NOT implement `Clone` to make accidental Two-Time Pad duplication impossible!
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct OtpPadPool {
     #[zeroize(skip)]
     pub pad_id: [u8; 16],
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 67_108_864>")]
     pad_bytes: Vec<u8>,
     #[zeroize(skip)]
     cursor: usize,
     /// Non-contiguous `[start, end)` intervals above `cursor` already burned by out-of-order mixnet packets.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_burned_ooo_max")]
     #[zeroize(skip)]
     burned_out_of_order: VecDeque<(usize, usize)>,
 }
@@ -77,14 +88,16 @@ impl OtpTxPool {
         self.0.otp_seal_authenticated(plaintext)
     }
 
-    pub fn into_inner(self) -> OtpPadPool {
-        // SAFETY-free extraction via manual reconstruction is unnecessary; expose &mut if needed.
-        // We cannot move out of a `Drop` type directly, so keep `as_mut` accessor too.
+    pub fn into_inner(mut self) -> OtpPadPool {
+        let pad_bytes = core::mem::take(&mut self.0.pad_bytes);
+        let burned = core::mem::take(&mut self.0.burned_out_of_order);
+        let pad_id = self.0.pad_id;
+        let cursor = self.0.cursor;
         OtpPadPool {
-            pad_id: self.0.pad_id,
-            pad_bytes: self.0.pad_bytes.clone(),
-            cursor: self.0.cursor,
-            burned_out_of_order: self.0.burned_out_of_order.clone(),
+            pad_id,
+            pad_bytes,
+            cursor,
+            burned_out_of_order: burned,
         }
     }
 
@@ -160,6 +173,11 @@ impl OtpPadPool {
 
     /// Split a mutually synced `OtpPadPool` into two strictly disjoint directional pools `(tx_pool, rx_pool)`.
     pub fn split_directional(mut self, is_initiator: bool) -> Result<(Self, Self), ShadowError> {
+        if self.cursor != 0 || !self.burned_out_of_order.is_empty() {
+            return Err(ShadowError::Crypto(
+                "cannot split an already partially-consumed OTP pad pool",
+            ));
+        }
         if self.pad_bytes.len() < 64 {
             return Err(ShadowError::Crypto(
                 "OTP pad too small to split directionally",
@@ -328,9 +346,9 @@ impl OtpPadPool {
     pub fn consume_32_for_kdf(&mut self) -> Result<(u64, SecretBytes<32>), ShadowError> {
         let (off, v) = self.consume_and_shred(32)?;
         let v = Zeroizing::new(v);
-        let mut arr = [0u8; 32];
+        let mut arr = Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&v);
-        Ok((off, SecretBytes::from_array(arr)))
+        Ok((off, SecretBytes::from_array(*arr)))
     }
 
     /// Authenticated Shannon OTP encryption (`OTP-03` FIXED):
@@ -351,9 +369,9 @@ impl OtpPadPool {
         let (offset, pad) = self.consume_and_shred(total_pad)?;
         let pad = Zeroizing::new(pad);
         let (xor_pad, mac_pad) = pad.split_at(plaintext.len());
-        let mut mac_key_arr = [0u8; 32];
+        let mut mac_key_arr = Zeroizing::new([0u8; 32]);
         mac_key_arr.copy_from_slice(mac_pad);
-        let mac_key = SecretBytes::from_array(mac_key_arr);
+        let mac_key = SecretBytes::from_array(*mac_key_arr);
 
         let mut out = Vec::with_capacity(total_pad);
         for (p, k) in plaintext.iter().zip(xor_pad.iter()) {
@@ -398,9 +416,9 @@ impl OtpPadPool {
                 "OTP offset out of bounds or already burned",
             ));
         }
-        let mut mac_key_arr = [0u8; 32];
+        let mut mac_key_arr = Zeroizing::new([0u8; 32]);
         mac_key_arr.copy_from_slice(&self.pad_bytes[start + ct_len..end]);
-        let mac_key = SecretBytes::from_array(mac_key_arr);
+        let mac_key = SecretBytes::from_array(*mac_key_arr);
         let expected_mac = dual_prf_keyed_mac_32(
             &mac_key,
             "SHADOW-OTP-AUTH-TAG-v3",

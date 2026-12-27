@@ -99,8 +99,13 @@ pub struct DpPrivacyAccountant {
 
 impl DpPrivacyAccountant {
     pub fn new(max_epoch_epsilon: f64, window_duration: Duration) -> Self {
+        let safe_max = if max_epoch_epsilon.is_finite() && max_epoch_epsilon > 0.0 {
+            max_epoch_epsilon.clamp(1.0, 100.0)
+        } else {
+            10.0
+        };
         Self {
-            max_epoch_epsilon: max_epoch_epsilon.clamp(1.0, 100.0),
+            max_epoch_epsilon: safe_max,
             spent_epsilon: 0.0,
             window_start: Instant::now(),
             window_duration,
@@ -108,8 +113,12 @@ impl DpPrivacyAccountant {
     }
 
     /// Consume per-step `step_eps` under EXACT sequential composition (`spent += granted`).
-    /// Returns `0.0` (fail-closed -> deterministic base interval) once the window budget is exhausted!
+    /// Returns `0.0` (fail-closed -> zero-sensitivity Poisson fallback) on invalid/non-finite epsilon
+    /// or once the window budget is exhausted!
     pub fn allocate_step_epsilon(&mut self, requested_eps: f64) -> f64 {
+        if !requested_eps.is_finite() || requested_eps <= 0.0 {
+            return 0.0;
+        }
         if self.window_start.elapsed() >= self.window_duration {
             self.window_start = Instant::now();
             self.spent_epsilon = 0.0;
@@ -143,6 +152,15 @@ pub fn sample_dp_laplace_interval_ms(
     sensitivity_ms: f64,
     epsilon: f64,
 ) -> Result<u64, ShadowError> {
+    if !epsilon.is_finite()
+        || epsilon <= 0.0
+        || !sensitivity_ms.is_finite()
+        || sensitivity_ms <= 0.0
+    {
+        return Err(ShadowError::Crypto(
+            "invalid non-finite or non-positive DP parameter",
+        ));
+    }
     let eps = epsilon.clamp(0.1, 10.0);
     let scale = (sensitivity_ms / eps).clamp(1.0, 15_000.0);
     let mut rnd = [0u8; 8];
@@ -223,6 +241,7 @@ pub struct ObliviousDelegateEngine {
     min_pow_bits: u8,
     data_dir: Option<PathBuf>,
     storage_key: Option<SecretBytes<32>>,
+    flush_lock: Mutex<()>,
     state: RwLock<DelegateState>,
 }
 
@@ -280,6 +299,7 @@ impl ObliviousDelegateEngine {
             min_pow_bits: min_pow_bits.min(20),
             data_dir,
             storage_key,
+            flush_lock: Mutex::new(()),
             state: RwLock::new(st),
         })
     }
@@ -604,6 +624,7 @@ impl ObliviousDelegateEngine {
         let Some(ref dir) = self.data_dir else {
             return Ok(());
         };
+        let _flush_guard = self.flush_lock.lock().await;
         let dir_clone = dir.clone();
         let key_clone = self.storage_key.clone();
         let now_inst = Instant::now();
@@ -710,17 +731,26 @@ impl ObliviousDelegateEngine {
                     Err(e) => DelegateResponse::Error(e.to_string()),
                 }
             }
-            DelegateRequest::RunCoverTick => match self.run_cover_tick().await {
-                Ok((env, is_real)) => DelegateResponse::CoverTick {
-                    envelope_len: env.len(),
-                    is_real,
-                },
-                Err(e) => DelegateResponse::Error(e.to_string()),
-            },
+            DelegateRequest::RunCoverTick => {
+                // Stateless cover probe response: unauthenticated remote callers cannot force
+                // mutation of the daemon's live shaper queue.
+                match WireEnvelope::dummy_standard() {
+                    Ok(env) => DelegateResponse::CoverTick {
+                        envelope_len: env.len(),
+                        is_real: false,
+                    },
+                    Err(e) => DelegateResponse::Error(e.to_string()),
+                }
+            }
             DelegateRequest::GetDifferentialPrivacyJitterMs {
                 epsilon,
                 base_interval_ms,
             } => {
+                if !epsilon.is_finite() || epsilon <= 0.0 {
+                    return DelegateResponse::Error(
+                        "epsilon must be a finite positive number".into(),
+                    );
+                }
                 let effective_eps = self
                     .state
                     .write()
@@ -759,16 +789,24 @@ fn load_delegate_state(
     let plain = if raw.starts_with(b"SHDLENC1") {
         let k = storage_key
             .ok_or_else(|| ShadowError::Storage("encrypted delegate state requires key".into()))?;
-        aead_open(k, b"SHADOW-DELEGATE-STATE-V1", &raw[8..])?
+        Zeroizing::new(aead_open(k, b"SHADOW-DELEGATE-STATE-V1", &raw[8..])?)
+    } else if storage_key.is_some() {
+        return Err(ShadowError::Storage(
+            "delegate storage_key configured but delegate_state.bin is not encrypted (fail-closed)"
+                .into(),
+        ));
     } else {
-        raw
+        Zeroizing::new(raw)
     };
     let parsed: PersistedDelegateState =
         postcard::from_bytes(&plain).map_err(|e| ShadowError::Serialization(e.to_string()))?;
     let now_unix = now_unix_secs();
     let now_inst = Instant::now();
     for (epoch, env, exp_unix) in parsed.envelopes {
-        if exp_unix > now_unix {
+        if st.total_buffered >= DELEGATE_MAX_BUFFERED_ENVELOPES {
+            break;
+        }
+        if exp_unix > now_unix && env.len() == UNIFORM_CELL_BYTES {
             let exp = now_inst + Duration::from_secs(exp_unix - now_unix);
             st.buffered_inbound
                 .entry(epoch)
@@ -779,7 +817,13 @@ fn load_delegate_state(
         }
     }
     for (epoch, share, exp_unix) in parsed.shares {
-        if exp_unix > now_unix {
+        if st.total_shares >= DELEGATE_MAX_THRESHOLD_SHARES {
+            break;
+        }
+        if exp_unix > now_unix
+            && !share.y_bytes.is_empty()
+            && share.y_bytes.len() <= DELEGATE_MAX_SHARE_BYTES
+        {
             let exp = now_inst + Duration::from_secs(exp_unix - now_unix);
             st.threshold_shares
                 .entry(epoch)

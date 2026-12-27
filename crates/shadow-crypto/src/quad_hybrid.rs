@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use shadow_types::bounded_serde::deserialize_bytes_max;
 use shadow_types::{CipherSuiteId, PROTOCOL_VERSION_V2, SecretBytes, ShadowError};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Default Omega prekey bundle validity window (7 days).
 pub const DEFAULT_OMEGA_BUNDLE_TTL_SECS: u64 = 7 * 86_400;
@@ -288,7 +288,7 @@ impl OmegaResponderState {
             ));
         }
 
-        let mut otp_bytes = [0u8; 32];
+        let mut otp_bytes = Zeroizing::new([0u8; 32]);
         let otp_flag: &[u8];
         let otp_off_bytes: [u8; 8];
         match (capsule.otp_offset_used, otp_pool) {
@@ -323,7 +323,6 @@ impl OmegaResponderState {
             &otp_bytes,
             capsule,
         );
-        otp_bytes.zeroize();
         Ok(master)
     }
 }
@@ -369,7 +368,7 @@ pub fn encapsulate_omega(
         (None, None)
     };
 
-    let mut otp_bytes = [0u8; 32];
+    let mut otp_bytes = Zeroizing::new([0u8; 32]);
     let (otp_offset_used, otp_flag, otp_off_bytes) = if let Some(pool) = otp_pool {
         if pool.remaining_bytes() < 32 {
             return Err(ShadowError::Crypto(
@@ -416,7 +415,6 @@ pub fn encapsulate_omega(
         &otp_bytes,
         &capsule,
     );
-    otp_bytes.zeroize();
 
     Ok((capsule, master))
 }

@@ -21,6 +21,9 @@ use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_crypto::slh_dsa::{DualSignature, DualSigningKeypair, DualVerifyingKey};
 use shadow_transport::diversity::{DiversityGuard, DiversityPolicy, MixNodeDescriptor};
 use shadow_types::ShadowError;
+use shadow_types::bounded_serde::{
+    deserialize_bytes_max, deserialize_string_max, deserialize_vec_max,
+};
 use std::collections::BTreeSet;
 use subtle::ConstantTimeEq;
 
@@ -33,13 +36,17 @@ pub enum BridgeTransportKind {
         obfs_key: [u8; 32],
     },
     WebTunnel {
+        #[serde(deserialize_with = "deserialize_string_max::<_, 256>")]
         sni_host: String,
+        #[serde(deserialize_with = "deserialize_string_max::<_, 512>")]
         ws_path: String,
     },
     QuicMasque {
+        #[serde(deserialize_with = "deserialize_string_max::<_, 256>")]
         sni_host: String,
     },
     SnowflakeBroker {
+        #[serde(deserialize_with = "deserialize_string_max::<_, 512>")]
         broker_url: String,
     },
     ConjureRefraction {
@@ -51,11 +58,15 @@ pub enum BridgeTransportKind {
 /// Authenticated censorship-circumvention bridge descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeEndpoint {
+    #[serde(deserialize_with = "deserialize_string_max::<_, 128>")]
     pub bridge_id: String,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 256>")]
     pub socket_addr: String,
     pub noise_static_x25519_pk: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 2048>")]
     pub mlkem1024_pk: Vec<u8>,
     pub transport: BridgeTransportKind,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 16>")]
     pub jurisdiction_iso2: String,
 }
 
@@ -63,18 +74,24 @@ pub struct BridgeEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveMixNodeEndpoint {
     pub descriptor: MixNodeDescriptor,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 256>")]
     pub socket_addr: String,
     pub sphinx_x25519_pk: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 2048>")]
     pub sphinx_mlkem1024_pk: Vec<u8>,
 }
 
 /// Authenticated `shadow-box` blinded mailbox replica descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxReplicaDescriptor {
+    #[serde(deserialize_with = "deserialize_string_max::<_, 128>")]
     pub replica_id: String,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 256>")]
     pub socket_addr: String,
     pub noise_static_x25519_pk: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 2048>")]
     pub mlkem1024_pk: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 16>")]
     pub jurisdiction_iso2: String,
     pub supports_rlwe_omr: bool,
     pub supports_xor_pir: bool,
@@ -83,10 +100,14 @@ pub struct BoxReplicaDescriptor {
 /// Authenticated `shadow-delegate` 24/7 Groove cover-traffic daemon descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegateDescriptor {
+    #[serde(deserialize_with = "deserialize_string_max::<_, 128>")]
     pub delegate_id: String,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 256>")]
     pub socket_addr: String,
     pub noise_static_x25519_pk: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 2048>")]
     pub mlkem1024_pk: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 16>")]
     pub jurisdiction_iso2: String,
 }
 
@@ -96,14 +117,18 @@ pub struct ConsensusDirectoryBody {
     pub epoch: u64,
     pub valid_from_unix: u64,
     pub valid_until_unix: u64,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 512>")]
     pub mix_nodes: Vec<MixNodeDescriptor>,
-    /// Live network mixnode relay endpoints carrying Sphinx keys (`MIS-01`, `MIS-02`).
-    #[serde(default)]
+    /// Live network mixnode relay endpoints carrying Sphinx keys.
+    #[serde(default, deserialize_with = "deserialize_vec_max::<_, _, 512>")]
     pub live_mix_endpoints: Vec<LiveMixNodeEndpoint>,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 128>")]
     pub box_replicas: Vec<BoxReplicaDescriptor>,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 128>")]
     pub delegate_nodes: Vec<DelegateDescriptor>,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 256>")]
     pub bridges: Vec<BridgeEndpoint>,
-    /// Optional Key Transparency Merkle root committed inside every consensus epoch (`FUT-08`).
+    /// Optional Key Transparency Merkle root committed inside every consensus epoch.
     #[serde(default)]
     pub key_transparency_root: Option<[u8; 32]>,
 }
@@ -119,6 +144,7 @@ pub struct AuthorityEndorsement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsensusDirectory {
     pub body: ConsensusDirectoryBody,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub endorsements: Vec<AuthorityEndorsement>,
 }
 
@@ -149,6 +175,7 @@ pub struct KeyTransparencyProof {
     pub entry: KeyTransparencyEntry,
     pub tree_size: u64,
     pub leaf_index: u64,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, (bool, [u8; 32]), 64>")]
     pub audit_path: Vec<(bool, [u8; 32])>, // (sibling_is_left, hash)
     pub root_hash: [u8; 32],
 }
@@ -268,6 +295,14 @@ impl DirectoryAuthoritySet {
                 "invalid directory authority quorum parameters",
             ));
         }
+        let mut seen = BTreeSet::new();
+        for vk in &authorities {
+            if !seen.insert(vk.digest()) {
+                return Err(ShadowError::Crypto(
+                    "duplicate directory authority verifying key",
+                ));
+            }
+        }
         Ok(Self {
             authorities,
             quorum_threshold,
@@ -351,9 +386,11 @@ impl DirectoryAuthoritySet {
             .mix_nodes
             .iter()
             .filter(|c| {
-                !policy
-                    .forbidden_jurisdictions
-                    .contains(&c.jurisdiction_iso2)
+                c.supports_pq_tls
+                    && c.supports_pq_sphinx
+                    && !policy
+                        .forbidden_jurisdictions
+                        .contains(&c.jurisdiction_iso2)
             })
             .cloned()
             .collect();
@@ -374,6 +411,9 @@ impl DirectoryAuthoritySet {
 
         let mut selected: Vec<MixNodeDescriptor> = Vec::with_capacity(policy.min_hops);
         for candidate in &pool {
+            if selected.iter().any(|s| s.node_id == candidate.node_id) {
+                continue;
+            }
             let asn_dup =
                 policy.require_unique_asn && selected.iter().any(|s| s.asn == candidate.asn);
             let org_dup = policy.require_unique_org
@@ -401,7 +441,9 @@ impl DirectoryAuthoritySet {
 pub struct BridgeBootstrapBundle {
     pub issued_at_unix: u64,
     pub expires_at_unix: u64,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 256>")]
     pub bridges: Vec<BridgeEndpoint>,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub endorsements: Vec<AuthorityEndorsement>,
 }
 
@@ -453,10 +495,16 @@ impl BridgeBootstrapBundle {
     }
 
     pub fn from_uri(uri: &str) -> Result<Self, ShadowError> {
+        const MAX_BRIDGE_BUNDLE_B64_BYTES: usize = 2 * 1024 * 1024;
         let b64 = uri
             .trim()
             .strip_prefix(BRIDGE_BOOTSTRAP_URI_PREFIX)
             .ok_or_else(|| ShadowError::Transport("invalid shadow://bridges/ URI prefix".into()))?;
+        if b64.len() > MAX_BRIDGE_BUNDLE_B64_BYTES {
+            return Err(ShadowError::Transport(
+                "shadow://bridges/ URI exceeds 2 MiB safety cap".into(),
+            ));
+        }
         let raw = URL_SAFE_NO_PAD
             .decode(b64)
             .map_err(|e| ShadowError::Serialization(e.to_string()))?;

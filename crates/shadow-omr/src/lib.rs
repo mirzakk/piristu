@@ -22,6 +22,7 @@ use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_types::ShadowError;
+use shadow_types::bounded_serde::{deserialize_bytes_max, deserialize_vec_max};
 use std::sync::OnceLock;
 use subtle::{Choice, ConditionallySelectable};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -623,6 +624,7 @@ pub struct OmrClue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmrBoardEntry {
     pub clue: OmrClue,
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 16384>")]
     pub payload: Vec<u8>,
 }
 
@@ -649,10 +651,11 @@ impl core::fmt::Debug for RlweSecretKey {
 /// Single-Server Lattice Homomorphic PIR Query (`num_slots` encrypted indicator ciphertexts).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleServerLatticePirQuery {
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 512>")]
     pub encrypted_selectors: Vec<RlweCiphertext>,
 }
 
-/// Seed-Compressed 2D Matrix Single-Server PQ PIR Query (`FAZ 5`):
+/// Seed-Compressed 2D Matrix Single-Server PQ PIR Query:
 /// - Derives every uniform `a_r` polynomial deterministically on client & server from a 32-byte `a_seed` (2× smaller!).
 /// - Arranges up to `512` slots into a `num_rows × num_cols` matrix (`num_rows <= 16`) so the ENTIRE
 ///   512-slot query transmits ONLY `<= 16` packed `b` polynomials (`<= 94.3 KiB`, strictly `< 96 KiB`!).
@@ -661,6 +664,7 @@ pub struct CompressedMatrixPirQuery {
     pub a_seed: [u8; 32],
     pub num_rows: u16,
     pub num_cols: u16,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 32>")]
     pub row_selector_bs: Vec<RlwePoly>,
 }
 
@@ -669,6 +673,7 @@ pub struct CompressedMatrixPirQuery {
 pub struct CompressedMatrixPirResponse {
     pub num_cols: u16,
     pub payload_byte_len: usize,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 512>")]
     pub column_responses: Vec<SingleServerLatticePirResponse>,
 }
 
@@ -724,9 +729,11 @@ impl PrecomputedPirDatabase {
         let num_cols = usize::from(query.num_cols);
         if num_rows == 0
             || num_cols == 0
+            || num_rows > 32
+            || num_cols > MAX_HOMOMORPHIC_BUCKET_SLOTS
+            || num_cols != self.num_slots.div_ceil(num_rows)
             || query.row_selector_bs.len() != num_rows
             || num_rows.saturating_mul(num_cols) < self.num_slots
-            || num_rows > 32
         {
             return Err(ShadowError::Mailbox(
                 "invalid compressed matrix PIR geometry".into(),
@@ -778,6 +785,7 @@ impl PrecomputedPirDatabase {
 /// Homomorphically accumulated response from a 100% untrusted single server!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleServerLatticePirResponse {
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub homomorphic_chunks: Vec<RlweCiphertext>,
     pub payload_byte_len: usize,
 }

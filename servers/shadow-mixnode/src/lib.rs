@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use shadow_box::{BoxRequest, BoxResponse, PerIpRateLimiter, ProofOfWorkStamp};
+use shadow_crypto::aead::{open as aead_open, seal as aead_seal};
 use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_delegate::{DelegateRequest, DelegateResponse};
 use shadow_directory::{
@@ -23,17 +24,20 @@ use shadow_directory::{
 use shadow_transport::adapters::{
     PersistentPqNoiseClient, PqNoiseEndpointIdentity, PqNoisePublicIdentity, PqNoiseStream,
     PqSphinxPacket, PqSphinxPeelOutcome, SphinxFinalInstruction, SphinxReplayCache,
+    write_secret_file_atomic,
 };
 use shadow_transport::obfuscation::{
     DpiObfuscationMode, ObfuscatedLink, build_obfuscator_for_mode,
 };
-use shadow_types::{BlindedEpochId, ShadowError};
+use shadow_types::{BlindedEpochId, SecretBytes, ShadowError};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
+use zeroize::Zeroizing;
 
 pub const MIXNODE_MAX_CONCURRENT_CONNS: usize = 1024;
 pub const MIXNODE_MAX_INFLIGHT_PACKETS: usize = 4096;
@@ -118,11 +122,41 @@ pub struct MixNodeEngine {
     pub identity: Arc<PqNoiseEndpointIdentity>,
     pub mean_mix_delay_ms: u64,
     replay_cache: Mutex<SphinxReplayCache>,
+    replay_db_path: Option<PathBuf>,
+    replay_storage_key: SecretBytes<32>,
+    replay_flush_lock: Mutex<()>,
     peers: RwLock<HashMap<String, Arc<MixPeerEndpoint>>>,
     directory_state: RwLock<Option<DirectoryServingState>>,
     inflight_sem: Arc<Semaphore>,
     relayed_count: AtomicU64,
     exit_delivered_count: AtomicU64,
+}
+
+const REPLAY_DB_MAGIC: &[u8; 8] = b"SHMXRPL1";
+const REPLAY_CACHE_CAPACITY: usize = 65_536;
+
+fn load_persisted_replay_cache(
+    path: &Path,
+    storage_key: &SecretBytes<32>,
+) -> Result<SphinxReplayCache, ShadowError> {
+    if !path.exists() {
+        return Ok(SphinxReplayCache::new(REPLAY_CACHE_CAPACITY));
+    }
+    let raw = std::fs::read(path)
+        .map_err(|e| ShadowError::Storage(format!("read mixnode replay db: {e}")))?;
+    if !raw.starts_with(REPLAY_DB_MAGIC) {
+        return Err(ShadowError::Storage(
+            "mixnode replay db missing SHMXRPL1 encrypted header (fail-closed)".into(),
+        ));
+    }
+    let plain = Zeroizing::new(aead_open(
+        storage_key,
+        b"SHADOW-MIXNODE-REPLAY-DB-V1",
+        &raw[REPLAY_DB_MAGIC.len()..],
+    )?);
+    let tags: Vec<[u8; 32]> =
+        postcard::from_bytes(&plain).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+    Ok(SphinxReplayCache::from_tags(REPLAY_CACHE_CAPACITY, &tags))
 }
 
 impl MixNodeEngine {
@@ -131,17 +165,83 @@ impl MixNodeEngine {
         identity: Arc<PqNoiseEndpointIdentity>,
         mean_mix_delay_ms: u64,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Self::new_with_persistence(
+            node_id.clone(),
+            Arc::clone(&identity),
+            mean_mix_delay_ms,
+            None,
+        )
+        .unwrap_or_else(|_| {
+            let replay_storage_key = SecretBytes::from_array(
+                identity.derive_storage_encryption_key("SHADOW-MIXNODE-REPLAY-DB-KEY-V1"),
+            );
+            Arc::new(Self {
+                node_id,
+                identity,
+                mean_mix_delay_ms: mean_mix_delay_ms.min(10_000),
+                replay_cache: Mutex::new(SphinxReplayCache::new(REPLAY_CACHE_CAPACITY)),
+                replay_db_path: None,
+                replay_storage_key,
+                replay_flush_lock: Mutex::new(()),
+                peers: RwLock::new(HashMap::new()),
+                directory_state: RwLock::new(None),
+                inflight_sem: Arc::new(Semaphore::new(MIXNODE_MAX_INFLIGHT_PACKETS)),
+                relayed_count: AtomicU64::new(0),
+                exit_delivered_count: AtomicU64::new(0),
+            })
+        })
+    }
+
+    pub fn new_with_persistence(
+        node_id: String,
+        identity: Arc<PqNoiseEndpointIdentity>,
+        mean_mix_delay_ms: u64,
+        replay_db_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>, ShadowError> {
+        let replay_storage_key = SecretBytes::from_array(
+            identity.derive_storage_encryption_key("SHADOW-MIXNODE-REPLAY-DB-KEY-V1"),
+        );
+        let cache = match replay_db_path.as_deref() {
+            Some(path) => load_persisted_replay_cache(path, &replay_storage_key)?,
+            None => SphinxReplayCache::new(REPLAY_CACHE_CAPACITY),
+        };
+        Ok(Arc::new(Self {
             node_id,
             identity,
             mean_mix_delay_ms: mean_mix_delay_ms.min(10_000),
-            replay_cache: Mutex::new(SphinxReplayCache::new(65_536)),
+            replay_cache: Mutex::new(cache),
+            replay_db_path,
+            replay_storage_key,
+            replay_flush_lock: Mutex::new(()),
             peers: RwLock::new(HashMap::new()),
             directory_state: RwLock::new(None),
             inflight_sem: Arc::new(Semaphore::new(MIXNODE_MAX_INFLIGHT_PACKETS)),
             relayed_count: AtomicU64::new(0),
             exit_delivered_count: AtomicU64::new(0),
+        }))
+    }
+
+    /// Atomically persist the encrypted PQ-Sphinx replay cache to disk (`SHADOW_MIXNODE_REPLAY_DB`).
+    pub async fn flush_replay_cache(&self) -> Result<(), ShadowError> {
+        let Some(ref path) = self.replay_db_path else {
+            return Ok(());
+        };
+        let _guard = self.replay_flush_lock.lock().await;
+        let tags = self.replay_cache.lock().await.export_tags();
+        let path_clone = path.clone();
+        let key_clone = self.replay_storage_key.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), ShadowError> {
+            let plain = Zeroizing::new(
+                postcard::to_allocvec(&tags)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+            );
+            let mut wire = REPLAY_DB_MAGIC.to_vec();
+            let ct = aead_seal(&key_clone, b"SHADOW-MIXNODE-REPLAY-DB-V1", &plain)?;
+            wire.extend_from_slice(&ct);
+            write_secret_file_atomic(&path_clone, &wire)
         })
+        .await
+        .map_err(|e| ShadowError::Storage(format!("mixnode replay flush join: {e}")))?
     }
 
     pub async fn register_peer(&self, peer: MixPeerEndpoint) {
@@ -308,14 +408,21 @@ impl MixNodeEngine {
                             SphinxFinalInstruction::DelegateBuffer {
                                 delegate_addr,
                                 client_epoch,
+                                pow_nonce,
+                                pow_bits,
                             } => {
                                 let peer_opt =
                                     engine.peers.read().await.get(&delegate_addr).cloned();
                                 if let Some(peer) = peer_opt {
+                                    let pow = (pow_bits > 0).then_some(ProofOfWorkStamp {
+                                        nonce: pow_nonce,
+                                        difficulty_bits: pow_bits,
+                                        challenge_nonce: [0u8; 16],
+                                    });
                                     let req = DelegateRequest::BufferIncoming {
                                         client_epoch: BlindedEpochId(client_epoch),
                                         envelope,
-                                        pow: None,
+                                        pow,
                                     };
                                     if let Ok(raw) = postcard::to_allocvec(&req)
                                         && let Ok(Ok(resp_raw)) = tokio::time::timeout(

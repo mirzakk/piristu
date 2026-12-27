@@ -107,21 +107,24 @@ pub fn dual_prf_keyed_mac_32(
     out
 }
 
-/// Formal Nested Dual-PRF Combiner (`PRF_1(k1, ctx || k2 || info) ⊕ PRF_2(k2, ctx || k1 || info)`):
-/// Provably preserves PRF security as long as AT LEAST ONE of `(k1, k2)` is secret and uniform AND
-/// AT LEAST ONE of `(BLAKE3, KMAC256)` is a secure PRF!
+/// Formal Nested Dual-PRF Combiner (`PRF_1(k1, ctx || 0x01 || k2 || info) ⊕ PRF_2(k2, ctx || 0x02 || k1 || info)`):
+/// Distinct role separators guarantee non-cancellation even if `k1 == k2` (reflection resilience),
+/// while preserving PRF security if AT LEAST ONE of `(k1, k2)` is secret/uniform AND AT LEAST ONE
+/// of `(BLAKE3, KMAC256)` is a secure PRF.
 pub fn dual_prf_nested_combine(
     domain_context: &str,
     k1: &SecretBytes<32>,
     k2: &SecretBytes<32>,
     info: &[&[u8]],
 ) -> SecretBytes<32> {
-    let mut parts_1 = Vec::with_capacity(info.len() + 1);
+    let mut parts_1 = Vec::with_capacity(info.len() + 2);
+    parts_1.push(&[0x01u8][..]);
     parts_1.push(k2.as_bytes().as_slice());
     parts_1.extend_from_slice(info);
     let mut p1 = Zeroizing::new(dual_prf_keyed_mac_32(k1, domain_context, &parts_1));
 
-    let mut parts_2 = Vec::with_capacity(info.len() + 1);
+    let mut parts_2 = Vec::with_capacity(info.len() + 2);
+    parts_2.push(&[0x02u8][..]);
     parts_2.push(k1.as_bytes().as_slice());
     parts_2.extend_from_slice(info);
     let mut p2 = Zeroizing::new(dual_prf_keyed_mac_32(k2, domain_context, &parts_2));

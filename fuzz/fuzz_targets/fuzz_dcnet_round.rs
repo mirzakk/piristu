@@ -26,9 +26,10 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(res) = postcard::from_bytes::<Vec<DcNetReservation>>(data) {
         let _ = resolve_reservations(&res, keys);
     }
-    if let Ok(subs) = postcard::from_bytes::<Vec<DcNetSubmission>>(data) {
+    // Split independent byte slices so submissions and blame reveals can both decode simultaneously!
+    if let Ok((subs, rest)) = postcard::take_from_bytes::<Vec<DcNetSubmission>>(data) {
         let _ = aggregate_dcnet_round(&subs, keys, 64);
-        if let Ok(reveals) = postcard::from_bytes::<Vec<RoundBlameReveal>>(data) {
+        if let Ok(reveals) = postcard::from_bytes::<Vec<RoundBlameReveal>>(rest) {
             let _ = identify_disruptors_privacy_preserving(&reveals, &subs, keys);
         }
     }

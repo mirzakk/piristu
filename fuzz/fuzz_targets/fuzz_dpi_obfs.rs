@@ -11,6 +11,7 @@ fuzz_target!(|data: &[u8]| {
         DpiObfuscationMode::QuicMasque,
         DpiObfuscationMode::WebTunnel,
         DpiObfuscationMode::SnowflakeBridge,
+        DpiObfuscationMode::XtlsReality,
     ] {
         let obfs = build_obfuscator_for_mode(mode, key);
         let _ = obfs.unwrap_frame(data);

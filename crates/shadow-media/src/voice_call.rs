@@ -25,12 +25,13 @@ use shadow_crypto::padding::{pad_exact, unpad_fixed};
 use shadow_crypto::pqxdh::ConversationIdentityKeypair;
 use shadow_crypto::slh_dsa::{DualSignature, DualSigningKeypair, DualVerifyingKey};
 use shadow_crypto::smp::{SasCode, derive_sas};
+use shadow_types::bounded_serde::deserialize_bytes_max;
 use shadow_types::model::{CallId, CallMode, GroupId};
 use shadow_types::{
     BlindedEpochId, EnvelopeKind, STANDARD_ENVELOPE_BYTES, SecretBytes, ShadowError, WireEnvelope,
 };
 use std::collections::{BTreeMap, HashMap};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Fixed constant-bitrate packet cadence (400 ms -> 6400 PCM samples @ 16 kHz).
 pub const CBR_FRAME_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize * 400) / 1000;
@@ -70,6 +71,7 @@ pub enum CallSignalFrame {
 struct CbrAudioPayload {
     seq: u64,
     is_comfort_noise: bool,
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 4096>")]
     adpcm_bytes: Vec<u8>,
 }
 
@@ -83,10 +85,12 @@ pub struct CbrVoiceCallSession {
     pub ptt_transmitting: bool,
     pub anonymizer: VoiceAnonymizerProfile,
     pub sas: SasCode,
-    /// Destructive one-way TX chain key (old chain key is overwritten & zeroized every 10 frames!).
+    /// Destructive one-way TX chain key ALREADY stepped past `tx_ratchet_epoch` (`tx_ratchet_epoch + 1`)!
     tx_chain_key: SecretBytes<32>,
+    /// Current TX epoch media key cached strictly for the active 10-frame window (zeroized on advance).
+    tx_current_epoch_key: SecretBytes<32>,
     tx_ratchet_epoch: u64,
-    /// Destructive one-way RX chain key advancing strictly forward!
+    /// Destructive one-way RX chain key advancing strictly forward (committed ONLY after AEAD auth!).
     rx_chain_key: SecretBytes<32>,
     rx_ratchet_epoch: u64,
     /// Bounded skipped RX epoch keys for out-of-order mixnet delivery (erased on expiry!).
@@ -106,6 +110,7 @@ pub struct CbrVoiceCallSession {
 impl Drop for CbrVoiceCallSession {
     fn drop(&mut self) {
         self.tx_chain_key.zeroize();
+        self.tx_current_epoch_key.zeroize();
         self.rx_chain_key.zeroize();
         self.tx_epoch_seed.zeroize();
         self.rx_epoch_seed.zeroize();
@@ -189,14 +194,46 @@ impl PendingOutboundCall {
             ));
         }
         let shared = self.ephemeral_kem.decapsulate(responder_kem_ct)?;
+        let handshake_transcript = call_handshake_transcript_hash(
+            &self.call_id,
+            self.mode,
+            self.ephemeral_kem.public_key(),
+            responder_kem_ct,
+        );
         Ok(CbrVoiceCallSession::from_shared_secret(
             self.call_id,
             true,
             self.mode,
             self.anonymizer,
             &shared,
+            &handshake_transcript,
         ))
     }
+}
+
+fn call_handshake_transcript_hash(
+    call_id: &CallId,
+    mode: CallMode,
+    caller_pk: &HybridKemPublicKey,
+    responder_ct: &HybridKemCiphertext,
+) -> [u8; 32] {
+    let mode_tag: u8 = match mode {
+        CallMode::FullDuplexCbr => 1,
+        CallMode::PushToTalkCbr => 2,
+        CallMode::Codec2InvisibleCbr => 3,
+    };
+    *dual_prf_combine_parts(
+        "SHADOW-VOICE-CBR-HANDSHAKE-TRANSCRIPT-V3",
+        &[
+            &call_id.0,
+            &[mode_tag],
+            &caller_pk.x25519,
+            &caller_pk.ml_kem_1024,
+            &responder_ct.x25519_ephemeral_pk,
+            &responder_ct.ml_kem_1024_ct,
+        ],
+    )
+    .as_bytes()
 }
 
 /// Advance one-way chain key irreversibly (returns `(next_chain_key, epoch_media_key)`).
@@ -240,7 +277,16 @@ impl CbrVoiceCallSession {
             ));
         };
         let (ct, shared) = encapsulate(caller_ephemeral_kem_pk)?;
-        let session = Self::from_shared_secret(*call_id, false, *initial_mode, anonymizer, &shared);
+        let handshake_transcript =
+            call_handshake_transcript_hash(call_id, *initial_mode, caller_ephemeral_kem_pk, &ct);
+        let session = Self::from_shared_secret(
+            *call_id,
+            false,
+            *initial_mode,
+            anonymizer,
+            &shared,
+            &handshake_transcript,
+        );
         let accept = CallSignalFrame::Accept {
             call_id: *call_id,
             responder_kem_ct: ct,
@@ -254,29 +300,38 @@ impl CbrVoiceCallSession {
         mode: CallMode,
         anonymizer: VoiceAnonymizerProfile,
         shared: &SecretBytes<32>,
+        handshake_transcript: &[u8; 32],
     ) -> Self {
-        let k_c2r =
-            dual_prf_combine_parts("SHADOW-VOICE-CBR-C2R-V3", &[shared.as_bytes(), &call_id.0]);
-        let k_r2c =
-            dual_prf_combine_parts("SHADOW-VOICE-CBR-R2C-V3", &[shared.as_bytes(), &call_id.0]);
+        let k_c2r = dual_prf_combine_parts(
+            "SHADOW-VOICE-CBR-C2R-V3",
+            &[shared.as_bytes(), &call_id.0, handshake_transcript],
+        );
+        let k_r2c = dual_prf_combine_parts(
+            "SHADOW-VOICE-CBR-R2C-V3",
+            &[shared.as_bytes(), &call_id.0, handshake_transcript],
+        );
         let e_c2r = dual_prf_combine_parts(
             "SHADOW-VOICE-EPOCH-C2R-V2",
-            &[shared.as_bytes(), &call_id.0],
+            &[shared.as_bytes(), &call_id.0, handshake_transcript],
         );
         let e_r2c = dual_prf_combine_parts(
             "SHADOW-VOICE-EPOCH-R2C-V2",
-            &[shared.as_bytes(), &call_id.0],
+            &[shared.as_bytes(), &call_id.0, handshake_transcript],
         );
-        let sas_hash =
-            *dual_prf_combine_parts("SHADOW-VOICE-CBR-SAS-V2", &[shared.as_bytes(), &call_id.0])
-                .as_bytes();
+        let sas_hash = *dual_prf_combine_parts(
+            "SHADOW-VOICE-CBR-SAS-V2",
+            &[shared.as_bytes(), &call_id.0, handshake_transcript],
+        )
+        .as_bytes();
         let sas = derive_sas(&sas_hash, "SHADOW-VOICE-SAS-DISPLAY-v1");
 
-        let (tx_chain_key, rx_chain_key, tx_epoch_seed, rx_epoch_seed) = if is_caller {
+        let (tx_root, rx_chain_key, tx_epoch_seed, rx_epoch_seed) = if is_caller {
             (k_c2r, k_r2c, e_c2r, e_r2c)
         } else {
             (k_r2c, k_c2r, e_r2c, e_c2r)
         };
+        // Immediately step TX chain key past epoch 0 so epoch 0's root chain key never lingers in RAM!
+        let (tx_chain_key, tx_current_epoch_key) = ratchet_voice_chain_step(&tx_root, 0);
 
         Self {
             call_id,
@@ -286,6 +341,7 @@ impl CbrVoiceCallSession {
             anonymizer,
             sas,
             tx_chain_key,
+            tx_current_epoch_key,
             tx_ratchet_epoch: 0,
             rx_chain_key,
             rx_ratchet_epoch: 0,
@@ -325,58 +381,74 @@ impl CbrVoiceCallSession {
             .collect()
     }
 
-    /// Destructively advance `tx_chain_key` to `target_epoch` (zeroizing old key immediately, `THT-18`!).
+    /// Destructively advance `tx_chain_key` immediately upon entering each epoch (zeroizing prior key, `THT-18`!).
     fn tx_media_key_for_seq(&mut self, seq: u64) -> SecretBytes<32> {
         let target_epoch = seq / CALL_KEY_RATCHET_STRIDE;
         while self.tx_ratchet_epoch < target_epoch {
-            let (next_chain, _) =
+            self.tx_ratchet_epoch += 1;
+            let (next_chain, ep_key) =
                 ratchet_voice_chain_step(&self.tx_chain_key, self.tx_ratchet_epoch);
             self.tx_chain_key = next_chain;
-            self.tx_ratchet_epoch += 1;
+            self.tx_current_epoch_key = ep_key;
         }
-        let (_, epoch_key) = ratchet_voice_chain_step(&self.tx_chain_key, target_epoch);
         dual_prf_combine_parts(
             "SHADOW-VOICE-CBR-FRAME-KEY-V3",
-            &[epoch_key.as_bytes(), &seq.to_be_bytes()],
+            &[self.tx_current_epoch_key.as_bytes(), &seq.to_be_bytes()],
         )
     }
 
-    /// Obtain RX media key destructively advancing `rx_chain_key` and caching bounded out-of-order epochs!
-    fn rx_media_key_for_seq(&mut self, seq: u64) -> Result<SecretBytes<32>, ShadowError> {
+    /// Stage RX media key WITHOUT mutating `self.rx_chain_key` until AEAD authentication succeeds!
+    #[allow(clippy::type_complexity)]
+    fn stage_rx_media_key_for_seq(
+        &self,
+        seq: u64,
+    ) -> Result<
+        (
+            SecretBytes<32>,
+            Option<(SecretBytes<32>, u64, Vec<(u64, SecretBytes<32>)>)>,
+        ),
+        ShadowError,
+    > {
         let target_epoch = seq / CALL_KEY_RATCHET_STRIDE;
-        let epoch_key = if target_epoch < self.rx_ratchet_epoch {
-            self.rx_skipped_epoch_keys
+        if target_epoch < self.rx_ratchet_epoch {
+            let epoch_key = self
+                .rx_skipped_epoch_keys
                 .get(&target_epoch)
                 .cloned()
                 .ok_or_else(|| {
                     ShadowError::VoiceCall("expired/zeroized forward-secret voice epoch key".into())
-                })?
-        } else {
-            if target_epoch.saturating_sub(self.rx_ratchet_epoch) > MAX_SKIPPED_RX_EPOCHS as u64 {
-                return Err(ShadowError::VoiceCall(
-                    "incoming voice epoch jump exceeds lookahead bound".into(),
-                ));
-            }
-            while self.rx_ratchet_epoch < target_epoch {
-                let (next_chain, ep_k) =
-                    ratchet_voice_chain_step(&self.rx_chain_key, self.rx_ratchet_epoch);
-                self.rx_skipped_epoch_keys
-                    .insert(self.rx_ratchet_epoch, ep_k);
-                self.rx_chain_key = next_chain;
-                self.rx_ratchet_epoch += 1;
-                while self.rx_skipped_epoch_keys.len() > MAX_SKIPPED_RX_EPOCHS {
-                    if let Some(&oldest_ep) = self.rx_skipped_epoch_keys.keys().next() {
-                        self.rx_skipped_epoch_keys.remove(&oldest_ep);
-                    }
-                }
-            }
-            let (_, ep_k) = ratchet_voice_chain_step(&self.rx_chain_key, target_epoch);
-            ep_k
-        };
-        Ok(dual_prf_combine_parts(
+                })?;
+            let frame_key = dual_prf_combine_parts(
+                "SHADOW-VOICE-CBR-FRAME-KEY-V3",
+                &[epoch_key.as_bytes(), &seq.to_be_bytes()],
+            );
+            return Ok((frame_key, None));
+        }
+        if target_epoch.saturating_sub(self.rx_ratchet_epoch) > MAX_SKIPPED_RX_EPOCHS as u64 {
+            return Err(ShadowError::VoiceCall(
+                "incoming voice epoch jump exceeds lookahead bound".into(),
+            ));
+        }
+        let mut staged_chain = self.rx_chain_key.clone();
+        let mut staged_epoch = self.rx_ratchet_epoch;
+        let mut new_skipped = Vec::new();
+        while staged_epoch < target_epoch {
+            let (next_chain, ep_k) = ratchet_voice_chain_step(&staged_chain, staged_epoch);
+            new_skipped.push((staged_epoch, ep_k));
+            staged_chain = next_chain;
+            staged_epoch += 1;
+        }
+        let (_, ep_k) = ratchet_voice_chain_step(&staged_chain, target_epoch);
+        let frame_key = dual_prf_combine_parts(
             "SHADOW-VOICE-CBR-FRAME-KEY-V3",
-            &[epoch_key.as_bytes(), &seq.to_be_bytes()],
-        ))
+            &[ep_k.as_bytes(), &seq.to_be_bytes()],
+        );
+        let advance = if staged_epoch > self.rx_ratchet_epoch {
+            Some((staged_chain, staged_epoch, new_skipped))
+        } else {
+            None
+        };
+        Ok((frame_key, advance))
     }
 
     /// Produce the next CONSTANT-BITRATE `4096 B` encrypted mixnet voice envelope AND its rotating
@@ -405,10 +477,13 @@ impl CbrVoiceCallSession {
                 self.enf_scrubber.warm_up_reflected(&fixed);
                 self.enf_warmed_up = true;
             }
-            let enf_clean = self.enf_scrubber.process_pcm_frame_checked(&fixed)?;
-            let anonymized = self.voice_anonymizer.process_frame_checked(&enf_clean)?;
+            let mut enf_clean = self.enf_scrubber.process_pcm_frame_checked(&fixed)?;
+            let mut anonymized = self.voice_anonymizer.process_frame_checked(&enf_clean)?;
             fixed.zeroize();
-            (false, encode_adpcm_frame(&anonymized))
+            enf_clean.zeroize();
+            let adpcm = encode_adpcm_frame(&anonymized);
+            anonymized.zeroize();
+            (false, adpcm)
         } else {
             let silent = vec![0i16; CBR_FRAME_SAMPLES];
             // Step IIR filter continuity through silence so ENF notches stay primed!
@@ -450,12 +525,12 @@ impl CbrVoiceCallSession {
         envelope: &WireEnvelope,
     ) -> Result<u64, ShadowError> {
         let epoch_id = derive_call_frame_epoch(&self.rx_epoch_seed, expected_seq);
-        let frame_key = self.rx_media_key_for_seq(expected_seq)?;
+        let (frame_key, staged_advance) = self.stage_rx_media_key_for_seq(expected_seq)?;
         let mut aad = [0u8; 40];
         aad[..32].copy_from_slice(&epoch_id.0);
         aad[32..40].copy_from_slice(&expected_seq.to_be_bytes());
 
-        let padded = open(&frame_key, &aad, envelope.as_bytes())?;
+        let padded = Zeroizing::new(open(&frame_key, &aad, envelope.as_bytes())?);
         let (kind, raw) = unpad_fixed(&padded)?;
         if kind != EnvelopeKind::VoiceCallCbrFrame {
             return Err(ShadowError::VoiceCall(
@@ -468,6 +543,25 @@ impl CbrVoiceCallSession {
             return Err(ShadowError::VoiceCall(
                 "CBR voice frame sequence mismatch".into(),
             ));
+        }
+        // Reject duplicate sequence numbers already buffered in jitter buffer!
+        if self.jitter_buffer.contains_key(&payload.seq) {
+            return Err(ShadowError::VoiceCall(
+                "duplicate CBR voice frame sequence rejected".into(),
+            ));
+        }
+        // AEAD + payload checks PASSED -> NOW commit staged RX ratchet advance!
+        if let Some((next_chain, next_epoch, new_skipped)) = staged_advance {
+            self.rx_chain_key = next_chain;
+            self.rx_ratchet_epoch = next_epoch;
+            for (ep, k) in new_skipped {
+                self.rx_skipped_epoch_keys.insert(ep, k);
+            }
+            while self.rx_skipped_epoch_keys.len() > MAX_SKIPPED_RX_EPOCHS {
+                if let Some(&oldest_ep) = self.rx_skipped_epoch_keys.keys().next() {
+                    self.rx_skipped_epoch_keys.remove(&oldest_ep);
+                }
+            }
         }
         if payload.seq < self.next_playout_seq {
             return Ok(payload.seq);
@@ -549,7 +643,9 @@ pub struct GroupPttWireFrame {
     pub speaker_vk: [u8; 32],
     pub seq: u64,
     pub is_comfort_noise: bool,
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 4096>")]
     pub adpcm_bytes: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 64>")]
     pub speaker_signature: Vec<u8>,
     /// Optional PQ Dual Signature (`Ed25519 + SLH-DSA-SHAKE-256f`) for high-assurance speaker auth (`VLN-53`).
     pub pq_dual_signature: Option<DualSignature>,
@@ -613,6 +709,8 @@ pub struct GroupCbrPttSession {
     #[zeroize(skip)]
     replay_windows: HashMap<[u8; 32], SpeakerReplayWindow>,
     #[zeroize(skip)]
+    enf_warmed_up: bool,
+    #[zeroize(skip)]
     enf_scrubber: crate::enf_scrubber::EnfAndMicScrubber,
     #[zeroize(skip)]
     voice_anonymizer: SessionVoiceAnonymizer,
@@ -646,6 +744,7 @@ impl GroupCbrPttSession {
             anonymizer,
             next_tx_seq: 0,
             replay_windows: HashMap::new(),
+            enf_warmed_up: false,
             enf_scrubber: crate::enf_scrubber::EnfAndMicScrubber::new_16khz(),
             voice_anonymizer: SessionVoiceAnonymizer::new(anonymizer),
         }
@@ -698,9 +797,17 @@ impl GroupCbrPttSession {
             let mut fixed = vec![0i16; CBR_FRAME_SAMPLES];
             let n = raw_pcm.len().min(CBR_FRAME_SAMPLES);
             fixed[..n].copy_from_slice(&raw_pcm[..n]);
-            let enf = self.enf_scrubber.process_pcm_frame_checked(&fixed)?;
-            let anon = self.voice_anonymizer.process_frame_checked(&enf)?;
-            (false, encode_adpcm_frame(&anon))
+            if !self.enf_warmed_up {
+                self.enf_scrubber.warm_up_reflected(&fixed);
+                self.enf_warmed_up = true;
+            }
+            let mut enf = self.enf_scrubber.process_pcm_frame_checked(&fixed)?;
+            let mut anon = self.voice_anonymizer.process_frame_checked(&enf)?;
+            fixed.zeroize();
+            enf.zeroize();
+            let adpcm = encode_adpcm_frame(&anon);
+            anon.zeroize();
+            (false, adpcm)
         } else {
             (true, encode_adpcm_frame(&vec![0i16; CBR_FRAME_SAMPLES]))
         };
@@ -795,9 +902,14 @@ impl GroupCbrPttSession {
             &sig_input,
             &frame.speaker_signature,
         )?;
-        if let (Some(pq_map), Some(pq_sig)) = (expected_pq_vks, frame.pq_dual_signature.as_ref())
+        if let Some(pq_map) = expected_pq_vks
             && let Some(pq_vk) = pq_map.get(&frame.speaker_vk)
         {
+            let pq_sig = frame.pq_dual_signature.as_ref().ok_or_else(|| {
+                ShadowError::VoiceCall(
+                    "Group PTT PQ dual signature downgrade rejected for pinned speaker".into(),
+                )
+            })?;
             pq_vk.verify(&sig_input, pq_sig)?;
         }
 

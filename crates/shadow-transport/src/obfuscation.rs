@@ -628,6 +628,11 @@ impl WebTunnelTlsObfuscator {
                 break;
             }
         }
+        if !resp.ends_with(b"\r\n\r\n") {
+            return Err(ShadowError::Transport(
+                "WebTunnel HTTP upgrade response exceeds 4096 B or lacks CRLFCRLF delimiter".into(),
+            ));
+        }
         let resp_str = core::str::from_utf8(&resp)
             .map_err(|_| ShadowError::Transport("non-UTF8 WebTunnel HTTP response".into()))?;
         if !resp_str.starts_with("HTTP/1.1 101") {
@@ -665,6 +670,11 @@ impl WebTunnelTlsObfuscator {
             if req.ends_with(b"\r\n\r\n") {
                 break;
             }
+        }
+        if !req.ends_with(b"\r\n\r\n") {
+            return Err(ShadowError::Transport(
+                "WebTunnel HTTP upgrade request exceeds 4096 B or lacks CRLFCRLF delimiter".into(),
+            ));
         }
         let req_str = core::str::from_utf8(&req)
             .map_err(|_| ShadowError::Transport("non-UTF8 WebTunnel HTTP request".into()))?;
@@ -1228,6 +1238,11 @@ impl RealTlsWebTunnel {
                 break;
             }
         }
+        if !resp.ends_with(b"\r\n\r\n") {
+            return Err(ShadowError::Transport(
+                "TLS WebTunnel upgrade response exceeds 4096 B or lacks CRLFCRLF delimiter".into(),
+            ));
+        }
         let resp_str = core::str::from_utf8(&resp)
             .map_err(|_| ShadowError::Transport("non-UTF8 TLS WebTunnel response".into()))?;
         if !resp_str.starts_with("HTTP/1.1 101") {
@@ -1269,6 +1284,13 @@ impl RealTlsWebTunnel {
             if req.ends_with(b"\r\n\r\n") {
                 break;
             }
+        }
+        if !req.ends_with(b"\r\n\r\n") {
+            let _ = stream.write_all(DECOY_HTTP_200_HTML.as_bytes()).await;
+            let _ = stream.flush().await;
+            return Err(ShadowError::Transport(
+                "TLS WebTunnel header exceeds 4096 B or lacks CRLFCRLF delimiter (deflected with decoy)".into(),
+            ));
         }
         let req_str = core::str::from_utf8(&req).unwrap_or("");
         let first_line = req_str.split("\r\n").next().unwrap_or("");
@@ -1567,7 +1589,12 @@ impl ObfuscatedLink for WebTunnelTlsObfuscator {
             }
             _ => return Err(ShadowError::Transport("invalid WebTunnel len code".into())),
         };
-        if wire.len() != hdr_len + 4 + payload_len {
+        const MAX_WEBTUNNEL_PAYLOAD: usize = 2 * 1024 * 1024;
+        let expected_wire_len = hdr_len
+            .checked_add(4)
+            .and_then(|n| n.checked_add(payload_len))
+            .ok_or_else(|| ShadowError::Transport("WebTunnel frame length overflow".into()))?;
+        if payload_len > MAX_WEBTUNNEL_PAYLOAD || wire.len() != expected_wire_len {
             return Err(ShadowError::Transport(
                 "WebTunnel payload length mismatch".into(),
             ));

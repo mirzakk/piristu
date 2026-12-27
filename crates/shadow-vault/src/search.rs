@@ -112,8 +112,8 @@ impl EncryptedSearchIndex {
             entries.sort_unstable();
             padded_map.insert(tok, entries);
         }
-        // Pad total token bucket count to next multiple of 16 with keyed dummy buckets!
-        let target_buckets = padded_map.len().next_multiple_of(16);
+        // Pad total token bucket count to next multiple of 16 (minimum 16) with keyed dummy buckets!
+        let target_buckets = padded_map.len().max(1).next_multiple_of(16);
         let mut d_idx = 0u32;
         while padded_map.len() < target_buckets {
             let mut domain = Vec::with_capacity(28);

@@ -165,13 +165,19 @@ impl FivePlaneSplitRouter {
         self.dispatch_split_3_of_5_blinded(&ep_secret, 0, target_epoch, envelope)
     }
 
-    /// Deliver an externally received share for `(plane, target_epoch)` into the bounded staging queue.
+    /// Deliver an externally received share for `(plane, target_epoch)` into the bounded staging queue,
+    /// enforcing Byzantine anti-slander `share.share_x == (plane as u8) + 1` validation upfront.
     pub fn ingest_external_share(
         &mut self,
         plane: DisjointNetworkPlane,
         target_epoch: BlindedEpochId,
         share: NetworkShare,
     ) {
+        let expected_x = (plane as u8) + 1;
+        if share.share_x != expected_x {
+            self.canary.report_poisoned_plane(plane);
+            return;
+        }
         self.push_local_share(plane, target_epoch, share);
     }
 
@@ -266,54 +272,86 @@ impl FivePlaneSplitRouter {
     ) -> Result<Option<WireEnvelope>, ShadowError> {
         self.pull_and_verify_plane_transports(target_epoch);
 
-        // Non-destructive PEEK across all healthy planes!
-        let ready_planes: Vec<DisjointNetworkPlane> = DisjointNetworkPlane::ALL_FIVE
-            .into_iter()
-            .filter(|&plane| {
-                self.canary.is_plane_healthy(plane)
-                    && self
-                        .plane_queues
-                        .get(&(plane, *target_epoch))
-                        .is_some_and(|q| !q.is_empty())
-            })
-            .collect();
-
-        if ready_planes.len() < 3 {
-            // Preserve partial shares in queue until >= 3 healthy planes arrive!
-            return Ok(None);
-        }
-
-        let mut collected = Vec::with_capacity(ready_planes.len());
+        // 1. Inspect front shares non-destructively: ONLY pop & quarantine entries whose share_x
+        //    mismatches their delivering plane (forged slander), preserving all valid front shares!
+        let mut peeked_planes = Vec::new();
+        let mut peeked_shares = Vec::new();
         let mut delivering_plane_for_x = HashMap::new();
-        for plane in ready_planes {
+        for plane in DisjointNetworkPlane::ALL_FIVE {
+            if !self.canary.is_plane_healthy(plane) {
+                continue;
+            }
+            let expected_x = (plane as u8) + 1;
+            let mut valid_front = None;
             if let Some(q) = self.plane_queues.get_mut(&(plane, *target_epoch)) {
-                if let Some(share) = q.pop_front() {
-                    let expected_x = (plane as u8) + 1;
-                    if share.share_x != expected_x {
+                while let Some(front) = q.front() {
+                    if front.share_x != expected_x {
+                        let _ = q.pop_front();
                         self.canary.report_poisoned_plane(plane);
                     } else {
-                        delivering_plane_for_x.insert(share.share_x, plane);
-                        collected.push(share);
+                        valid_front = Some(front.clone());
+                        break;
                     }
                 }
                 if q.is_empty() {
                     self.plane_queues.remove(&(plane, *target_epoch));
                 }
             }
+            if let Some(share) = valid_front {
+                delivering_plane_for_x.insert(share.share_x, plane);
+                peeked_planes.push(plane);
+                peeked_shares.push(share);
+            }
         }
-        if collected.len() < 3 {
+
+        if peeked_shares.len() < 3 {
+            // Preserve valid partial shares until >= 3 healthy planes have delivered!
             return Ok(None);
         }
 
-        let (raw, poisoned_xs) = combine_verified_subsets(&collected)?;
-        for bad_x in &poisoned_xs {
-            if let Some(&actual_plane) = delivering_plane_for_x.get(bad_x) {
-                self.canary.report_poisoned_plane(actual_plane);
-            } else if let Some(bad_plane) = DisjointNetworkPlane::from_share_x(*bad_x) {
-                self.canary.report_poisoned_plane(bad_plane);
+        let healthy_plane_count = DisjointNetworkPlane::ALL_FIVE
+            .into_iter()
+            .filter(|&p| self.canary.is_plane_healthy(p))
+            .count();
+
+        match combine_verified_subsets(&peeked_shares) {
+            Ok((raw, poisoned_xs)) => {
+                // Consume the participating front shares ONLY after reconstruction succeeded!
+                for plane in peeked_planes {
+                    if let Some(q) = self.plane_queues.get_mut(&(plane, *target_epoch)) {
+                        let _ = q.pop_front();
+                        if q.is_empty() {
+                            self.plane_queues.remove(&(plane, *target_epoch));
+                        }
+                    }
+                }
+                for bad_x in &poisoned_xs {
+                    if let Some(&actual_plane) = delivering_plane_for_x.get(bad_x) {
+                        self.canary.report_poisoned_plane(actual_plane);
+                    } else if let Some(bad_plane) = DisjointNetworkPlane::from_share_x(*bad_x) {
+                        self.canary.report_poisoned_plane(bad_plane);
+                    }
+                }
+                Ok(Some(WireEnvelope::new_checked(raw)?))
+            }
+            Err(e) => {
+                // If fewer than all healthy planes have arrived, keep honest shares staged so a
+                // subsequent healthy plane can resolve the 3-of-5 threshold!
+                if peeked_planes.len() < healthy_plane_count {
+                    return Ok(None);
+                }
+                // All healthy planes delivered and reconstruction still failed: evict the stale set.
+                for plane in peeked_planes {
+                    if let Some(q) = self.plane_queues.get_mut(&(plane, *target_epoch)) {
+                        let _ = q.pop_front();
+                        if q.is_empty() {
+                            self.plane_queues.remove(&(plane, *target_epoch));
+                        }
+                    }
+                }
+                Err(e)
             }
         }
-        Ok(Some(WireEnvelope::new_checked(raw)?))
     }
 }
 

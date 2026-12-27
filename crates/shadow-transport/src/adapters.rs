@@ -119,45 +119,81 @@ impl PqNoisePublicIdentity {
     }
 }
 
-/// Write a secret file atomically (`tmp` + `0600` perms on Unix + `sync_all` + `rename`, `VLN-48`).
-pub fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ShadowError> {
+/// Write a file atomically with unique sibling temp name (`create_new`, `sync_all`, `rename`,
+/// and parent-directory `fsync` on Unix) so concurrent writers never collide and power loss never
+/// leaves a truncated or missing file (`VLN-48`).
+fn write_file_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> Result<(), ShadowError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| ShadowError::Storage(format!("create secret dir: {e}")))?;
     }
-    let tmp_path = path.with_extension("tmp");
+    let mut rnd = [0u8; 8];
+    fill_hybrid_random(&mut rnd)?;
+    let suffix = format!("{}.{}.tmp", std::process::id(), u64::from_be_bytes(rnd));
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    let tmp_name = format!(".{file_name}.{suffix}");
+    let tmp_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+
     let mut file = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
-                .mode(0o600)
+                .mode(unix_mode)
                 .open(&tmp_path)
         }
         #[cfg(not(unix))]
         {
+            let _ = unix_mode;
             std::fs::OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
                 .open(&tmp_path)
         }
     }
     .map_err(|e| ShadowError::Storage(format!("open temp secret {}: {e}", tmp_path.display())))?;
 
-    file.write_all(bytes)
-        .map_err(|e| ShadowError::Storage(format!("write temp secret: {e}")))?;
-    file.sync_all()
-        .map_err(|e| ShadowError::Storage(format!("fsync temp secret: {e}")))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ShadowError::Storage(format!("write/fsync temp file: {e}")));
+    }
     drop(file);
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| ShadowError::Storage(format!("atomic rename {}: {e}", path.display())))?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ShadowError::Storage(format!(
+            "atomic rename {}: {e}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir_fd) = std::fs::File::open(dir_path) {
+            let _ = dir_fd.sync_all();
+        }
+    }
     Ok(())
+}
+
+/// Write a secret file atomically (`0600` perms on Unix + unique temp + `sync_all` + `rename` + dir fsync).
+pub fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ShadowError> {
+    write_file_atomic_with_mode(path, bytes, 0o600)
 }
 
 impl PqNoiseEndpointIdentity {
@@ -210,18 +246,10 @@ impl PqNoiseEndpointIdentity {
         Ok(fresh)
     }
 
-    /// Persist the URL-safe base64 public identity to `pub_path` (usable when systemd sets `StandardOutput=null`).
+    /// Persist the URL-safe base64 public identity atomically (`0644` + parent-dir fsync).
     pub fn write_public_id_file(&self, pub_path: &Path) -> Result<String, ShadowError> {
         let b64 = self.public_identity().to_b64()?;
-        if let Some(parent) = pub_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ShadowError::Storage(format!("create pub dir: {e}")))?;
-        }
-        std::fs::write(pub_path, format!("{b64}\n")).map_err(|e| {
-            ShadowError::Storage(format!("write pub id {}: {e}", pub_path.display()))
-        })?;
+        write_file_atomic_with_mode(pub_path, format!("{b64}\n").as_bytes(), 0o644)?;
         Ok(b64)
     }
 
@@ -273,6 +301,8 @@ pub enum SphinxFinalInstruction {
     DelegateBuffer {
         delegate_addr: String,
         client_epoch: [u8; 32],
+        pow_nonce: u64,
+        pow_bits: u8,
     },
     DirectRouteTag {
         route_tag: [u8; 32],
@@ -325,6 +355,31 @@ impl SphinxReplayCache {
             }
         }
         Ok(())
+    }
+
+    /// Export recorded replay tags in FIFO order for encrypted disk persistence across restarts.
+    pub fn export_tags(&self) -> Vec<[u8; 32]> {
+        self.order.iter().copied().collect()
+    }
+
+    /// Reconstruct a bounded replay cache from persisted tags (ignoring duplicates, keeping newest `max_entries`).
+    pub fn from_tags(max_entries: usize, tags: &[[u8; 32]]) -> Self {
+        let mut cache = Self::new(max_entries);
+        let skip = tags.len().saturating_sub(cache.max_entries);
+        for &tag in &tags[skip..] {
+            if cache.set.insert(tag) {
+                cache.order.push_back(tag);
+            }
+        }
+        cache
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 }
 
@@ -459,6 +514,8 @@ fn encode_final_slot(
         SphinxFinalInstruction::DelegateBuffer {
             delegate_addr,
             client_epoch,
+            pow_nonce,
+            pow_bits,
         } => {
             let addr_b = delegate_addr.as_bytes();
             if addr_b.is_empty() || addr_b.len() > 96 {
@@ -470,6 +527,8 @@ fn encode_final_slot(
             slot[33] = addr_b.len() as u8;
             slot[34..34 + addr_b.len()].copy_from_slice(addr_b);
             slot[130..162].copy_from_slice(client_epoch);
+            slot[200..208].copy_from_slice(&pow_nonce.to_be_bytes());
+            slot[208] = *pow_bits;
         }
         SphinxFinalInstruction::DirectRouteTag { route_tag } => {
             slot[0] = 3; // DirectRouteTag
@@ -543,9 +602,16 @@ fn decode_slot(slot: &[u8]) -> Result<DecodedSlot, ShadowError> {
         2 => {
             let mut client_epoch = [0u8; 32];
             client_epoch.copy_from_slice(&slot[130..162]);
+            let pow_nonce = u64::from_be_bytes([
+                slot[200], slot[201], slot[202], slot[203], slot[204], slot[205], slot[206],
+                slot[207],
+            ]);
+            let pow_bits = slot[208];
             Ok(DecodedSlot::Final(SphinxFinalInstruction::DelegateBuffer {
                 delegate_addr: read_addr()?,
                 client_epoch,
+                pow_nonce,
+                pow_bits,
             }))
         }
         3 => {
@@ -1202,6 +1268,12 @@ impl PqNoiseStream {
     /// Send an arbitrarily sized application message inside uniform bucket-padded Noise transport frames
     /// (ZERO naked 20-byte chunk-count header frame!) with automatic `100 MiB` / `300s` rekeying!
     pub async fn send_encrypted(&mut self, plaintext: &[u8]) -> Result<(), ShadowError> {
+        const MAX_NOISE_TRANSPORT_WIRE_FRAME: usize = 65_535 + 1024;
+        if plaintext.len() > MAX_WIRE_FRAME {
+            return Err(ShadowError::Transport(
+                "outbound PQ-Noise message exceeds MAX_WIRE_FRAME".into(),
+            ));
+        }
         let slices: Vec<&[u8]> = if plaintext.is_empty() {
             vec![&[]]
         } else {
@@ -1250,7 +1322,7 @@ impl PqNoiseStream {
                 &enc_buf[..n],
                 self.obfuscator.as_deref(),
                 self.is_client,
-                MAX_WIRE_FRAME,
+                MAX_NOISE_TRANSPORT_WIRE_FRAME,
             )
             .await?;
 
@@ -1271,6 +1343,7 @@ impl PqNoiseStream {
     /// Receive and authenticate an encrypted application message from uniform bucket-padded Noise frames,
     /// applying synchronized in-band `rekey_incoming()` whenever signaled!
     pub async fn recv_encrypted(&mut self) -> Result<Vec<u8>, ShadowError> {
+        const MAX_NOISE_TRANSPORT_WIRE_FRAME: usize = 65_535 + 1024;
         let mut out = Vec::new();
         let mut dec_buf = vec![0u8; 65_535];
         for _ in 0..256 {
@@ -1278,7 +1351,7 @@ impl PqNoiseStream {
                 &mut self.stream,
                 self.obfuscator.as_deref(),
                 self.is_client,
-                MAX_WIRE_FRAME,
+                MAX_NOISE_TRANSPORT_WIRE_FRAME,
             )
             .await?;
             let n = self
@@ -1295,6 +1368,11 @@ impl PqNoiseStream {
             if 3usize.checked_add(chunk_len).is_none_or(|e| e > n) {
                 return Err(ShadowError::Transport(
                     "invalid PQ-Noise padded chunk length".into(),
+                ));
+            }
+            if out.len().saturating_add(chunk_len) > MAX_WIRE_FRAME {
+                return Err(ShadowError::Transport(
+                    "inbound PQ-Noise reassembled message exceeds MAX_WIRE_FRAME".into(),
                 ));
             }
             out.extend_from_slice(&dec_buf[3..3 + chunk_len]);

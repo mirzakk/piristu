@@ -20,6 +20,7 @@ use crate::entropy::{fill_hybrid_random, hybrid_random_array};
 use crate::otp::OtpPadPool;
 use crate::triple_aead::{triple_cascade_open, triple_cascade_seal};
 use serde::{Deserialize, Serialize};
+use shadow_types::bounded_serde::deserialize_bytes_max;
 use shadow_types::{PROTOCOL_VERSION_V2, SecretBytes, ShadowError};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -48,6 +49,7 @@ pub struct OtpSyncReveal {
     #[zeroize(skip)]
     pub sender_is_initiator: bool,
     pub nonce: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 67_108_864>")]
     pub local_entropy_bytes: Vec<u8>,
 }
 
@@ -65,6 +67,7 @@ impl core::fmt::Debug for OtpSyncReveal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedOtpSyncReveal {
     pub session_id: [u8; 16],
+    #[serde(deserialize_with = "deserialize_bytes_max::<_, 67_200_000>")]
     pub sealed_reveal: Vec<u8>,
 }
 
@@ -130,6 +133,14 @@ impl OtpMutualSyncEndpoint {
         peer_identity_vk: [u8; 32],
         total_pad_bytes: usize,
     ) -> Result<(Self, OtpSyncCommitment), ShadowError> {
+        if local_identity_vk == [0u8; 32]
+            || peer_identity_vk == [0u8; 32]
+            || local_identity_vk == peer_identity_vk
+        {
+            return Err(ShadowError::Crypto(
+                "OTP sync identities must be distinct non-zero keys",
+            ));
+        }
         if total_pad_bytes < 64
             || !total_pad_bytes.is_multiple_of(2)
             || total_pad_bytes > 64 * 1024 * 1024
@@ -239,6 +250,11 @@ impl OtpMutualSyncEndpoint {
         &mut self,
         peer_commit: &OtpSyncCommitment,
     ) -> Result<OtpSyncReveal, ShadowError> {
+        if self.peer_commitment.is_some() {
+            return Err(ShadowError::Crypto(
+                "OTP sync peer commitment already accepted (duplicate rejected)",
+            ));
+        }
         if peer_commit.protocol_version != PROTOCOL_VERSION_V2
             || peer_commit.session_id != self.session_id
             || peer_commit.total_pad_bytes as usize != self.local_entropy.len()

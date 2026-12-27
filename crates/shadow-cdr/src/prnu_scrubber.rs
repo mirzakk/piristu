@@ -13,9 +13,12 @@
 
 use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_types::ShadowError;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Hard pixel ceiling (`16,777,216` px = 4096×4096 = 64 MiB RGBA8) preventing decompression OOM (`VLN-23`).
 pub const MAX_PRNU_PIXELS: usize = 16_777_216;
+/// Hard per-axis dimension ceiling preventing degenerate 1x16M float precision / memory issues.
+pub const MAX_PRNU_DIMENSION: u32 = 16_384;
 
 /// Destroy camera CMOS PRNU sensor fingerprints in an RGBA8 pixel buffer with O(1) RNG RAM!
 pub fn scrub_camera_prnu_rgba8(
@@ -23,6 +26,11 @@ pub fn scrub_camera_prnu_rgba8(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, ShadowError> {
+    if width == 0 || height == 0 || width > MAX_PRNU_DIMENSION || height > MAX_PRNU_DIMENSION {
+        return Err(ShadowError::MediaSanitizationRejected(
+            "image axis dimension exceeds 16384 px safe CDR limit".into(),
+        ));
+    }
     let w = width as usize;
     let h = height as usize;
     let total_px = w
@@ -43,8 +51,8 @@ pub fn scrub_camera_prnu_rgba8(
     }
 
     // Seed streaming BLAKE3 XOF from 32 bytes of hybrid CSPRNG (ZERO multi-megabyte getrandom alloc!)
-    let mut xof_seed = [0u8; 32];
-    fill_hybrid_random(&mut xof_seed)?;
+    let mut xof_seed = Zeroizing::new([0u8; 32]);
+    fill_hybrid_random(&mut *xof_seed)?;
     let mut xof = blake3::Hasher::new_keyed(&xof_seed)
         .update(b"SHADOW-CDR-PRNU-DITHER-XOF-V2")
         .finalize_xof();
@@ -52,14 +60,14 @@ pub fn scrub_camera_prnu_rgba8(
     // Small icon-sized images (< 8x8): streaming ±1 LSB TPDF dither only
     if w < 8 || h < 8 {
         let mut out = rgba.to_vec();
-        let mut chunk = [0u8; 256];
+        let mut chunk = Zeroizing::new([0u8; 256]);
         let mut cpos = chunk.len();
         for (idx, px) in out.iter_mut().enumerate() {
             if idx % 4 == 3 {
                 continue;
             }
             if cpos >= chunk.len() {
-                xof.fill(&mut chunk);
+                xof.fill(&mut *chunk);
                 cpos = 0;
             }
             let delta = i16::from(chunk[cpos] % 3) - 1;
@@ -70,8 +78,8 @@ pub fn scrub_camera_prnu_rgba8(
     }
 
     // Derive cryptographic global + non-rigid local mesh warp parameters from CSPRNG!
-    let mut params = [0u8; 16];
-    xof.fill(&mut params);
+    let mut params = Zeroizing::new([0u8; 16]);
+    xof.fill(&mut *params);
     let u01 = |b: u8| f32::from(b) / 255.0_f32;
     let sign_x = if (params[0] & 1) == 0 {
         1.0_f32
@@ -101,7 +109,7 @@ pub fn scrub_camera_prnu_rgba8(
     let max_y = (h - 1) as f32;
 
     // Pass 1: Multi-scale non-rigid bilinear mesh warp (primary + cross-axis harmonic) + inward edge-crop resampling
-    let mut warped = vec![0u8; expected];
+    let mut warped = Zeroizing::new(vec![0u8; expected]);
     let inner_min_x = 1.0_f32.min(max_x * 0.1);
     let inner_max_x = (max_x - inner_min_x).max(inner_min_x);
     let inner_min_y = 1.0_f32.min(max_y * 0.1);
@@ -144,7 +152,7 @@ pub fn scrub_camera_prnu_rgba8(
 
     // Pass 2: Edge-preserving high-frequency sensor residual suppression + O(1)-RAM streaming TPDF dither
     let mut out = vec![0u8; expected];
-    let mut dither_buf = [0u8; 4096];
+    let mut dither_buf = Zeroizing::new([0u8; 4096]);
     let mut d_pos = dither_buf.len();
 
     for y in 0..h {
@@ -160,7 +168,7 @@ pub fn scrub_camera_prnu_rgba8(
             let right = (y * w + xp) * 4;
 
             if d_pos + 6 > dither_buf.len() {
-                xof.fill(&mut dither_buf);
+                xof.fill(&mut *dither_buf);
                 d_pos = 0;
             }
             for c in 0..3 {
@@ -184,6 +192,7 @@ pub fn scrub_camera_prnu_rgba8(
         }
     }
 
+    dither_buf.zeroize();
     Ok(out)
 }
 

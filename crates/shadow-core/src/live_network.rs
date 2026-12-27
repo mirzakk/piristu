@@ -41,7 +41,7 @@ use shadow_types::{BlindedEpochId, ShadowError, WireEnvelope};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     mpsc as std_mpsc,
 };
 use std::time::Duration;
@@ -226,8 +226,8 @@ enum NetCommand {
 pub struct LiveNetworkMixnetFabric {
     route: Vec<MixNodeDescriptor>,
     guard: Arc<Mutex<DiversityGuard>>,
-    endpoints_summary: Vec<String>,
-    real_mixnode_hops: usize,
+    endpoints_summary: Arc<Mutex<Vec<String>>>,
+    real_mixnode_hops: Arc<AtomicUsize>,
     pir_omr_enabled: bool,
     rpc_timeout: Duration,
     dpi_mode: Arc<Mutex<DpiObfuscationMode>>,
@@ -385,12 +385,20 @@ impl LiveNetworkMixnetFabric {
         let dpi_mode = Arc::new(Mutex::new(config.dpi_mode));
         let real_emitted = Arc::new(AtomicU64::new(0));
         let cover_emitted = Arc::new(AtomicU64::new(0));
+        let real_mixnode_hops_atomic = Arc::new(AtomicUsize::new(real_mixnode_hops));
+        let endpoints_summary_shared = Arc::new(Mutex::new(endpoints_summary));
+        let shared_mixnodes = Arc::new(Mutex::new((0u64, config.mixnodes.clone())));
+        let roaming_epoch = Arc::new(AtomicU64::new(0));
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<NetCommand>();
 
         let bg_dpi = Arc::clone(&dpi_mode);
         let bg_real = Arc::clone(&real_emitted);
         let bg_cover = Arc::clone(&cover_emitted);
         let bg_guard = Arc::clone(&guard);
+        let bg_hops = Arc::clone(&real_mixnode_hops_atomic);
+        let bg_endpoints = Arc::clone(&endpoints_summary_shared);
+        let bg_mixnodes = Arc::clone(&shared_mixnodes);
+        let bg_roaming = Arc::clone(&roaming_epoch);
         let replicas = config.box_replicas;
         let mut mixnodes = config.mixnodes;
         let delegate = config.delegate;
@@ -415,12 +423,19 @@ impl LiveNetworkMixnetFabric {
                     // (zero per-tick TCP/ML-KEM-1024 handshake churn!), Loopix-standard mobile
                     // Poisson spacing (>= 6s on 5-hop PQ-Sphinx), spawn_blocking Sphinx wrapping,
                     // and IDENTICAL 13,248 B wire packets + ttl_secs = 86_400!
+                    // Synchronizes live mixnode reloads & roaming pool purges cleanly with cmd loop!
                     let cover_handle = if enable_bg_cover {
                         let c_replicas = replicas.clone();
-                        let c_mixnodes = mixnodes.clone();
+                        let c_shared_mix = Arc::clone(&bg_mixnodes);
+                        let c_roaming = Arc::clone(&bg_roaming);
                         let c_dpi = Arc::clone(&bg_dpi);
                         let c_cover = Arc::clone(&bg_cover);
                         let c_guard = Arc::clone(&bg_guard);
+                        let (mut cover_mix_ver, mut c_mixnodes) = c_shared_mix
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let mut cover_roam_ep = c_roaming.load(Ordering::Acquire);
                         let mut c_shaper_cfg = shaper_cfg.clone();
                         if !c_mixnodes.is_empty() && c_shaper_cfg.mean_interval_ms < 6_000 {
                             c_shaper_cfg.mean_interval_ms = 6_000;
@@ -437,8 +452,28 @@ impl LiveNetworkMixnetFabric {
                             let mut cover_tick = 0usize;
                             while let Some((dummy, _)) = wire_rx.recv().await {
                                 let mode = *c_dpi.lock().unwrap_or_else(|e| e.into_inner());
-                                if mode != cover_pool_mode {
+                                let cur_roam = c_roaming.load(Ordering::Acquire);
+                                let (latest_ver, latest_mix_opt) = {
+                                    let g = c_shared_mix.lock().unwrap_or_else(|e| e.into_inner());
+                                    if g.0 != cover_mix_ver {
+                                        (g.0, Some(g.1.clone()))
+                                    } else {
+                                        (g.0, None)
+                                    }
+                                };
+                                let mix_changed = if let Some(new_mix) = latest_mix_opt {
+                                    cover_mix_ver = latest_ver;
+                                    c_mixnodes = new_mix;
+                                    true
+                                } else {
+                                    false
+                                };
+                                if mode != cover_pool_mode
+                                    || cur_roam != cover_roam_ep
+                                    || mix_changed
+                                {
                                     cover_pool_mode = mode;
+                                    cover_roam_ep = cur_roam;
                                     cover_box_pools =
                                         build_box_pools(&c_replicas, enable_dpi, cover_pool_mode);
                                     cover_mix_pools = build_mix_entry_pools(
@@ -659,12 +694,33 @@ impl LiveNetworkMixnetFabric {
                                 mixnodes = new_mixnodes;
                                 mix_entry_pools =
                                     build_mix_entry_pools(&mixnodes, enable_dpi, active_mode);
+                                bg_hops.store(count, Ordering::Release);
+                                {
+                                    let mut sm =
+                                        bg_mixnodes.lock().unwrap_or_else(|e| e.into_inner());
+                                    sm.0 = sm.0.wrapping_add(1);
+                                    sm.1 = mixnodes.clone();
+                                }
+                                {
+                                    let mut eps: Vec<String> = mixnodes
+                                        .iter()
+                                        .map(|m| format!("mixnode://{}@{}", m.node_id, m.addr))
+                                        .collect();
+                                    for r in &replicas {
+                                        eps.push(format!("box://{}", r.addr));
+                                    }
+                                    if let Some(ref d) = delegate {
+                                        eps.push(format!("delegate://{}", d.addr));
+                                    }
+                                    *bg_endpoints.lock().unwrap_or_else(|e| e.into_inner()) = eps;
+                                }
                                 let _ = reply.send(Ok(count));
                             }
                             NetCommand::PurgePools => {
                                 box_pools = build_box_pools(&replicas, enable_dpi, active_mode);
                                 mix_entry_pools =
                                     build_mix_entry_pools(&mixnodes, enable_dpi, active_mode);
+                                bg_roaming.fetch_add(1, Ordering::Release);
                             }
                         }
                     }
@@ -678,8 +734,8 @@ impl LiveNetworkMixnetFabric {
         Ok(Arc::new(Self {
             route,
             guard,
-            endpoints_summary,
-            real_mixnode_hops,
+            endpoints_summary: endpoints_summary_shared,
+            real_mixnode_hops: real_mixnode_hops_atomic,
             pir_omr_enabled,
             rpc_timeout,
             dpi_mode,
@@ -836,7 +892,7 @@ impl MixnetFabric for LiveNetworkMixnetFabric {
         envelope: WireEnvelope,
         is_real: bool,
     ) -> Result<(), ShadowError> {
-        if self.real_mixnode_hops >= 5 {
+        if self.real_mixnode_hops.load(Ordering::Acquire) >= 5 {
             let guard = self
                 .guard
                 .lock()
@@ -862,7 +918,7 @@ impl MixnetFabric for LiveNetworkMixnetFabric {
         epoch_id: BlindedEpochId,
         envelope: WireEnvelope,
     ) -> Result<(), ShadowError> {
-        if self.real_mixnode_hops >= 5 {
+        if self.real_mixnode_hops.load(Ordering::Acquire) >= 5 {
             let guard = self
                 .guard
                 .lock()
@@ -916,7 +972,7 @@ impl MixnetFabric for LiveNetworkMixnetFabric {
         if items.is_empty() {
             return Ok(());
         }
-        if self.real_mixnode_hops >= 5 {
+        if self.real_mixnode_hops.load(Ordering::Acquire) >= 5 {
             let guard = self
                 .guard
                 .lock()
@@ -971,7 +1027,7 @@ impl MixnetFabric for LiveNetworkMixnetFabric {
     }
 
     fn real_mixnet_hops(&self) -> usize {
-        self.real_mixnode_hops
+        self.real_mixnode_hops.load(Ordering::Acquire)
     }
 
     fn active_planes(&self) -> usize {
@@ -979,7 +1035,10 @@ impl MixnetFabric for LiveNetworkMixnetFabric {
     }
 
     fn configured_endpoints(&self) -> Vec<String> {
-        self.endpoints_summary.clone()
+        self.endpoints_summary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn dpi_mode(&self) -> DpiObfuscationMode {
@@ -1126,7 +1185,12 @@ async fn handle_live_deposit_pooled(
         let env = envelope.clone();
         join_set.spawn(async move {
             let pow = if pow_bits > 0 {
-                Some(ProofOfWorkStamp::solve(&epoch_id, pow_bits))
+                let solved = tokio::task::spawn_blocking(move || {
+                    ProofOfWorkStamp::solve(&epoch_id, pow_bits)
+                })
+                .await
+                .map_err(|e| ShadowError::Transport(format!("box PoW join: {e}")))?;
+                Some(solved)
             } else {
                 None
             };
@@ -1170,14 +1234,17 @@ async fn handle_live_deposit_pooled(
 }
 
 const MAX_SEEN_ONESHOT_DIGESTS: usize = 8_192;
+const MAX_PENDING_ONESHOT_ENVELOPES: usize = 1_024;
 
 /// Lossless multi-replica `TakeOnce` drain buffer (`LIVE-BUG-28` FIX):
 /// When querying `k >= 3` replicas in parallel for a multi-cell `one_shot` epoch, different
 /// replicas may pop different cells due to 5-hop mixnet jitter. Instead of discarding sibling
-/// cells, ALL unique unseen cells are buffered per epoch and deduplicated by BLAKE3 digest!
+/// cells, ALL unique unseen cells are buffered per epoch (strictly bounded) and deduplicated by BLAKE3 digest!
 #[derive(Default)]
 struct OneShotDrainBuffer {
     pending: HashMap<BlindedEpochId, VecDeque<WireEnvelope>>,
+    pending_order: VecDeque<BlindedEpochId>,
+    total_pending: usize,
     seen_set: HashSet<[u8; 32]>,
     seen_order: VecDeque<[u8; 32]>,
 }
@@ -1185,6 +1252,9 @@ struct OneShotDrainBuffer {
 impl OneShotDrainBuffer {
     fn pop_buffered(&mut self, epoch_id: &BlindedEpochId) -> Option<WireEnvelope> {
         let env = self.pending.get_mut(epoch_id)?.pop_front();
+        if env.is_some() {
+            self.total_pending = self.total_pending.saturating_sub(1);
+        }
         if self.pending.get(epoch_id).is_some_and(VecDeque::is_empty) {
             self.pending.remove(epoch_id);
         }
@@ -1206,7 +1276,23 @@ impl OneShotDrainBuffer {
     }
 
     fn push_extra(&mut self, epoch_id: BlindedEpochId, env: WireEnvelope) {
+        while self.total_pending >= MAX_PENDING_ONESHOT_ENVELOPES {
+            if let Some(old_ep) = self.pending_order.pop_front() {
+                if let Some(q) = self.pending.get_mut(&old_ep) {
+                    if q.pop_front().is_some() {
+                        self.total_pending = self.total_pending.saturating_sub(1);
+                    }
+                    if q.is_empty() {
+                        self.pending.remove(&old_ep);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
         self.pending.entry(epoch_id).or_default().push_back(env);
+        self.pending_order.push_back(epoch_id);
+        self.total_pending += 1;
     }
 }
 
@@ -1489,8 +1575,13 @@ async fn handle_live_cover_deposit_pooled(
     }
 
     if let Some(pool) = box_pools.get(rep_idx) {
-        let pow = if ep.pow_bits > 0 {
-            Some(ProofOfWorkStamp::solve(&epoch_id, ep.pow_bits))
+        let pow_bits = ep.pow_bits;
+        let pow = if pow_bits > 0 {
+            let solved =
+                tokio::task::spawn_blocking(move || ProofOfWorkStamp::solve(&epoch_id, pow_bits))
+                    .await
+                    .map_err(|e| ShadowError::Transport(format!("cover box PoW join: {e}")))?;
+            Some(solved)
         } else {
             None
         };
@@ -1587,8 +1678,12 @@ async fn handle_live_omr_post(
     .await
     .map_err(|_| ShadowError::Transport("OMR post connect timeout".into()))??;
     let pow = if ep.pow_bits > 0 {
+        let pow_bits = ep.pow_bits;
         let tag = BlindedEpochId(*blake3::hash(&entry.payload).as_bytes());
-        Some(ProofOfWorkStamp::solve(&tag, ep.pow_bits))
+        let solved = tokio::task::spawn_blocking(move || ProofOfWorkStamp::solve(&tag, pow_bits))
+            .await
+            .map_err(|e| ShadowError::Transport(format!("OMR PoW join: {e}")))?;
+        Some(solved)
     } else {
         None
     };

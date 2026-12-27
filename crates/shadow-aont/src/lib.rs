@@ -247,11 +247,19 @@ pub fn combine_verified_subsets_with_tags(
     let m = shares.len().min(MAX_VERIFIABLE_SHARES);
     let window = &shares[..m];
 
-    // VLN-41 FIX: Never blindly trust `shares[0].threshold_k` (which a Byzantine plane 0 could poison!).
-    // Group shares by candidate `threshold_k` ordered by vote count descending!
+    // Never blindly trust `shares[0].threshold_k` (which a Byzantine plane 0 could poison).
+    // When `expected_epoch_secret` is provided, admit ONLY shares whose `plane_blinded_tag` matches `(sec, share_x, seq)`!
     let mut k_votes: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
     for (idx, s) in window.iter().enumerate() {
-        if usize::from(s.threshold_k) >= 2
+        let tag_ok = match expected_epoch_secret {
+            Some(sec) => {
+                let exp_tag = derive_plane_blinded_tag(sec, s.share_x, seq);
+                bool::from(s.plane_blinded_tag.ct_eq(&exp_tag))
+            }
+            None => true,
+        };
+        if tag_ok
+            && usize::from(s.threshold_k) >= 2
             && usize::from(s.threshold_k) <= m
             && s.y_bytes.len() <= MAX_SHARE_PAYLOAD_BYTES
             && s.share_x != 0

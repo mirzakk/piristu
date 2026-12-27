@@ -12,6 +12,7 @@
 //!    `mdat` preserving exact NAL byte lengths (eliminating `x264`/encoder/device-model strings)!
 
 use shadow_types::ShadowError;
+use zeroize::Zeroizing;
 
 const ALLOWED_CONTAINER_ATOMS: &[[u8; 4]] = &[
     *b"moov", *b"trak", *b"mdia", *b"minf", *b"stbl", *b"edts", *b"moof", *b"traf", *b"mvex",
@@ -26,13 +27,21 @@ const ALLOWED_LEAF_ATOMS: &[[u8; 4]] = &[
 /// Mapping of `(orig_mdat_payload_start, orig_mdat_end, delta)` for multi-`mdat` `stco`/`co64` relocation.
 #[derive(Debug, Clone, Copy)]
 struct MdatShift {
-    orig_start: usize,
-    orig_end: usize,
+    orig_start: u64,
+    orig_end: u64,
     delta: i64,
 }
 
+/// Relative `moof -> mdat` shift for fragmented MP4 (`trun` `data_offset` adjustment).
+#[derive(Debug, Clone, Copy)]
+struct MoofShift {
+    orig_moof_start: u64,
+    orig_moof_end: u64,
+    rel_delta: i64,
+}
+
 /// Scrub ALL identifying MP4 metadata, vendor brands, `hdlr` strings, GPS/gyro tracks, timestamps,
-/// H.264 SEI unregistered user data, and accurately rewrite `stco`/`co64` offsets across all `mdat`s!
+/// H.264 SEI unregistered user data, and accurately rewrite `stco`/`co64`/`trun` offsets across all `mdat`s!
 pub fn scrub_mp4_metadata(raw_mp4: &[u8]) -> Result<Vec<u8>, ShadowError> {
     if raw_mp4.len() < 12 || &raw_mp4[4..8] != b"ftyp" {
         return Err(ShadowError::MediaSanitizationRejected(
@@ -40,48 +49,84 @@ pub fn scrub_mp4_metadata(raw_mp4: &[u8]) -> Result<Vec<u8>, ShadowError> {
         ));
     }
 
-    let old_mdats = find_all_top_level_mdats(raw_mp4)?;
-    let first_pass = scrub_box_sequence(raw_mp4, 0, &[])?;
-    let new_mdats = find_all_top_level_mdats(&first_pass)?;
+    let old_mdats = find_all_top_level_boxes(raw_mp4, b"mdat")?;
+    let old_moofs = find_all_top_level_boxes(raw_mp4, b"moof")?;
+    let first_pass = Zeroizing::new(scrub_box_sequence(raw_mp4, 0, 0, &[], &[])?);
+    let new_mdats = find_all_top_level_boxes(&first_pass, b"mdat")?;
+    let new_moofs = find_all_top_level_boxes(&first_pass, b"moof")?;
 
-    if old_mdats.len() != new_mdats.len() {
-        return Ok(first_pass);
+    if old_mdats.len() != new_mdats.len() || old_moofs.len() != new_moofs.len() {
+        return Err(ShadowError::MediaSanitizationRejected(
+            "MP4 structural box count mismatch across scrub passes".into(),
+        ));
     }
 
     let mut shifts = Vec::with_capacity(old_mdats.len());
     let mut any_changed = false;
-    for (&(os, oe), &(ns, _)) in old_mdats.iter().zip(new_mdats.iter()) {
-        let delta = (ns as i64) - (os as i64);
+    for (&(_, os, oe), &(_, ns, _)) in old_mdats.iter().zip(new_mdats.iter()) {
+        let delta = i64::try_from(ns)
+            .ok()
+            .and_then(|n| i64::try_from(os).ok().and_then(|o| n.checked_sub(o)))
+            .ok_or_else(|| {
+                ShadowError::MediaSanitizationRejected("MP4 mdat shift overflow".into())
+            })?;
         if delta != 0 {
             any_changed = true;
         }
         shifts.push(MdatShift {
-            orig_start: os,
-            orig_end: oe,
+            orig_start: os as u64,
+            orig_end: oe as u64,
             delta,
         });
     }
 
+    let mut moof_shifts = Vec::with_capacity(old_moofs.len());
+    for (&(old_moof_box, _, old_moof_end), &(new_moof_box, _, _)) in
+        old_moofs.iter().zip(new_moofs.iter())
+    {
+        let moof_delta = (new_moof_box as i64) - (old_moof_box as i64);
+        // Find the first mdat following this moof (standard fMP4 fragment pairing)
+        let mdat_delta = shifts
+            .iter()
+            .find(|m| m.orig_start >= old_moof_end as u64)
+            .map_or(0, |m| m.delta);
+        let rel_delta = mdat_delta.checked_sub(moof_delta).ok_or_else(|| {
+            ShadowError::MediaSanitizationRejected("MP4 fMP4 relative delta overflow".into())
+        })?;
+        if rel_delta != 0 {
+            any_changed = true;
+        }
+        moof_shifts.push(MoofShift {
+            orig_moof_start: old_moof_box as u64,
+            orig_moof_end: old_moof_end as u64,
+            rel_delta,
+        });
+    }
+
     if any_changed {
-        scrub_box_sequence(raw_mp4, 0, &shifts)
+        scrub_box_sequence(raw_mp4, 0, 0, &shifts, &moof_shifts)
     } else {
-        Ok(first_pass)
+        Ok(first_pass.to_vec())
     }
 }
 
-fn find_all_top_level_mdats(slice: &[u8]) -> Result<Vec<(usize, usize)>, ShadowError> {
+/// Locate all top-level boxes matching `target_type`, returning `(box_start, payload_start, box_end)`.
+fn find_all_top_level_boxes(
+    slice: &[u8],
+    target_type: &[u8; 4],
+) -> Result<Vec<(usize, usize, usize)>, ShadowError> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset.checked_add(8).is_some_and(|e| e <= slice.len()) {
         let (box_type, box_size, header_len) = parse_box_header(slice, offset)?;
-        if &box_type == b"mdat" {
+        if &box_type == target_type {
             let start = offset.checked_add(header_len).ok_or_else(|| {
-                ShadowError::MediaSanitizationRejected("MP4 mdat offset overflow".into())
+                ShadowError::MediaSanitizationRejected("MP4 box payload offset overflow".into())
             })?;
             let end = offset.checked_add(box_size).ok_or_else(|| {
-                ShadowError::MediaSanitizationRejected("MP4 mdat end overflow".into())
+                ShadowError::MediaSanitizationRejected("MP4 box end overflow".into())
             })?;
-            out.push((start, end));
+            out.push((offset, start, end));
         }
         offset = offset.checked_add(box_size).ok_or_else(|| {
             ShadowError::MediaSanitizationRejected("MP4 box traversal overflow".into())
@@ -191,8 +236,10 @@ fn is_safe_media_track(trak_payload: &[u8]) -> bool {
 
 fn scrub_box_sequence(
     slice: &[u8],
+    base_abs_offset: usize,
     depth: usize,
     shifts: &[MdatShift],
+    moof_shifts: &[MoofShift],
 ) -> Result<Vec<u8>, ShadowError> {
     if depth > 12 {
         return Err(ShadowError::MediaSanitizationRejected(
@@ -204,6 +251,12 @@ fn scrub_box_sequence(
 
     while offset.checked_add(8).is_some_and(|e| e <= slice.len()) {
         let (box_type, box_size, header_len) = parse_box_header(slice, offset)?;
+        let abs_box_offset = base_abs_offset.checked_add(offset).ok_or_else(|| {
+            ShadowError::MediaSanitizationRejected("MP4 absolute offset overflow".into())
+        })?;
+        let abs_payload_offset = abs_box_offset.checked_add(header_len).ok_or_else(|| {
+            ShadowError::MediaSanitizationRejected("MP4 payload offset overflow".into())
+        })?;
         let payload = &slice[offset + header_len..offset + box_size];
         offset = offset.checked_add(box_size).ok_or_else(|| {
             ShadowError::MediaSanitizationRejected("MP4 traversal overflow".into())
@@ -220,7 +273,8 @@ fn scrub_box_sequence(
         }
 
         if ALLOWED_CONTAINER_ATOMS.contains(&box_type) {
-            let cleaned_children = scrub_box_sequence(payload, depth + 1, shifts)?;
+            let cleaned_children =
+                scrub_box_sequence(payload, abs_payload_offset, depth + 1, shifts, moof_shifts)?;
             emit_box(&mut out, &box_type, &cleaned_children);
         } else if &box_type == b"ftyp" {
             // Normalize vendor brand fingerprints (`qt  `, `M4V `, Samsung/Pixel brands) to generic `isom`!
@@ -265,8 +319,8 @@ fn scrub_box_sequence(
         } else if &box_type == b"stsd" {
             let cleaned = scrub_stsd_box(payload);
             emit_box(&mut out, b"stsd", &cleaned);
-        } else if &box_type == b"trun" && !shifts.is_empty() {
-            let adjusted = adjust_trun_data_offset(payload, shifts);
+        } else if &box_type == b"trun" && !moof_shifts.is_empty() {
+            let adjusted = adjust_trun_data_offset(payload, abs_box_offset as u64, moof_shifts)?;
             emit_box(&mut out, b"trun", &adjusted);
         } else if &box_type == b"stco" && !shifts.is_empty() {
             let adjusted = adjust_stco_offsets(payload, shifts)?;
@@ -335,29 +389,40 @@ fn scrub_stsd_box(payload: &[u8]) -> Vec<u8> {
         let Ok((entry_type, entry_size, hlen)) = parse_box_header(&out, pos) else {
             break;
         };
-        let body_start = pos + hlen;
-        let body_end = pos + entry_size;
+        let Some(body_start) = pos.checked_add(hlen) else {
+            break;
+        };
+        let Some(body_end) = pos.checked_add(entry_size) else {
+            break;
+        };
         let is_visual = matches!(
             &entry_type,
             b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"vp08" | b"vp09" | b"av01" | b"mp4v"
         );
         // VisualSampleEntry: `compressorname` is 32 bytes at body offset 42..74 (length byte + 31 chars)
-        if is_visual && body_start + 74 <= body_end {
-            out[body_start + 42..body_start + 74].fill(0);
+        if is_visual
+            && let Some(c_start) = body_start.checked_add(42)
+            && let Some(c_end) = body_start.checked_add(74)
+            && c_end <= body_end
+        {
+            out[c_start..c_end].fill(0);
         }
         // Scrub any child `uuid`/`meta` inside sample entry extensions
-        let ext_start = if is_visual {
-            body_start + 78
-        } else {
-            body_start + 28
+        let Some(ext_start) = body_start.checked_add(if is_visual { 78 } else { 28 }) else {
+            break;
         };
         let mut cpos = ext_start;
         while cpos.checked_add(8).is_some_and(|e| e <= body_end) {
             let Ok((cbt, cbsz, chlen)) = parse_box_header(&out, cpos) else {
                 break;
             };
-            if (&cbt == b"uuid" || &cbt == b"meta") && cpos + chlen < cpos + cbsz {
-                out[cpos + chlen..cpos + cbsz].fill(0);
+            if (&cbt == b"uuid" || &cbt == b"meta")
+                && let Some(p_start) = cpos.checked_add(chlen)
+                && let Some(p_end) = cpos.checked_add(cbsz)
+                && p_start < p_end
+                && p_end <= body_end
+            {
+                out[p_start..p_end].fill(0);
             }
             let Some(next) = cpos.checked_add(cbsz) else {
                 break;
@@ -372,22 +437,33 @@ fn scrub_stsd_box(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Shift fMP4 `trun` `data_offset` when box removals alter `moof -> mdat` relative distance.
-fn adjust_trun_data_offset(payload: &[u8], shifts: &[MdatShift]) -> Vec<u8> {
+/// Shift fMP4 `trun` `data_offset` using the localized `(mdat_delta - moof_delta)` of the enclosing `moof`!
+fn adjust_trun_data_offset(
+    payload: &[u8],
+    abs_trun_offset: u64,
+    moof_shifts: &[MoofShift],
+) -> Result<Vec<u8>, ShadowError> {
     if payload.len() < 12 {
-        return payload.to_vec();
+        return Ok(payload.to_vec());
     }
     let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
     if (flags & 0x000001) == 0 {
-        return payload.to_vec();
+        return Ok(payload.to_vec());
     }
     let mut out = payload.to_vec();
     let orig = i32::from_be_bytes([out[8], out[9], out[10], out[11]]) as i64;
-    let delta = shifts.first().map_or(0, |s| s.delta);
-    if let Ok(shifted) = i32::try_from(orig + delta) {
-        out[8..12].copy_from_slice(&shifted.to_be_bytes());
-    }
-    out
+    let rel_delta = moof_shifts
+        .iter()
+        .find(|m| abs_trun_offset >= m.orig_moof_start && abs_trun_offset < m.orig_moof_end)
+        .map_or(0, |m| m.rel_delta);
+    let shifted_i64 = orig.checked_add(rel_delta).ok_or_else(|| {
+        ShadowError::MediaSanitizationRejected("trun data_offset arithmetic overflow".into())
+    })?;
+    let shifted = i32::try_from(shifted_i64).map_err(|_| {
+        ShadowError::MediaSanitizationRejected("trun data_offset out of i32 range".into())
+    })?;
+    out[8..12].copy_from_slice(&shifted.to_be_bytes());
+    Ok(out)
 }
 
 /// In-place length-preserving scrubber for BOTH:
@@ -453,13 +529,15 @@ fn emit_box(out: &mut Vec<u8>, box_type: &[u8; 4], payload: &[u8]) {
     }
 }
 
-fn delta_for_offset(orig: usize, shifts: &[MdatShift]) -> i64 {
+fn delta_for_offset(orig: u64, shifts: &[MdatShift]) -> Result<i64, ShadowError> {
     for s in shifts {
         if orig >= s.orig_start && orig < s.orig_end {
-            return s.delta;
+            return Ok(s.delta);
         }
     }
-    shifts.first().map_or(0, |s| s.delta)
+    Err(ShadowError::MediaSanitizationRejected(
+        "MP4 chunk offset outside any valid mdat payload range".into(),
+    ))
 }
 
 fn adjust_stco_offsets(payload: &[u8], shifts: &[MdatShift]) -> Result<Vec<u8>, ShadowError> {
@@ -481,10 +559,16 @@ fn adjust_stco_offsets(payload: &[u8], shifts: &[MdatShift]) -> Result<Vec<u8>, 
     let mut out = payload.to_vec();
     for i in 0..count {
         let pos = 8 + i * 4;
-        let orig =
-            u32::from_be_bytes([out[pos], out[pos + 1], out[pos + 2], out[pos + 3]]) as usize;
-        let delta = delta_for_offset(orig, shifts);
-        let shifted = (orig as i64) + delta;
+        let orig = u64::from(u32::from_be_bytes([
+            out[pos],
+            out[pos + 1],
+            out[pos + 2],
+            out[pos + 3],
+        ]));
+        let delta = delta_for_offset(orig, shifts)?;
+        let shifted = (orig as i64).checked_add(delta).ok_or_else(|| {
+            ShadowError::MediaSanitizationRejected("stco shifted offset overflow".into())
+        })?;
         let new_u32 = u32::try_from(shifted).map_err(|_| {
             ShadowError::MediaSanitizationRejected("stco shifted offset out of u32 range".into())
         })?;
@@ -522,7 +606,7 @@ fn adjust_co64_offsets(payload: &[u8], shifts: &[MdatShift]) -> Result<Vec<u8>, 
             out[pos + 6],
             out[pos + 7],
         ]);
-        let delta = delta_for_offset(orig as usize, shifts);
+        let delta = delta_for_offset(orig, shifts)?;
         let shifted = if delta >= 0 {
             orig.checked_add(delta as u64)
         } else {

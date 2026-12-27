@@ -13,8 +13,11 @@
 //!    to the caller/UI before transmission!
 
 use serde::{Deserialize, Serialize};
+use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_types::{ShadowError, WireEnvelope};
 use std::collections::VecDeque;
+
+const MAX_TIMEZONE_QUEUE_LEN: usize = 4096;
 
 /// Potential human OPSEC leak detected locally before a message leaves the device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +103,12 @@ impl StylometryAndWatermarkGuard {
         for (i, &ch) in chars.iter().enumerate() {
             // PRT-28 FIX: Preserve `\u{200D}` (ZWJ) ONLY when joining two emoji codepoints!
             if ch == '\u{200D}' {
-                let prev_is_emoji = i > 0 && is_emoji_scalar(chars[i - 1]);
-                let next_is_emoji = i + 1 < chars.len() && is_emoji_scalar(chars[i + 1]);
+                let prev_is_emoji = i > 0
+                    && (is_base_emoji_scalar(chars[i - 1])
+                        || (chars[i - 1] == '\u{FE0F}'
+                            && i >= 2
+                            && is_base_emoji_scalar(chars[i - 2])));
+                let next_is_emoji = i + 1 < chars.len() && is_base_emoji_scalar(chars[i + 1]);
                 if prev_is_emoji && next_is_emoji {
                     clean.push(ch);
                     continue;
@@ -109,9 +116,9 @@ impl StylometryAndWatermarkGuard {
                 stripped_watermark_chars += 1;
                 continue;
             }
-            // PRT-28 FIX: Preserve `\u{FE0F}` (Emoji Presentation Selector) ONLY immediately after an emoji!
+            // PRT-28 FIX: Preserve `\u{FE0F}` (Emoji Presentation Selector) ONLY immediately after a base emoji!
             if ch == '\u{FE0F}' {
-                if i > 0 && is_emoji_scalar(chars[i - 1]) {
+                if i > 0 && is_base_emoji_scalar(chars[i - 1]) {
                     clean.push(ch);
                     continue;
                 }
@@ -181,14 +188,11 @@ impl StylometryAndWatermarkGuard {
     }
 }
 
-fn is_emoji_scalar(ch: char) -> bool {
+fn is_base_emoji_scalar(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
         cp,
-        0x2300..=0x27BF
-            | 0x2B00..=0x2BFF
-            | 0x1F000..=0x1FAFF
-            | 0xFE0F
+        0x2300..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF
     )
 }
 
@@ -314,9 +318,12 @@ impl TimezoneFlatteningScheduler {
     ) -> Result<u64, ShadowError> {
         let span = window_ms.max(1);
         let mut rnd = [0u8; 8];
-        getrandom::fill(&mut rnd).map_err(|_| ShadowError::EntropyFailure)?;
+        fill_hybrid_random(&mut rnd)?;
         let delay = u64::from_le_bytes(rnd) % span;
         let release_at_ms = now_ms.saturating_add(delay);
+        if self.queue.len() >= MAX_TIMEZONE_QUEUE_LEN {
+            self.queue.pop_front();
+        }
         self.queue.push_back(ScheduledBlindEnvelope {
             release_at_ms,
             envelope,

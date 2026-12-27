@@ -9,6 +9,7 @@ fn rt_and_engine() -> (&'static tokio::runtime::Runtime, &'static Arc<MixNodeEng
     static ENG: OnceLock<Arc<MixNodeEngine>> = OnceLock::new();
     let rt = RT.get_or_init(|| {
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
     });

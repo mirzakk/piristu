@@ -73,9 +73,14 @@ pub fn pad_exact(
         });
     }
 
+    let payload_len_u32 =
+        u32::try_from(payload.len()).map_err(|_| ShadowError::PayloadTooLarge {
+            max: u32::MAX as usize,
+            actual: payload.len(),
+        })?;
     let mut out = vec![0u8; exact_size];
     out[0] = kind as u8;
-    out[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    out[1..5].copy_from_slice(&payload_len_u32.to_be_bytes());
     out[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(payload);
 
     let pad_slice = &mut out[FRAME_HEADER_LEN + payload.len()..];

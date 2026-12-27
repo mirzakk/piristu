@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use shadow_crypto::dual_prf::dual_prf_combine_parts;
 use shadow_crypto::slh_dsa::{DualSignature, DualSigningKeypair, DualVerifyingKey};
 use shadow_types::ShadowError;
+use shadow_types::bounded_serde::{deserialize_string_max, deserialize_vec_max};
 use std::collections::BTreeSet;
 use subtle::ConstantTimeEq;
 
@@ -20,9 +21,11 @@ use subtle::ConstantTimeEq;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TufReleaseBody {
     pub version_code: u64,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 128>")]
     pub version_name: String,
     pub apk_blake3_digest: [u8; 32],
     pub apk_size_bytes: u64,
+    #[serde(deserialize_with = "deserialize_string_max::<_, 128>")]
     pub git_commit_sha: String,
     pub issued_at_unix: u64,
     pub expires_at_unix: u64,
@@ -38,6 +41,7 @@ pub struct MaintainerEndorsement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedTufRelease {
     pub body: TufReleaseBody,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub endorsements: Vec<MaintainerEndorsement>,
 }
 
@@ -54,19 +58,23 @@ pub struct BinaryTransparencyProof {
     pub log_tree_size: u64,
     pub leaf_index: u64,
     pub root_hash: [u8; 32],
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub audit_path: Vec<(AuditSiblingSide, [u8; 32])>,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub witness_endorsements: Vec<MaintainerEndorsement>,
 }
 
 /// RFC 6962 Merkle Consistency Proof proving `new_root` (at `new_size`) is a strict append-only
-/// extension of `old_root` (at `old_size`) — defeats split-view log attacks (`MIS-07`)!
+/// extension of `old_root` (at `old_size`) — defeats split-view log attacks!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BinaryTransparencyConsistencyProof {
     pub old_tree_size: u64,
     pub old_root_hash: [u8; 32],
     pub new_tree_size: u64,
     pub new_root_hash: [u8; 32],
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub consistency_path: Vec<[u8; 32]>,
+    #[serde(deserialize_with = "deserialize_vec_max::<_, _, 64>")]
     pub witness_endorsements: Vec<MaintainerEndorsement>,
 }
 
@@ -100,6 +108,21 @@ impl TufReleaseVerifier {
             || witness_quorum > log_witnesses.len()
         {
             return Err(ShadowError::Crypto("invalid TUF quorum parameters"));
+        }
+        // Reject duplicate maintainer or witness verifying keys (prevents silent quorum reduction!)
+        let mut seen_m = BTreeSet::new();
+        for vk in &maintainers {
+            if !seen_m.insert(vk.digest()) {
+                return Err(ShadowError::Crypto(
+                    "duplicate TUF maintainer verifying key",
+                ));
+            }
+        }
+        let mut seen_w = BTreeSet::new();
+        for vk in &log_witnesses {
+            if !seen_w.insert(vk.digest()) {
+                return Err(ShadowError::Crypto("duplicate TUF witness verifying key"));
+            }
         }
         Ok(Self {
             maintainers,
@@ -195,22 +218,20 @@ impl TufReleaseVerifier {
         Ok(())
     }
 
-    /// RFC 6962 §2.1.4.2 Merkle Consistency Proof verifier (`MIS-07` FIXED!):
-    /// Verifies `proof.new_root_hash` at `proof.new_tree_size` is strictly append-only from
-    /// `proof.old_root_hash` at `proof.old_tree_size` AND signed by witness quorum!
-    pub fn verify_consistency_proof(
-        &mut self,
+    /// Pure read-only RFC 6962 §2.1.4.2 Merkle Consistency Proof validation (no state mutation).
+    fn check_consistency_proof_readonly(
+        &self,
         proof: &BinaryTransparencyConsistencyProof,
     ) -> Result<(), ShadowError> {
         if proof.old_tree_size == 0 || proof.old_tree_size > proof.new_tree_size {
             return Err(ShadowError::Crypto("invalid consistency proof tree sizes"));
         }
         if let Some(prev_root) = self.last_verified_log_root
-            && proof.old_tree_size == self.last_verified_log_size
-            && !bool::from(prev_root.ct_eq(&proof.old_root_hash))
+            && (proof.old_tree_size != self.last_verified_log_size
+                || !bool::from(prev_root.ct_eq(&proof.old_root_hash)))
         {
             return Err(ShadowError::Crypto(
-                "split-view attack detected: old_root_hash disagrees with pinned checkpoint!",
+                "split-view or rollback attack detected: consistency proof does not anchor to pinned checkpoint!",
             ));
         }
         self.verify_witness_quorum(
@@ -273,12 +294,23 @@ impl TufReleaseVerifier {
             ));
         }
 
+        Ok(())
+    }
+
+    /// RFC 6962 §2.1.4.2 Merkle Consistency Proof verifier:
+    /// Verifies `proof.new_root_hash` at `proof.new_tree_size` is strictly append-only from
+    /// the pinned checkpoint (`last_verified_log_root`) AND signed by witness quorum, then advances checkpoint!
+    pub fn verify_consistency_proof(
+        &mut self,
+        proof: &BinaryTransparencyConsistencyProof,
+    ) -> Result<(), ShadowError> {
+        self.check_consistency_proof_readonly(proof)?;
         self.last_verified_log_size = proof.new_tree_size;
         self.last_verified_log_root = Some(proof.new_root_hash);
         Ok(())
     }
 
-    /// Verify a candidate update and advance `installed_version_code` on success (`&mut self` — `MIS-07`).
+    /// Verify a candidate update and advance `installed_version_code` on success.
     /// Enforces mandatory RFC 6962 consistency proof whenever a previous log root is pinned and tree grows!
     pub fn verify_and_accept_update(
         &mut self,
@@ -290,7 +322,7 @@ impl TufReleaseVerifier {
         self.verify_and_accept_update_with_consistency(release, bt_proof, None, apk_bytes, now_unix)
     }
 
-    /// Full supply-chain update acceptance with mandatory RFC 6962 append-only log consistency check!
+    /// Full supply-chain update acceptance with transactional verification (zero state mutation on error!).
     pub fn verify_and_accept_update_with_consistency(
         &mut self,
         release: &SignedTufRelease,
@@ -324,9 +356,10 @@ impl TufReleaseVerifier {
                         "consistency proof does not bridge pinned checkpoint to new BT root",
                     ));
                 }
-                self.verify_consistency_proof(cons)?;
+                self.check_consistency_proof_readonly(cons)?;
             }
         }
+        // Verify release signatures, expiry, binary digest, and inclusion proof BEFORE mutating pinned state!
         self.verify_update_and_binary(release, bt_proof, apk_bytes, now_unix)?;
         self.installed_version_code = release.body.version_code;
         if bt_proof.log_tree_size >= self.last_verified_log_size {

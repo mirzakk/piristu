@@ -233,17 +233,40 @@ impl StrictCdrGuard {
         } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
             Ok(AllowedMediaKind::GifImage)
         } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-            let major = &bytes[8..12];
+            let size32 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let (hdr_len, ftyp_end) = match size32 {
+                0 => (8usize, bytes.len()),
+                1 => {
+                    if bytes.len() < 20 {
+                        return Err(ShadowError::MediaSanitizationRejected(
+                            "truncated 64-bit ftyp box".into(),
+                        ));
+                    }
+                    let size64 = u64::from_be_bytes([
+                        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                        bytes[15],
+                    ]);
+                    let end = usize::try_from(size64)
+                        .unwrap_or(bytes.len())
+                        .min(bytes.len());
+                    (16usize, end)
+                }
+                s => (8usize, (s as usize).min(bytes.len())),
+            };
+            if ftyp_end < hdr_len + 4 || bytes.len() < hdr_len + 4 {
+                return Err(ShadowError::MediaSanitizationRejected(
+                    "truncated ftyp brand header".into(),
+                ));
+            }
+            let major = &bytes[hdr_len..hdr_len + 4];
+            let compat_start = hdr_len + 8; // skip 4-byte major + 4-byte minor_version
             const IMAGE_ISOBMFF_BRANDS: &[[u8; 4]] = &[
                 *b"heic", *b"heix", *b"hevc", *b"hevx", *b"heim", *b"heis", *b"mif1", *b"msf1",
                 *b"avif", *b"avis",
             ];
-            // Scan FULL ftyp box length (never capped at 64B — defeats compatible-brand padding bypass!)
-            let ftyp_end = (u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
-                .min(bytes.len());
             let is_heif_or_avif = IMAGE_ISOBMFF_BRANDS.iter().any(|b| b == major)
-                || (ftyp_end >= 20
-                    && bytes[16..ftyp_end]
+                || (ftyp_end >= compat_start + 4
+                    && bytes[compat_start..ftyp_end]
                         .as_chunks::<4>()
                         .0
                         .iter()
@@ -306,6 +329,17 @@ impl StrictCdrGuard {
         height: u32,
     ) -> Result<Vec<u8>, ShadowError> {
         self.check_dimensions(width, height)?;
+        let expected_rgba = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                ShadowError::MediaSanitizationRejected("image RGBA buffer size overflow".into())
+            })?;
+        if rgba.len() != expected_rgba {
+            return Err(ShadowError::MediaSanitizationRejected(
+                "decoded image RGBA buffer length does not match dimensions".into(),
+            ));
+        }
         // LIVE-BUG-18 FIX: Downscale massive multi-megapixel camera photos (> 1280 px edge)
         // to crisp HD before Anti-PRNU warp & PNG re-encode. Strengthens CMOS PRNU destruction
         // while keeping mixnet attachment transfers 4x-10x smaller and faster!
@@ -390,6 +424,11 @@ impl StrictCdrGuard {
         let frame_info = reader.next_frame(&mut raw_pixels).map_err(|e| {
             ShadowError::MediaSanitizationRejected(format!("PNG decode failed: {e}"))
         })?;
+        if frame_info.width != width || frame_info.height != height {
+            return Err(ShadowError::MediaSanitizationRejected(
+                "APNG/sub-frame dimension mismatch rejected".into(),
+            ));
+        }
         let pixel_slice = &raw_pixels[..frame_info.buffer_size()];
 
         let rgba: Vec<u8> = match color_type {

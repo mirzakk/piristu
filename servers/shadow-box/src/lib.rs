@@ -46,6 +46,10 @@ pub const MAX_FANOUT_PER_EPOCH: usize = 64;
 pub const MAX_OMR_PAYLOAD_BYTES: usize = UNIFORM_CELL_BYTES;
 /// Hard limit on simultaneous PQ-Noise TCP connections (anti-FD exhaustion).
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
+/// Bounded concurrency for CPU-heavy blocking PIR/RLWE-PIR/OMR homomorphic evaluations.
+pub const MAX_CONCURRENT_PIR_QUERIES: usize = 8;
+/// Bounded concurrency for background outbound peer replication tasks.
+pub const MAX_CONCURRENT_REPLICATIONS: usize = 64;
 /// Per-request I/O timeout for untrusted remote connections.
 pub const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard ceiling on total session duration per TCP connection (`VLN-16`).
@@ -267,6 +271,12 @@ struct PersistedSlotRecord {
     expires_at_unix: u64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedBoxStateV2 {
+    slots: Vec<PersistedSlotRecord>,
+    omr_board: Vec<OmrBoardEntry>,
+}
+
 #[derive(Debug)]
 struct StoredSlot {
     envelope: WireEnvelope,
@@ -359,7 +369,11 @@ pub struct BlindedSlotStore {
     challenge_mac_key: SecretBytes<32>,
     local_static_sk: RwLock<Option<SecretBytes<32>>>,
     peer_static_allowlist: RwLock<HashSet<[u8; 32]>>,
+    peer_specs: RwLock<Vec<BoxReplicaPeer>>,
     peers: RwLock<Vec<Arc<PersistentPqNoiseClient>>>,
+    pir_sem: Arc<Semaphore>,
+    repl_sem: Arc<Semaphore>,
+    flush_lock: tokio::sync::Mutex<()>,
     inner: RwLock<StoreInner>,
 }
 
@@ -400,28 +414,49 @@ impl BlindedSlotStore {
             total_envelopes: 0,
             next_seq: 0,
         };
+        let max_slots = max_total_slots.max(16);
         if let Some(ref dir) = data_dir {
-            let _ = load_persisted_slots(dir, storage_key.as_ref(), &mut inner);
+            let _ = load_persisted_slots(dir, storage_key.as_ref(), max_slots, &mut inner);
         }
         let challenge_mac_key = SecretBytes::<32>::random().unwrap_or_else(|_| {
             SecretBytes::from_array(*blake3::hash(b"SHADOW-BOX-CHALLENGE-FALLBACK").as_bytes())
         });
         Arc::new(Self {
-            max_total_slots: max_total_slots.max(16),
+            max_total_slots: max_slots,
             min_pow_bits: min_pow_bits.min(20),
             data_dir,
             storage_key,
             challenge_mac_key,
             local_static_sk: RwLock::new(None),
             peer_static_allowlist: RwLock::new(HashSet::new()),
+            peer_specs: RwLock::new(Vec::new()),
             peers: RwLock::new(Vec::new()),
+            pir_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PIR_QUERIES)),
+            repl_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REPLICATIONS)),
+            flush_lock: tokio::sync::Mutex::new(()),
             inner: RwLock::new(inner),
         })
     }
 
-    /// Bind this replica's Noise static X25519 private key for mutually-authenticated peer replication!
+    /// Bind this replica's Noise static X25519 private key for mutually-authenticated peer replication
+    /// and rebuild any already-registered replica pools so mutual Noise authentication is ALWAYS active!
     pub async fn set_local_static_key(&self, sk: [u8; 32]) {
         *self.local_static_sk.write().await = Some(SecretBytes::from_array(sk));
+        let specs = self.peer_specs.read().await.clone();
+        if !specs.is_empty() {
+            let rebuilt: Vec<Arc<PersistentPqNoiseClient>> = specs
+                .into_iter()
+                .map(|peer| {
+                    Arc::new(PersistentPqNoiseClient::new_with_static_key(
+                        peer.addr,
+                        peer.public_identity,
+                        sk,
+                        peer.obfuscator,
+                    ))
+                })
+                .collect();
+            *self.peers.write().await = rebuilt;
+        }
     }
 
     /// Register a peer `shadow-box` replica for loop-free pooled asynchronous Put/TakeOnce/OMR replication,
@@ -431,6 +466,7 @@ impl BlindedSlotStore {
             .write()
             .await
             .insert(peer.public_identity.noise_x25519_pk);
+        self.peer_specs.write().await.push(peer.clone());
         let local_sk = self
             .local_static_sk
             .read()
@@ -491,17 +527,18 @@ impl BlindedSlotStore {
         )
     }
 
-    /// Flush current unexpired slots atomically (`0600` + encrypted at rest + `fsync`) on `spawn_blocking` (`VLN-48`).
+    /// Flush current unexpired slots + OMR board atomically (`0600` + encrypted at rest + `fsync`) on `spawn_blocking` (`VLN-48`).
     pub async fn flush_to_disk(&self) -> Result<(), ShadowError> {
         let Some(ref dir) = self.data_dir else {
             return Ok(());
         };
+        let _flush_guard = self.flush_lock.lock().await;
         let dir_clone = dir.clone();
         let key_clone = self.storage_key.clone();
         let now_inst = Instant::now();
         let now_unix = now_unix_secs();
 
-        let records = {
+        let state_v2 = {
             let g = self.inner.read().await;
             let mut records = Vec::new();
             for (&epoch_id, q) in &g.one_shot {
@@ -532,21 +569,26 @@ impl BlindedSlotStore {
                     }
                 }
             }
-            records
+            PersistedBoxStateV2 {
+                slots: records,
+                omr_board: g.omr_board.iter().cloned().collect(),
+            }
         };
 
         tokio::task::spawn_blocking(move || -> Result<(), ShadowError> {
             let plain = Zeroizing::new(
-                postcard::to_allocvec(&records)
+                postcard::to_allocvec(&state_v2)
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?,
             );
             let bytes_to_write = if let Some(ref k) = key_clone {
-                let mut out = b"SHBXENC1".to_vec();
-                let ct = aead_seal(k, b"SHADOW-BOX-SLOTS-AT-REST-V1", &plain)?;
+                let mut out = b"SHBXENC2".to_vec();
+                let ct = aead_seal(k, b"SHADOW-BOX-SLOTS-AT-REST-V2", &plain)?;
                 out.extend_from_slice(&ct);
                 out
             } else {
-                plain.to_vec()
+                let mut out = b"SHBXPLN2".to_vec();
+                out.extend_from_slice(&plain);
+                out
             };
             let dst = dir_clone.join("slots.bin");
             write_secret_file_atomic(&dst, &bytes_to_write)
@@ -658,16 +700,17 @@ impl BlindedSlotStore {
                     }
                 }
 
-                // Enforce write_auth_token ownership if slot already bound to a token!
+                let now = Instant::now();
+                // Enforce write_auth_token ownership if an unexpired slot is already bound to a token!
                 if let Some(existing_tok) = if fanout {
                     g.fanout
                         .get(&epoch_id)
-                        .and_then(|v| v.first())
+                        .and_then(|v| v.iter().find(|s| s.expires_at >= now))
                         .and_then(|s| s.write_auth_token)
                 } else {
                     g.one_shot
                         .get(&epoch_id)
-                        .and_then(VecDeque::front)
+                        .and_then(|q| q.iter().find(|s| s.expires_at >= now))
                         .and_then(|s| s.write_auth_token)
                 } {
                     let provided = match write_auth_token {
@@ -681,6 +724,26 @@ impl BlindedSlotStore {
                     if !verify_write_auth_token(&existing_tok, &provided) {
                         return BoxResponse::Error("write_auth_token authentication failed".into());
                     }
+                }
+
+                // LIVE-BUG-19 FIX: Deduplicate identical unexpired 4096B envelopes BEFORE any
+                // LRU/fanout eviction so duplicate writes never evict honest live slots!
+                let already_present = if fanout {
+                    g.fanout.get(&epoch_id).is_some_and(|v| {
+                        v.iter().any(|s| {
+                            s.expires_at >= now && s.envelope.as_bytes() == envelope.as_bytes()
+                        })
+                    })
+                } else {
+                    g.one_shot.get(&epoch_id).is_some_and(|q| {
+                        q.iter().any(|s| {
+                            s.expires_at >= now && s.envelope.as_bytes() == envelope.as_bytes()
+                        })
+                    })
+                };
+                if already_present {
+                    drop(g);
+                    return BoxResponse::Ok;
                 }
 
                 // Per-epoch fanout cap (`VLN-68`)
@@ -703,28 +766,11 @@ impl BlindedSlotStore {
 
                 g.next_seq = g.next_seq.wrapping_add(1);
                 let seq = g.next_seq;
-                // LIVE-BUG-19 FIX: Deduplicate identical 4096B envelopes already stored in this
-                // epoch (prevents 3x amplification when clients write quorum + peers replicate!).
-                let already_present = if fanout {
-                    g.fanout.get(&epoch_id).is_some_and(|v| {
-                        v.iter()
-                            .any(|s| s.envelope.as_bytes() == envelope.as_bytes())
-                    })
-                } else {
-                    g.one_shot.get(&epoch_id).is_some_and(|q| {
-                        q.iter()
-                            .any(|s| s.envelope.as_bytes() == envelope.as_bytes())
-                    })
-                };
-                if already_present {
-                    drop(g);
-                    return BoxResponse::Ok;
-                }
 
                 let slot = StoredSlot {
                     envelope: envelope.clone(),
                     write_auth_token,
-                    expires_at: Instant::now() + ttl,
+                    expires_at: now + ttl,
                     insert_seq: seq,
                 };
                 if fanout {
@@ -754,7 +800,7 @@ impl BlindedSlotStore {
                             is_replicated: true,
                             quota_token: None,
                         };
-                        replicate_to_peers(peers_snapshot, forward_req);
+                        replicate_to_peers(peers_snapshot, forward_req, Arc::clone(&self.repl_sem));
                     }
                 }
                 BoxResponse::Ok
@@ -794,6 +840,7 @@ impl BlindedSlotStore {
                                 epoch_id,
                                 envelope_digest,
                             },
+                            Arc::clone(&self.repl_sem),
                         );
                     }
                 }
@@ -835,6 +882,9 @@ impl BlindedSlotStore {
                 BoxResponse::FanoutEnvelopes(envs)
             }
             BoxRequest::PirSnapshotQuery { query } => {
+                let Ok(_pir_permit) = Arc::clone(&self.pir_sem).try_acquire_owned() else {
+                    return BoxResponse::Error("PIR compute pool busy".into());
+                };
                 let now = Instant::now();
                 let flat: Vec<WireEnvelope> = {
                     let g = self.inner.read().await;
@@ -861,6 +911,9 @@ impl BlindedSlotStore {
                 bucket_limit,
                 query,
             } => {
+                let Ok(_pir_permit) = Arc::clone(&self.pir_sem).try_acquire_owned() else {
+                    return BoxResponse::Error("RLWE PIR compute pool busy".into());
+                };
                 let now = Instant::now();
                 let bucket: Vec<Vec<u8>> = {
                     let g = self.inner.read().await;
@@ -917,6 +970,15 @@ impl BlindedSlotStore {
                         return BoxResponse::Error("replayed OMR PoW stamp".into());
                     }
                 }
+                // Deduplicate identical OMR board entries to prevent quorum + replica amplification
+                if g.omr_board.iter().any(|existing| {
+                    existing.payload == entry.payload
+                        && existing.clue.c0_packed == entry.clue.c0_packed
+                        && existing.clue.c1_head_packed == entry.clue.c1_head_packed
+                }) {
+                    drop(g);
+                    return BoxResponse::Ok;
+                }
                 if g.omr_board.len() >= MAX_HOMOMORPHIC_BUCKET_SLOTS {
                     g.omr_board.pop_front();
                 }
@@ -933,6 +995,7 @@ impl BlindedSlotStore {
                                 pow,
                                 is_replicated: true,
                             },
+                            Arc::clone(&self.repl_sem),
                         );
                     }
                 }
@@ -965,6 +1028,9 @@ impl BlindedSlotStore {
                 limit,
                 query,
             } => {
+                let Ok(_pir_permit) = Arc::clone(&self.pir_sem).try_acquire_owned() else {
+                    return BoxResponse::Error("OMR RLWE compute pool busy".into());
+                };
                 let bucket: Vec<Vec<u8>> = {
                     let g = self.inner.read().await;
                     g.omr_board
@@ -1022,14 +1088,22 @@ impl BlindedSlotStore {
     }
 }
 
-fn replicate_to_peers(peers: Vec<Arc<PersistentPqNoiseClient>>, req: BoxRequest) {
+fn replicate_to_peers(
+    peers: Vec<Arc<PersistentPqNoiseClient>>,
+    req: BoxRequest,
+    repl_sem: Arc<Semaphore>,
+) {
     let Ok(raw) = postcard::to_allocvec(&req) else {
         return;
     };
     let raw_arc = Arc::new(raw);
     for pool in peers {
+        let Ok(permit) = Arc::clone(&repl_sem).try_acquire_owned() else {
+            break;
+        };
         let payload = Arc::clone(&raw_arc);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = tokio::time::timeout(Duration::from_secs(5), pool.roundtrip(&payload)).await;
         });
     }
@@ -1082,6 +1156,7 @@ fn evict_oldest_slot_heap(g: &mut StoreInner) -> bool {
 fn load_persisted_slots(
     dir: &Path,
     storage_key: Option<&SecretBytes<32>>,
+    max_total_slots: usize,
     inner: &mut StoreInner,
 ) -> Result<(), ShadowError> {
     let path = dir.join("slots.bin");
@@ -1090,19 +1165,43 @@ fn load_persisted_slots(
     }
     let raw = std::fs::read(&path)
         .map_err(|e| ShadowError::Storage(format!("shadow-box load slots: {e}")))?;
-    let plain = if raw.starts_with(b"SHBXENC1") {
+    let (records, omr_entries): (Vec<PersistedSlotRecord>, Vec<OmrBoardEntry>) = if raw
+        .starts_with(b"SHBXENC2")
+    {
+        let key = storage_key.ok_or_else(|| {
+            ShadowError::Storage("encrypted shadow-box v2 slots require storage_key".into())
+        })?;
+        let plain = Zeroizing::new(aead_open(key, b"SHADOW-BOX-SLOTS-AT-REST-V2", &raw[8..])?);
+        let st: PersistedBoxStateV2 =
+            postcard::from_bytes(&plain).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        (st.slots, st.omr_board)
+    } else if raw.starts_with(b"SHBXENC1") {
         let key = storage_key.ok_or_else(|| {
             ShadowError::Storage("encrypted shadow-box slots require storage_key".into())
         })?;
-        aead_open(key, b"SHADOW-BOX-SLOTS-AT-REST-V1", &raw[8..])?
+        let plain = Zeroizing::new(aead_open(key, b"SHADOW-BOX-SLOTS-AT-REST-V1", &raw[8..])?);
+        let slots: Vec<PersistedSlotRecord> =
+            postcard::from_bytes(&plain).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        (slots, Vec::new())
+    } else if storage_key.is_some() {
+        return Err(ShadowError::Storage(
+            "shadow-box storage_key configured but slots.bin is not encrypted (fail-closed)".into(),
+        ));
+    } else if raw.starts_with(b"SHBXPLN2") {
+        let st: PersistedBoxStateV2 = postcard::from_bytes(&raw[8..])
+            .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        (st.slots, st.omr_board)
     } else {
-        raw
+        let slots: Vec<PersistedSlotRecord> =
+            postcard::from_bytes(&raw).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        (slots, Vec::new())
     };
-    let records: Vec<PersistedSlotRecord> =
-        postcard::from_bytes(&plain).map_err(|e| ShadowError::Serialization(e.to_string()))?;
     let now_unix = now_unix_secs();
     let now_inst = Instant::now();
     for rec in records {
+        if inner.total_envelopes >= max_total_slots {
+            break;
+        }
         if rec.expires_at_unix <= now_unix {
             continue;
         }
@@ -1116,7 +1215,11 @@ fn load_persisted_slots(
             insert_seq: seq,
         };
         if rec.fanout {
-            inner.fanout.entry(rec.epoch_id).or_default().push(slot);
+            let list = inner.fanout.entry(rec.epoch_id).or_default();
+            if list.len() >= MAX_FANOUT_PER_EPOCH {
+                continue;
+            }
+            list.push(slot);
         } else {
             inner
                 .one_shot
@@ -1128,6 +1231,11 @@ fn load_persisted_slots(
             .lru_heap
             .push(Reverse((seq, rec.epoch_id, rec.fanout)));
         inner.total_envelopes += 1;
+    }
+    for entry in omr_entries.into_iter().take(MAX_HOMOMORPHIC_BUCKET_SLOTS) {
+        if !entry.payload.is_empty() && entry.payload.len() <= MAX_OMR_PAYLOAD_BYTES {
+            inner.omr_board.push_back(entry);
+        }
     }
     Ok(())
 }
@@ -1565,9 +1673,9 @@ mod tests {
             BoxResponse::Ok
         ));
         store1.flush_to_disk().await.unwrap();
-        // Verify on-disk file is encrypted with SHBXENC1 magic!
+        // Verify on-disk file is encrypted with SHBXENC2 magic!
         let disk_raw = std::fs::read(dir.join("slots.bin")).unwrap();
-        assert!(disk_raw.starts_with(b"SHBXENC1"));
+        assert!(disk_raw.starts_with(b"SHBXENC2"));
         drop(store1);
 
         let store2 = BlindedSlotStore::with_limits_persistence_and_key(

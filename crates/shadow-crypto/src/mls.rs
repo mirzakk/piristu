@@ -235,13 +235,54 @@ pub struct PqMlsMember {
     pub role: GroupRole,
 }
 
+fn deserialize_unmerged_leaves_max<'de, D>(deserializer: D) -> Result<BTreeSet<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Vec<u32> = deserialize_vec_max::<_, u32, 4096>(deserializer)?;
+    Ok(v.into_iter().collect())
+}
+
+type ResolutionCiphertextEntry = (u32, HybridKemCiphertext, Vec<u8>);
+
+fn deserialize_resolution_ciphertexts_max<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ResolutionCiphertextEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Entry(
+        u32,
+        HybridKemCiphertext,
+        #[serde(deserialize_with = "deserialize_bytes_max::<_, 256>")] Vec<u8>,
+    );
+    let entries: Vec<Entry> = deserialize_vec_max::<_, Entry, 4096>(deserializer)?;
+    Ok(entries.into_iter().map(|e| (e.0, e.1, e.2)).collect())
+}
+
+fn deserialize_tree_nodes_max<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<u32, TreeNodePublic>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let map = BTreeMap::<u32, TreeNodePublic>::deserialize(deserializer)?;
+    if map.len() > (MAX_GROUP_LEAVES as usize) * 2 {
+        return Err(serde::de::Error::custom(
+            "tree_nodes_public exceeds 2 * MAX_GROUP_LEAVES cap",
+        ));
+    }
+    Ok(map)
+}
+
 /// Internal `TreeKEM` node (stores public hybrid key + RFC 9420 `parent_hash` & `unmerged_leaves`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeNodePublic {
     pub node_index: u32,
     pub public_key: HybridKemPublicKey,
     pub parent_hash: [u8; 32],
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unmerged_leaves_max")]
     pub unmerged_leaves: BTreeSet<u32>,
 }
 
@@ -252,9 +293,7 @@ pub struct TreePathUpdate {
     pub new_parent_node_index: u32,
     pub new_parent_pk: HybridKemPublicKey,
     pub parent_hash: [u8; 32],
-    #[serde(
-        deserialize_with = "deserialize_vec_max::<_, (u32, HybridKemCiphertext, Vec<u8>), 4096>"
-    )]
+    #[serde(deserialize_with = "deserialize_resolution_ciphertexts_max")]
     pub resolution_ciphertexts: Vec<(u32, HybridKemCiphertext, Vec<u8>)>,
 }
 
@@ -488,6 +527,7 @@ struct WelcomeInnerSecrets {
     #[serde(deserialize_with = "deserialize_vec_max::<_, PqMlsMember, 4096>")]
     members: Vec<PqMlsMember>,
     #[zeroize(skip)]
+    #[serde(deserialize_with = "deserialize_tree_nodes_max")]
     tree_nodes_public: BTreeMap<u32, TreeNodePublic>,
 }
 
@@ -906,6 +946,24 @@ impl PqMlsGroupState {
         key_package: PqMlsKeyPackage,
         role: GroupRole,
     ) -> Result<(PqMlsCommit, PqMlsWelcome), ShadowError> {
+        let mut staged = PqMlsGroupState::from_snapshot(self.snapshot());
+        let res = staged.add_member_with_dual_signer_inner(
+            actor_identity,
+            dual_signer,
+            key_package,
+            role,
+        )?;
+        *self = staged;
+        Ok(res)
+    }
+
+    fn add_member_with_dual_signer_inner(
+        &mut self,
+        actor_identity: &ConversationIdentityKeypair,
+        dual_signer: Option<&DualSigningKeypair>,
+        key_package: PqMlsKeyPackage,
+        role: GroupRole,
+    ) -> Result<(PqMlsCommit, PqMlsWelcome), ShadowError> {
         let my_role = self.require_admin()?;
         if role == GroupRole::Owner && my_role != GroupRole::Owner {
             return Err(ShadowError::Group(
@@ -1101,6 +1159,17 @@ impl PqMlsGroupState {
         actor_identity: &ConversationIdentityKeypair,
         target_leaf_index: u32,
     ) -> Result<(PqMlsCommit, PqMlsWelcome), ShadowError> {
+        let mut staged = PqMlsGroupState::from_snapshot(self.snapshot());
+        let res = staged.create_external_resync_welcome_inner(actor_identity, target_leaf_index)?;
+        *self = staged;
+        Ok(res)
+    }
+
+    fn create_external_resync_welcome_inner(
+        &mut self,
+        actor_identity: &ConversationIdentityKeypair,
+        target_leaf_index: u32,
+    ) -> Result<(PqMlsCommit, PqMlsWelcome), ShadowError> {
         let _ = self.require_admin()?;
         let target_pk = self
             .members
@@ -1203,6 +1272,11 @@ impl PqMlsGroupState {
                 "unsupported Welcome protocol version".into(),
             ));
         }
+        if welcome.cipher_suite_id != CipherSuiteId::OmegaQuadHybridV2 {
+            return Err(ShadowError::Group(
+                "unsupported Welcome cipher suite (downgrade rejected)".into(),
+            ));
+        }
         // MLS-02 Step 1: Pin inviter identity BEFORE verifying signature or decrypting anything!
         if !bool::from(welcome.signer_verifying_key.ct_eq(expected_inviter_vk)) {
             return Err(ShadowError::Group(
@@ -1250,6 +1324,13 @@ impl PqMlsGroupState {
             if m.hybrid_pq_vk.ed25519_pk != m.verifying_key {
                 return Err(ShadowError::Group(
                     "Welcome member hybrid_pq_vk mismatch".into(),
+                ));
+            }
+            if let Some(ref dvk) = m.dual_verifying_key
+                && dvk.ed25519_pk != m.verifying_key
+            {
+                return Err(ShadowError::Group(
+                    "Welcome member dual_verifying_key mismatch".into(),
                 ));
             }
             if !seen_vks.insert(m.verifying_key) || !seen_x25519.insert(m.leaf_hybrid_pk.x25519) {
@@ -1305,12 +1386,23 @@ impl PqMlsGroupState {
             ));
         }
 
-        // MLS-02 Step 5: Verify tree bounds, `tree_hash`, AND derive ALL keys from `joiner_secret`!
+        // MLS-02 Step 5: Verify tree bounds, internal-node invariants, `tree_hash`, AND derive ALL keys from `joiner_secret`!
         let max_width = tree_width(inner.next_leaf_index);
-        if inner.tree_nodes_public.keys().any(|&idx| idx >= max_width) {
-            return Err(ShadowError::Group(
-                "Welcome contains out-of-range tree node index".into(),
-            ));
+        for (&idx, node) in &inner.tree_nodes_public {
+            if idx >= max_width || idx % 2 != 1 || node.node_index != idx {
+                return Err(ShadowError::Group(
+                    "Welcome contains invalid or misaligned tree node index".into(),
+                ));
+            }
+            if node
+                .unmerged_leaves
+                .iter()
+                .any(|ul| !members.contains_key(ul))
+            {
+                return Err(ShadowError::Group(
+                    "Welcome tree node references inactive unmerged leaf".into(),
+                ));
+            }
         }
         let computed_tree_hash =
             compute_tree_hash(&members, &inner.tree_nodes_public, inner.next_leaf_index);
@@ -1418,6 +1510,7 @@ impl PqMlsGroupState {
         };
 
         self.members.remove(&leaving_leaf);
+        self.self_leaf_keypair.zeroize();
         self.commit_wrap_key = SecretBytes::from_array([0u8; 32]);
         self.sender_data_secret = SecretBytes::from_array([0u8; 32]);
         self.init_secret = SecretBytes::from_array([0u8; 32]);
@@ -1568,19 +1661,22 @@ impl PqMlsGroupState {
         if !self.members.contains_key(&self.self_leaf_index) {
             return Err(ShadowError::Group("self not in group".into()));
         }
-        let rollback_snap = self.snapshot_without_rollback();
-        let new_leaf_pk = self.rotate_self_leaf_keypair()?;
+        let mut staged = PqMlsGroupState::from_snapshot(self.snapshot());
+        let rollback_snap = staged.snapshot_without_rollback();
+        let new_leaf_pk = staged.rotate_self_leaf_keypair()?;
         let action = GroupCommitAction::UpdateLeafKey {
             new_leaf_pk: new_leaf_pk.clone(),
         };
-        self.build_standard_commit_with_rollback(
+        let commit = staged.build_standard_commit_with_rollback(
             actor_identity,
             dual_signer,
             action,
             None,
             new_leaf_pk,
             rollback_snap,
-        )
+        )?;
+        *self = staged;
+        Ok(commit)
     }
 
     fn build_standard_commit(
@@ -1590,17 +1686,20 @@ impl PqMlsGroupState {
         action: GroupCommitAction,
         exclude_leaf: Option<u32>,
     ) -> Result<PqMlsCommit, ShadowError> {
-        let rollback_snap = self.snapshot_without_rollback();
+        let mut staged = PqMlsGroupState::from_snapshot(self.snapshot());
+        let rollback_snap = staged.snapshot_without_rollback();
         // MLS-08: Always rotate committer's own leaf keypair on every commit for true PCS!
-        let new_actor_leaf_pk = self.rotate_self_leaf_keypair()?;
-        self.build_standard_commit_with_rollback(
+        let new_actor_leaf_pk = staged.rotate_self_leaf_keypair()?;
+        let commit = staged.build_standard_commit_with_rollback(
             actor_identity,
             dual_signer,
             action,
             exclude_leaf,
             new_actor_leaf_pk,
             rollback_snap,
-        )
+        )?;
+        *self = staged;
+        Ok(commit)
     }
 
     fn build_standard_commit_with_rollback(
@@ -1797,6 +1896,16 @@ impl PqMlsGroupState {
         if commit.protocol_version != PROTOCOL_VERSION_V2 {
             return Err(ShadowError::Group(
                 "unsupported commit protocol version".into(),
+            ));
+        }
+        if commit.cipher_suite_id != CipherSuiteId::OmegaQuadHybridV2 {
+            return Err(ShadowError::Group(
+                "unsupported commit cipher suite (downgrade rejected)".into(),
+            ));
+        }
+        if !commit.root_sealed_epoch_bundle.is_empty() {
+            return Err(ShadowError::Group(
+                "unexpected unsigned root_sealed_epoch_bundle in commit rejected".into(),
             ));
         }
         let expected_epoch = self
@@ -2117,18 +2226,21 @@ impl PqMlsGroupState {
                 "group policy is SignedPqOnly; refusing to emit DeniableEpochMac".into(),
             ));
         }
-        // MLS-05: Scrub temporary rollback window immediately on first app message!
-        self.scrub_rollback_window();
         let my_leaf = self.self_leaf_index;
         if !self.members.contains_key(&my_leaf) {
             return Err(ShadowError::Group("self not in group".into()));
         }
         let generation = self.send_generation;
-        self.send_generation = self.send_generation.checked_add(1).ok_or_else(|| {
+        let next_send_gen = self.send_generation.checked_add(1).ok_or_else(|| {
             ShadowError::Group("group send_generation overflow; rotate epoch".into())
         })?;
 
-        let msg_key = self.advance_sender_ratchet_for_generation(my_leaf, generation)?;
+        let mut staged_ratchet = self
+            .sender_ratchets
+            .get(&my_leaf)
+            .cloned()
+            .ok_or_else(|| ShadowError::Group("missing sender ratchet state".into()))?;
+        let msg_key = advance_ratchet_state(&mut staged_ratchet, generation)?;
         let encrypted_sender_data = self.seal_sender_metadata(my_leaf, generation)?;
         let aad = group_msg_aad(&self.group_id, self.epoch, my_leaf, generation);
         let ciphertext = triple_cascade_seal(&msg_key, &aad, &aad, plaintext)?;
@@ -2147,6 +2259,11 @@ impl PqMlsGroupState {
             &[&aad, &encrypted_sender_data, &ciphertext],
         );
 
+        // Commit state atomically ONLY after all fallible operations succeed!
+        self.sender_ratchets.insert(my_leaf, staged_ratchet);
+        self.send_generation = next_send_gen;
+        self.scrub_rollback_window();
+
         Ok(PqMlsCiphertext {
             protocol_version: PROTOCOL_VERSION_V2,
             group_id: self.group_id,
@@ -2163,7 +2280,6 @@ impl PqMlsGroupState {
         sender_identity: &ConversationIdentityKeypair,
         plaintext: &[u8],
     ) -> Result<PqMlsCiphertext, ShadowError> {
-        self.scrub_rollback_window();
         let my_leaf = self.self_leaf_index;
         let expected_vk = self
             .members
@@ -2177,17 +2293,27 @@ impl PqMlsGroupState {
         }
 
         let generation = self.send_generation;
-        self.send_generation = self.send_generation.checked_add(1).ok_or_else(|| {
+        let next_send_gen = self.send_generation.checked_add(1).ok_or_else(|| {
             ShadowError::Group("group send_generation overflow; rotate epoch".into())
         })?;
 
-        let msg_key = self.advance_sender_ratchet_for_generation(my_leaf, generation)?;
+        let mut staged_ratchet = self
+            .sender_ratchets
+            .get(&my_leaf)
+            .cloned()
+            .ok_or_else(|| ShadowError::Group("missing sender ratchet state".into()))?;
+        let msg_key = advance_ratchet_state(&mut staged_ratchet, generation)?;
         let encrypted_sender_data = self.seal_sender_metadata(my_leaf, generation)?;
         let aad = group_msg_aad(&self.group_id, self.epoch, my_leaf, generation);
         let ciphertext = triple_cascade_seal(&msg_key, &aad, &aad, plaintext)?;
 
         let sig_input = group_msg_sign_bytes(&aad, &encrypted_sender_data, &ciphertext);
         let pq_sig = sender_identity.sign_hybrid_pq(&sig_input)?;
+
+        // Commit state atomically ONLY after signing & sealing succeed!
+        self.sender_ratchets.insert(my_leaf, staged_ratchet);
+        self.send_generation = next_send_gen;
+        self.scrub_rollback_window();
 
         Ok(PqMlsCiphertext {
             protocol_version: PROTOCOL_VERSION_V2,
@@ -2318,18 +2444,6 @@ impl PqMlsGroupState {
                 },
             );
         }
-    }
-
-    fn advance_sender_ratchet_for_generation(
-        &mut self,
-        sender_leaf: u32,
-        target_gen: u32,
-    ) -> Result<SecretBytes<32>, ShadowError> {
-        let st = self
-            .sender_ratchets
-            .get_mut(&sender_leaf)
-            .ok_or_else(|| ShadowError::Group("missing sender ratchet state".into()))?;
-        advance_ratchet_state(st, target_gen)
     }
 
     fn treekem_copath_aad(
@@ -2733,6 +2847,16 @@ fn advance_ratchet_state(
         .checked_add(1)
         .ok_or_else(|| ShadowError::Group("sender generation overflow".into()))?;
     st.mark_seen(target_gen);
+    // Prune and zeroize any out-of-window skipped keys that can no longer pass the 128-bit replay filter
+    let replay_max = st.replay_max_gen;
+    st.skipped_keys.retain_mut(|(g, key)| {
+        if replay_max.saturating_sub(*g) >= 128 {
+            key.zeroize();
+            false
+        } else {
+            true
+        }
+    });
     Ok(mk)
 }
 

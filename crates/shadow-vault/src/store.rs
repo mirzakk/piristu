@@ -555,7 +555,7 @@ impl LocalMessengerStore {
             .conversations
             .get_mut(&msg.conversation_id)
             .ok_or_else(|| ShadowError::NotFound("conversation".into()))?;
-        conv.last_activity_unix = msg.created_at_unix;
+        conv.last_activity_unix = conv.last_activity_unix.max(msg.created_at_unix);
         conv.last_preview = message_preview(&msg.body);
         if !msg.sender_is_self {
             conv.unread_count = conv.unread_count.saturating_add(1);
@@ -834,15 +834,20 @@ impl LocalMessengerStore {
         let mut msg_ids = Vec::with_capacity(msgs.len());
         for m in &msgs {
             msg_ids.push(m.id);
+            self.poll_votes.remove(&m.id);
             if let Some(att) = extract_attachment_id(&m.body) {
                 blobs.push(att);
             }
         }
+        self.outbox.retain(|item| item.conversation_id != conv_id);
         if let ConversationKind::Group { group_id } = conv.kind {
             self.groups.remove(&group_id);
             self.group_mls_states.remove(&group_id);
             self.runtime.group_identities.remove(&group_id);
             self.runtime.group_seen_counts.remove(&group_id);
+            self.runtime
+                .pending_group_join_links
+                .retain(|link| link.group_id != group_id);
         }
         Ok((blobs, msg_ids))
     }

@@ -46,13 +46,39 @@ use shadow_vault::{
     VaultKdfParams, VaultSlotKind,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use zeroize::{Zeroize, Zeroizing};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use zeroize::Zeroizing;
 
 /// Maximum incoming FFI JSON command size (`32 MiB`, defeats OOM DoS — `VLN-55`).
 const MAX_FFI_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_QR_DROPLET_COUNT: usize = 2048;
+
+pub(crate) fn normalize_deadman_ttl(secs: u64) -> u64 {
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        secs.max(3600)
+    }
+    #[cfg(any(debug_assertions, test))]
+    {
+        secs.max(60)
+    }
+}
+
+fn normalize_deadman_ttl_opt(opt: Option<u64>) -> Option<u64> {
+    match opt {
+        Some(0) | None => None,
+        Some(s) => Some(normalize_deadman_ttl(s)),
+    }
+}
+
+fn default_global_profile() -> String {
+    "max_paranoia".into()
+}
+
+fn default_pluggable_transport() -> String {
+    "direct".into()
+}
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -524,22 +550,28 @@ pub enum FfiCommand {
         mode: String,
     },
     EnableGlobalZeroServerNet {
+        #[serde(default = "default_global_profile")]
         profile: String,
+        #[serde(default = "default_pluggable_transport")]
         pluggable_transport: String,
         #[serde(default)]
         nym_gateway_uri: Option<String>,
         #[serde(default)]
         cache_dir: Option<String>,
         #[serde(default)]
+        bridge_lines: Vec<String>,
+        #[serde(default)]
         local_simulation_only: bool,
     },
     ImportBridgeLine {
+        #[serde(alias = "line")]
         raw_line: String,
     },
     NotifyNetworkRoaming,
     GlobalPlaneStatus,
     RunLiveCanaryProbe {
-        seq: u64,
+        #[serde(default)]
+        seq: Option<u64>,
     },
     SetFivePlaneAontSplit {
         enabled: bool,
@@ -619,6 +651,8 @@ pub enum FfiResponse {
 }
 
 pub struct ShadowFfiController {
+    /// Serializes vault init / unlock / lock / arm-spooler transitions (`vault_lifecycle_lock` -> `service` -> `locked_spooler` -> `fabric`).
+    vault_lifecycle_lock: Mutex<()>,
     service: Mutex<Option<ShadowMessengerService>>,
     fabric: Mutex<Arc<dyn MixnetFabric>>,
     /// Split-daemon locked-screen background spooler holding ONLY a seal-only public key (`MIS-03`)!
@@ -629,6 +663,10 @@ pub struct ShadowFfiController {
     panic_wiped: AtomicBool,
     /// Last opened vault directory path so lock-free `PanicWipeNow` can shred disk immediately!
     vault_dir_cache: Mutex<Option<PathBuf>>,
+    /// Monotonic fallback sequence counter for `RunLiveCanaryProbe` when `seq` is omitted.
+    canary_seq: AtomicU64,
+    /// Preferred device/user language (`"tr"` | `"en"`) applied to newly initialized 3-slot vaults.
+    preferred_language: Mutex<String>,
 }
 
 impl core::fmt::Debug for ShadowFfiController {
@@ -645,12 +683,15 @@ impl ShadowFfiController {
         shadow_crypto::entropy::ensure_global_hybrid_entropy_registered();
         let fabric: Arc<dyn MixnetFabric> = SimulatedMixnetFabric::new_five_hop_diverse()?;
         Ok(Self {
+            vault_lifecycle_lock: Mutex::new(()),
             service: Mutex::new(None),
             fabric: Mutex::new(fabric),
             locked_spooler: Mutex::new(None),
             hw_destructor: Mutex::new(None),
             panic_wiped: AtomicBool::new(false),
             vault_dir_cache: Mutex::new(None),
+            canary_seq: AtomicU64::new(0),
+            preferred_language: Mutex::new("tr".into()),
         })
     }
 
@@ -809,8 +850,13 @@ impl ShadowFfiController {
         fast_kdf_dev: bool,
     ) -> String {
         let res = (|| -> Result<serde_json::Value, ShadowError> {
+            let _lifecycle = self
+                .vault_lifecycle_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let (cfg, mut pcfg) = build_configs(fast_kdf_dev);
-            pcfg.deadman_inactivity_ttl_secs = deadman_inactivity_ttl_secs;
+            pcfg.deadman_inactivity_ttl_secs =
+                normalize_deadman_ttl_opt(deadman_inactivity_ttl_secs);
             let mut real = VaultCredentials::multi_factor(real_pin, hardware_pepper, None);
             if let Some(f2) = fido2_hmac_secret {
                 real = real.with_fido2(f2);
@@ -839,7 +885,12 @@ impl ShadowFfiController {
                     c
                 }
             });
-            let mut svc = ShadowMessengerService::initialize_on_disk_with_hidden(
+            let pref_lang = self
+                .preferred_language
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let mut svc = ShadowMessengerService::initialize_on_disk_with_hidden_and_lang(
                 &PathBuf::from(vault_dir),
                 cfg,
                 pcfg,
@@ -848,6 +899,7 @@ impl ShadowFfiController {
                 hidden.as_ref(),
                 panic.as_ref(),
                 self.current_fabric()?,
+                &pref_lang,
             )?;
             self.attach_hw_hook_if_present(&mut svc);
             self.record_vault_dir(vault_dir);
@@ -882,6 +934,10 @@ impl ShadowFfiController {
         fast_kdf_dev: bool,
     ) -> String {
         let res = (|| -> Result<serde_json::Value, ShadowError> {
+            let _lifecycle = self
+                .vault_lifecycle_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let (cfg, pcfg) = build_configs(fast_kdf_dev);
             let mut creds = VaultCredentials::multi_factor(pin, hardware_pepper, None);
             if let Some(f2) = fido2_hmac_secret {
@@ -897,9 +953,11 @@ impl ShadowFfiController {
             self.attach_hw_hook_if_present(&mut svc);
 
             // Sync active fabric handle if persisted live network auto-reconnected (`VLN-25`)!
-            if svc.fabric.is_live_network()
-                && let Ok(mut fg) = self.fabric.lock()
-            {
+            if svc.fabric.is_live_network() {
+                let mut fg = self
+                    .fabric
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *fg = Arc::clone(&svc.fabric);
             }
 
@@ -909,11 +967,17 @@ impl ShadowFfiController {
             let spool_file = PathBuf::from(vault_dir).join("spool.enc");
             let mut drained = 0usize;
             if svc.active_vault_slot() == VaultSlotKind::DuressDecoy {
-                if let Ok(mut sp_guard) = self.locked_spooler.lock() {
-                    *sp_guard = None;
-                }
+                let mut sp_guard = self
+                    .locked_spooler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *sp_guard = None;
                 LockedBackgroundSpooler::wipe_spool_file_secure(&spool_file);
-            } else if let Ok(mut sp_guard) = self.locked_spooler.lock() {
+            } else {
+                let mut sp_guard = self
+                    .locked_spooler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(ref mut spooler) = *sp_guard {
                     drained = svc
                         .drain_persisted_locked_spooler(spooler, Some(&spool_file))
@@ -958,20 +1022,59 @@ impl ShadowFfiController {
     /// VLN-25 FIX: Drop unlocked service AND tear down live network background thread/sockets
     /// unless `LockedBackgroundSpooler` is explicitly armed!
     pub fn lock_and_zeroize(&self) {
-        if let Ok(mut guard) = self.service.lock() {
+        let _lifecycle = self
+            .vault_lifecycle_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let mut guard = self
+                .service
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = None;
         }
-        let spooler_armed = self.locked_spooler.lock().ok().is_some_and(|g| g.is_some());
-        if !spooler_armed
-            && let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse()
-            && let Ok(mut fg) = self.fabric.lock()
+        let spooler_armed = self
+            .locked_spooler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !spooler_armed && let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse() {
+            let mut fg = self
+                .fabric
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *fg = inert;
+        }
+    }
+
+    fn lock_out_after_panic_wipe(&self) {
+        self.panic_wiped.store(true, Ordering::Release);
         {
+            let mut sp = self
+                .locked_spooler
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *sp = None;
+        }
+        if let Some(dir) = self
+            .vault_dir_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            LockedBackgroundSpooler::wipe_spool_file_secure(&dir.join("spool.enc"));
+        }
+        if let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse() {
+            let mut fg = self
+                .fabric
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *fg = inert;
         }
     }
 
     /// VLN-27 + MIS-05 + Lockless <5ms Panic Wipe FIX:
-    /// Immediately sets `panic_wiped`, destroys hardware keystore key, shreds the vault file on disk
+    /// Immediately sets `panic_wiped`, destroys hardware keystore key, shreds `spool.enc` & vault file
     /// WITHOUT blocking on a busy `service` mutex (e.g. during a slow upload!), and clears all RAM handles!
     pub fn trigger_locked_panic_wipe(&self, vault_dir: &str) -> Result<(), ShadowError> {
         self.panic_wiped.store(true, Ordering::Release);
@@ -979,22 +1082,38 @@ impl ShadowFfiController {
         if let Some(ref h) = hook {
             h();
         }
-        // Non-blocking try_lock on `service`: NEVER block emergency wipe on an in-flight network upload!
-        if let Ok(mut guard) = self.service.try_lock() {
-            if let Some(svc) = guard.as_mut() {
-                let _ = svc.vault.panic_shred_now();
+        // Non-blocking try_lock on `service` (also recovers poisoned locks): NEVER block emergency wipe!
+        match self.service.try_lock() {
+            Ok(mut guard) => {
+                if let Some(svc) = guard.as_mut() {
+                    let _ = svc.vault.panic_shred_now();
+                }
+                *guard = None;
             }
-            *guard = None;
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let mut guard = poisoned.into_inner();
+                if let Some(svc) = guard.as_mut() {
+                    let _ = svc.vault.panic_shred_now();
+                }
+                *guard = None;
+            }
+            Err(TryLockError::WouldBlock) => {}
         }
-        if let Ok(mut sp) = self.locked_spooler.try_lock() {
-            *sp = None;
+        match self.locked_spooler.try_lock() {
+            Ok(mut sp) => *sp = None,
+            Err(TryLockError::Poisoned(p)) => *p.into_inner() = None,
+            Err(TryLockError::WouldBlock) => {}
         }
-        if let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse()
-            && let Ok(mut fg) = self.fabric.try_lock()
-        {
-            *fg = inert;
+        if let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse() {
+            match self.fabric.try_lock() {
+                Ok(mut fg) => *fg = inert,
+                Err(TryLockError::Poisoned(p)) => *p.into_inner() = inert,
+                Err(TryLockError::WouldBlock) => {}
+            }
         }
-        UnifiedExtentPool::crypto_shred_file_when_locked(&PathBuf::from(vault_dir), hook.as_ref())
+        let dir_path = PathBuf::from(vault_dir);
+        LockedBackgroundSpooler::wipe_spool_file_secure(&dir_path.join("spool.enc"));
+        UnifiedExtentPool::crypto_shred_file_when_locked(&dir_path, hook.as_ref())
     }
 
     /// Lock-free emergency panic wipe callable even while another thread holds `service` mutex!
@@ -1009,22 +1128,37 @@ impl ShadowFfiController {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if let Ok(mut guard) = self.service.try_lock() {
-            if let Some(svc) = guard.as_mut() {
-                let _ = svc.vault.panic_shred_now();
+        match self.service.try_lock() {
+            Ok(mut guard) => {
+                if let Some(svc) = guard.as_mut() {
+                    let _ = svc.vault.panic_shred_now();
+                }
+                *guard = None;
             }
-            *guard = None;
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let mut guard = poisoned.into_inner();
+                if let Some(svc) = guard.as_mut() {
+                    let _ = svc.vault.panic_shred_now();
+                }
+                *guard = None;
+            }
+            Err(TryLockError::WouldBlock) => {}
         }
         if let Some(ref dir) = cached_dir {
+            LockedBackgroundSpooler::wipe_spool_file_secure(&dir.join("spool.enc"));
             let _ = UnifiedExtentPool::crypto_shred_file_when_locked(dir, hook.as_ref());
         }
-        if let Ok(mut sp) = self.locked_spooler.try_lock() {
-            *sp = None;
+        match self.locked_spooler.try_lock() {
+            Ok(mut sp) => *sp = None,
+            Err(TryLockError::Poisoned(p)) => *p.into_inner() = None,
+            Err(TryLockError::WouldBlock) => {}
         }
-        if let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse()
-            && let Ok(mut fg) = self.fabric.try_lock()
-        {
-            *fg = inert;
+        if let Ok(inert) = SimulatedMixnetFabric::new_five_hop_diverse() {
+            match self.fabric.try_lock() {
+                Ok(mut fg) => *fg = inert,
+                Err(TryLockError::Poisoned(p)) => *p.into_inner() = inert,
+                Err(TryLockError::WouldBlock) => {}
+            }
         }
         Ok(())
     }
@@ -1033,20 +1167,31 @@ impl ShadowFfiController {
         match cmd {
             FfiCommand::InitializeVault {
                 vault_dir,
-                mut real_pin,
-                mut duress_pin,
-                mut hidden_pin,
-                mut panic_pin,
+                real_pin,
+                duress_pin,
+                hidden_pin,
+                panic_pin,
                 hardware_pepper_b64,
                 fido2_hmac_secret_b64,
                 deadman_inactivity_ttl_secs,
                 fast_kdf_dev,
             } => {
+                let real_pin = Zeroizing::new(real_pin);
+                let duress_pin = duress_pin.map(Zeroizing::new);
+                let hidden_pin = hidden_pin.map(Zeroizing::new);
+                let panic_pin = panic_pin.map(Zeroizing::new);
+                let hardware_pepper_b64 = Zeroizing::new(hardware_pepper_b64);
+                let fido2_hmac_secret_b64 = fido2_hmac_secret_b64.map(Zeroizing::new);
+
+                let _lifecycle = self
+                    .vault_lifecycle_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let hw = Zeroizing::new(
-                    B64.decode(hardware_pepper_b64)
+                    B64.decode(hardware_pepper_b64.as_str())
                         .map_err(|e| ShadowError::Serialization(e.to_string()))?,
                 );
-                let fido2 = match fido2_hmac_secret_b64 {
+                let fido2 = match fido2_hmac_secret_b64.as_deref() {
                     Some(b64) if !b64.is_empty() => Some(Zeroizing::new(
                         B64.decode(b64)
                             .map_err(|e| ShadowError::Serialization(e.to_string()))?,
@@ -1054,7 +1199,8 @@ impl ShadowFfiController {
                     _ => None,
                 };
                 let (cfg, mut pcfg) = build_configs(fast_kdf_dev);
-                pcfg.deadman_inactivity_ttl_secs = deadman_inactivity_ttl_secs;
+                pcfg.deadman_inactivity_ttl_secs =
+                    normalize_deadman_ttl_opt(deadman_inactivity_ttl_secs);
 
                 let mut real = VaultCredentials::multi_factor(real_pin.as_bytes(), &hw, None);
                 if let Some(ref f2) = fido2 {
@@ -1085,7 +1231,12 @@ impl ShadowFfiController {
                     }
                 });
 
-                let svc_res = ShadowMessengerService::initialize_on_disk_with_hidden(
+                let pref_lang = self
+                    .preferred_language
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let mut svc = ShadowMessengerService::initialize_on_disk_with_hidden_and_lang(
                     &PathBuf::from(&vault_dir),
                     cfg,
                     pcfg,
@@ -1094,19 +1245,8 @@ impl ShadowFfiController {
                     hidden.as_ref(),
                     panic.as_ref(),
                     self.current_fabric()?,
-                );
-                real_pin.zeroize();
-                if let Some(ref mut d) = duress_pin {
-                    d.zeroize();
-                }
-                if let Some(ref mut h) = hidden_pin {
-                    h.zeroize();
-                }
-                if let Some(ref mut p) = panic_pin {
-                    p.zeroize();
-                }
-
-                let mut svc = svc_res?;
+                    &pref_lang,
+                )?;
                 self.attach_hw_hook_if_present(&mut svc);
                 self.record_vault_dir(&vault_dir);
                 self.panic_wiped.store(false, Ordering::Release);
@@ -1119,16 +1259,24 @@ impl ShadowFfiController {
             }
             FfiCommand::UnlockVault {
                 vault_dir,
-                mut pin,
+                pin,
                 hardware_pepper_b64,
                 fido2_hmac_secret_b64,
                 fast_kdf_dev,
             } => {
+                let pin = Zeroizing::new(pin);
+                let hardware_pepper_b64 = Zeroizing::new(hardware_pepper_b64);
+                let fido2_hmac_secret_b64 = fido2_hmac_secret_b64.map(Zeroizing::new);
+
+                let _lifecycle = self
+                    .vault_lifecycle_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let hw = Zeroizing::new(
-                    B64.decode(hardware_pepper_b64)
+                    B64.decode(hardware_pepper_b64.as_str())
                         .map_err(|e| ShadowError::Serialization(e.to_string()))?,
                 );
-                let fido2 = match fido2_hmac_secret_b64 {
+                let fido2 = match fido2_hmac_secret_b64.as_deref() {
                     Some(b64) if !b64.is_empty() => Some(Zeroizing::new(
                         B64.decode(b64)
                             .map_err(|e| ShadowError::Serialization(e.to_string()))?,
@@ -1140,30 +1288,35 @@ impl ShadowFfiController {
                 if let Some(ref f2) = fido2 {
                     creds = creds.with_fido2(f2);
                 }
-                let svc_res = ShadowMessengerService::open_on_disk(
+                let mut svc = ShadowMessengerService::open_on_disk(
                     &PathBuf::from(&vault_dir),
                     cfg,
                     pcfg,
                     &creds,
                     self.current_fabric()?,
-                );
-                pin.zeroize();
-
-                let mut svc = svc_res?;
+                )?;
                 self.attach_hw_hook_if_present(&mut svc);
-                if svc.fabric.is_live_network()
-                    && let Ok(mut fg) = self.fabric.lock()
-                {
+                if svc.fabric.is_live_network() {
+                    let mut fg = self
+                        .fabric
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     *fg = Arc::clone(&svc.fabric);
                 }
                 let spool_file = PathBuf::from(&vault_dir).join("spool.enc");
                 let mut drained = 0usize;
                 if svc.active_vault_slot() == VaultSlotKind::DuressDecoy {
-                    if let Ok(mut sp_guard) = self.locked_spooler.lock() {
-                        *sp_guard = None;
-                    }
+                    let mut sp_guard = self
+                        .locked_spooler
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *sp_guard = None;
                     LockedBackgroundSpooler::wipe_spool_file_secure(&spool_file);
-                } else if let Ok(mut sp_guard) = self.locked_spooler.lock() {
+                } else {
+                    let mut sp_guard = self
+                        .locked_spooler
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(ref mut spooler) = *sp_guard {
                         drained = svc
                             .drain_persisted_locked_spooler(spooler, Some(&spool_file))
@@ -1191,6 +1344,27 @@ impl ShadowFfiController {
                 self.lock_and_zeroize();
                 Ok(serde_json::json!({ "locked": true }))
             }
+            FfiCommand::ArmLockedSpooler => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let _lifecycle = self
+                    .vault_lifecycle_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                let spooler = svc.arm_locked_background_spooler_persisted()?;
+                *self
+                    .locked_spooler
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("spooler mutex poisoned".into()))? =
+                    Some(spooler);
+                Ok(serde_json::json!({ "armed": true }))
+            }
             FfiCommand::PanicWipeNow => {
                 self.panic_wipe_nonblocking()?;
                 Ok(serde_json::json!({ "wiped": true }))
@@ -1198,6 +1372,26 @@ impl ShadowFfiController {
             FfiCommand::TriggerLockedPanicWipe { vault_dir } => {
                 self.trigger_locked_panic_wipe(&vault_dir)?;
                 Ok(serde_json::json!({ "wiped": true }))
+            }
+            FfiCommand::SetLanguageCode { language_code } => {
+                if !matches!(language_code.as_str(), "tr" | "en") {
+                    return Err(ShadowError::Serialization(format!(
+                        "unsupported language_code: '{language_code}'"
+                    )));
+                }
+                *self
+                    .preferred_language
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = language_code.clone();
+                let mut guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                if let Some(svc) = guard.as_mut() {
+                    svc.vault.store.settings.language_code = language_code.clone();
+                    svc.vault.commit()?;
+                }
+                Ok(serde_json::json!({ "language_code": language_code }))
             }
             FfiCommand::GetMemlockStatus => {
                 let t = shadow_memlock::memlock_telemetry();
@@ -1243,25 +1437,41 @@ impl ShadowFfiController {
                 bytes_b64,
                 filename,
             } => {
-                let raw = B64
-                    .decode(bytes_b64)
-                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let raw = Zeroizing::new(
+                    B64.decode(bytes_b64)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                );
                 let (mime, clean) = Self::sanitize_media_isolated(&raw, &filename)?;
+                let clean = Zeroizing::new(clean);
                 Ok(serde_json::json!({
                     "sanitized_mime": mime,
-                    "bytes_b64": B64.encode(clean),
+                    "bytes_b64": B64.encode(clean.as_slice()),
                 }))
             }
             other => {
                 if self.panic_wiped.load(Ordering::Acquire) {
                     return Err(ShadowError::VaultPanicWiped);
                 }
+                let is_kill_pill_cmd = matches!(other, FfiCommand::ProcessRemoteKillPill { .. });
                 let mut guard = self
                     .service
                     .lock()
                     .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
                 let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
-                self.execute_unlocked(svc, other)
+                let res = self.execute_unlocked(svc, other);
+                let killed = matches!(res, Err(ShadowError::VaultPanicWiped))
+                    || (is_kill_pill_cmd
+                        && matches!(
+                            &res,
+                            Ok(v) if v.get("wiped").and_then(|w| w.as_bool()) == Some(true)
+                        ));
+                if killed {
+                    self.panic_wiped.store(true, Ordering::Release);
+                    *guard = None;
+                    drop(guard);
+                    self.lock_out_after_panic_wipe();
+                }
+                res
             }
         }
     }
@@ -1272,15 +1482,6 @@ impl ShadowFfiController {
         cmd: FfiCommand,
     ) -> Result<serde_json::Value, ShadowError> {
         match cmd {
-            FfiCommand::ArmLockedSpooler => {
-                let spooler = svc.arm_locked_background_spooler_persisted()?;
-                *self
-                    .locked_spooler
-                    .lock()
-                    .map_err(|_| ShadowError::Storage("spooler mutex poisoned".into()))? =
-                    Some(spooler);
-                Ok(serde_json::json!({ "armed": true }))
-            }
             FfiCommand::DrainLockedSpooler { spool_path } => {
                 let mut sp_g = self
                     .locked_spooler
@@ -1317,7 +1518,7 @@ impl ShadowFfiController {
                 Ok(serde_json::json!({ "usb_wipe_when_locked": enabled }))
             }
             FfiCommand::SetDeadmanInactivityTtl { ttl_secs } => {
-                let val = ttl_secs.flatten();
+                let val = normalize_deadman_ttl_opt(ttl_secs.flatten());
                 svc.set_deadman_inactivity_ttl(val)?;
                 Ok(serde_json::json!({ "deadman_inactivity_ttl_secs": val }))
             }
@@ -1642,12 +1843,11 @@ impl ShadowFfiController {
             FfiCommand::StartSmp {
                 contact_id_hex,
                 question,
-                mut answer,
+                answer,
             } => {
+                let answer = Zeroizing::new(answer);
                 let cid = ContactId(decode_32_hex(&contact_id_hex)?);
-                let r = svc.start_smp_verification(cid, question, &answer);
-                answer.zeroize();
-                r?;
+                svc.start_smp_verification(cid, question, &answer)?;
                 Ok(serde_json::json!({ "started": true }))
             }
             FfiCommand::PendingSmpQuestion { contact_id_hex } => {
@@ -1656,12 +1856,11 @@ impl ShadowFfiController {
             }
             FfiCommand::RespondSmp {
                 contact_id_hex,
-                mut answer,
+                answer,
             } => {
+                let answer = Zeroizing::new(answer);
                 let cid = ContactId(decode_32_hex(&contact_id_hex)?);
-                let r = svc.respond_smp_verification(cid, None, &answer);
-                answer.zeroize();
-                r?;
+                svc.respond_smp_verification(cid, None, &answer)?;
                 Ok(serde_json::json!({ "responded": true }))
             }
             FfiCommand::SendText {
@@ -1769,7 +1968,7 @@ impl ShadowFfiController {
             } => {
                 let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
                 let profile =
-                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref())?;
                 let (mid, manifest) = svc.send_voice_note(cid, &pcm_samples, profile)?;
                 Ok(serde_json::json!({
                     "message_id": encode_32_hex(&mid.0),
@@ -1926,7 +2125,7 @@ impl ShadowFfiController {
             } => {
                 let gid = GroupId(decode_32_hex(&group_id_hex)?);
                 let prof =
-                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref())?;
                 svc.start_group_ptt_session(gid, prof)?;
                 Ok(serde_json::json!({ "started": true }))
             }
@@ -1965,7 +2164,7 @@ impl ShadowFfiController {
                     CallMode::FullDuplexCbr
                 };
                 let prof =
-                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref())?;
                 let call_id = svc.start_voice_call(cid, mode, prof)?;
                 Ok(serde_json::json!({ "call_id": encode_32_hex(&call_id.0) }))
             }
@@ -1993,7 +2192,7 @@ impl ShadowFfiController {
             } => {
                 let cid = CallId(decode_32_hex(&call_id_hex)?);
                 let prof =
-                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref())?;
                 let sas = svc.accept_incoming_call(cid, prof)?;
                 Ok(serde_json::json!({ "sas": sas }))
             }
@@ -2092,8 +2291,9 @@ impl ShadowFfiController {
                 Ok(serde_json::json!({ "key_hex": encode_32_hex(&key) }))
             }
             FfiCommand::ImportAirGapPairingKey { key_hex } => {
-                let key = decode_32_hex(&key_hex)?;
-                svc.import_airgap_integrity_key(key)?;
+                let key_hex = Zeroizing::new(key_hex);
+                let key = Zeroizing::new(decode_32_hex(key_hex.as_str())?);
+                svc.import_airgap_integrity_key(*key)?;
                 Ok(serde_json::json!({ "paired": true }))
             }
             FfiCommand::ExportOfflineAirGapBundleKeepOutbox => {
@@ -2144,27 +2344,25 @@ impl ShadowFfiController {
                 }))
             }
             FfiCommand::ExportBackupShdw {
-                mut passphrase,
+                passphrase,
                 fast_kdf_dev,
             } => {
+                let passphrase = Zeroizing::new(passphrase);
                 let kdf = select_kdf(fast_kdf_dev);
-                let bytes_res = svc.export_airgapped_backup(passphrase.as_bytes(), kdf);
-                passphrase.zeroize();
-                let bytes = bytes_res?;
+                let bytes = svc.export_airgapped_backup(passphrase.as_bytes(), kdf)?;
                 Ok(serde_json::json!({ "backup_b64": B64.encode(bytes) }))
             }
             FfiCommand::ImportBackupShdw {
                 backup_b64,
-                mut passphrase,
+                passphrase,
                 fast_kdf_dev,
             } => {
+                let passphrase = Zeroizing::new(passphrase);
                 let bytes = B64
                     .decode(backup_b64)
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?;
                 let kdf = select_kdf(fast_kdf_dev);
-                let imported_res = svc.import_airgapped_backup(&bytes, passphrase.as_bytes(), kdf);
-                passphrase.zeroize();
-                let blobs = imported_res?;
+                let blobs = svc.import_airgapped_backup(&bytes, passphrase.as_bytes(), kdf)?;
                 Ok(serde_json::json!({ "restored_blobs": blobs }))
             }
             FfiCommand::SetTimezoneFlattening { enabled } => {
@@ -2176,10 +2374,11 @@ impl ShadowFfiController {
                 pad_bytes_b64,
                 pad_id_hex,
             } => {
+                let pad_bytes_b64 = Zeroizing::new(pad_bytes_b64);
                 let cid = ContactId(decode_32_hex(&contact_id_hex)?);
                 let pid = decode_16_hex(&pad_id_hex)?;
                 let raw = B64
-                    .decode(pad_bytes_b64)
+                    .decode(pad_bytes_b64.as_str())
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?;
                 let pool = OtpPadPool::from_raw_pad(pid, raw)?;
                 svc.attach_contact_otp_pad(cid, pool)?;
@@ -2244,8 +2443,15 @@ impl ShadowFfiController {
                 pluggable_transport,
                 nym_gateway_uri,
                 cache_dir,
+                bridge_lines,
                 local_simulation_only,
             } => {
+                for line in bridge_lines {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = svc.import_bridge_line(trimmed)?;
+                    }
+                }
                 let reports = svc.enable_global_zero_server_network(
                     &profile,
                     &pluggable_transport,
@@ -2270,8 +2476,13 @@ impl ShadowFfiController {
             }
             FfiCommand::GlobalPlaneStatus => to_json_val(svc.global_plane_reports()),
             FfiCommand::RunLiveCanaryProbe { seq } => {
-                let verified = svc.run_live_canary_probe_round(seq)?;
-                Ok(serde_json::json!({ "verified_planes": verified }))
+                let seq_val = seq.unwrap_or_else(|| {
+                    self.canary_seq
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1)
+                });
+                let verified = svc.run_live_canary_probe_round(seq_val)?;
+                Ok(serde_json::json!({ "verified_planes": verified, "seq": seq_val }))
             }
             FfiCommand::SetFivePlaneAontSplit { enabled } => {
                 svc.set_five_plane_aont_split(enabled)?;
@@ -2292,7 +2503,7 @@ impl ShadowFfiController {
             } => {
                 let cid = CallId(decode_32_hex(&call_id_hex)?);
                 let prof =
-                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref());
+                    resolve_voice_profile(anonymize_voice, voice_anonymizer_profile.as_deref())?;
                 svc.set_call_anonymizer(cid, prof)?;
                 Ok(serde_json::json!({
                     "anonymize_voice": prof != VoiceAnonymizerProfile::Off,
@@ -2355,34 +2566,36 @@ impl ShadowFfiController {
                 sync_key_hex,
                 delta_b64,
             } => {
+                let sync_key_hex = Zeroizing::new(sync_key_hex);
                 let did = decode_16_hex(&device_id_hex)?;
-                let key = decode_32_hex(&sync_key_hex)?;
+                let key = Zeroizing::new(decode_32_hex(sync_key_hex.as_str())?);
                 let sealed = B64
                     .decode(delta_b64)
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?;
-                let seq = svc.apply_multi_device_sync_delta(did, key, &sealed)?;
+                let seq = svc.apply_multi_device_sync_delta(did, *key, &sealed)?;
                 Ok(serde_json::json!({ "applied_sync_seq": seq }))
             }
             FfiCommand::ExportDeviceMigrationRecovery {
-                mut passphrase,
+                passphrase,
                 threshold_k,
                 total_n,
                 fast_kdf_dev,
             } => {
+                let passphrase = Zeroizing::new(passphrase);
                 let kdf = select_kdf(fast_kdf_dev);
-                let res = svc.export_device_migration_and_recovery(
+                let (bundle, shares) = svc.export_device_migration_and_recovery(
                     passphrase.as_bytes(),
                     kdf,
                     threshold_k,
                     total_n,
-                );
-                passphrase.zeroize();
-                let (bundle, shares) = res?;
+                )?;
                 let mut shares_b64 = Vec::with_capacity(shares.len());
                 for sh in shares {
-                    let raw = postcard::to_allocvec(&sh)
-                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
-                    shares_b64.push(B64.encode(raw));
+                    let raw = Zeroizing::new(
+                        postcard::to_allocvec(&sh)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                    );
+                    shares_b64.push(B64.encode(raw.as_slice()));
                 }
                 Ok(serde_json::json!({
                     "bundle_b64": B64.encode(bundle),
@@ -2401,9 +2614,11 @@ impl ShadowFfiController {
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?;
                 let mut shares = Vec::with_capacity(shares_b64.len());
                 for s in shares_b64 {
-                    let raw = B64
-                        .decode(s)
-                        .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                    let s = Zeroizing::new(s);
+                    let raw = Zeroizing::new(
+                        B64.decode(s.as_str())
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?,
+                    );
                     let sh: NetworkShare = postcard::from_bytes(&raw)
                         .map_err(|e| ShadowError::Serialization(e.to_string()))?;
                     shares.push(sh);
@@ -2447,25 +2662,17 @@ impl ShadowFfiController {
                 let released = svc.tick_timezone_flattener(now_ms)?;
                 Ok(serde_json::json!({ "released": released }))
             }
-            FfiCommand::SetLanguageCode { language_code } => {
-                if !matches!(language_code.as_str(), "tr" | "en") {
-                    return Err(ShadowError::Serialization(format!(
-                        "unsupported language_code: '{language_code}'"
-                    )));
-                }
-                svc.vault.store.settings.language_code = language_code.clone();
-                svc.vault.commit()?;
-                Ok(serde_json::json!({ "language_code": language_code }))
-            }
             FfiCommand::InitializeVault { .. }
             | FfiCommand::UnlockVault { .. }
             | FfiCommand::LockAndZeroize
+            | FfiCommand::ArmLockedSpooler
             | FfiCommand::PanicWipeNow
             | FfiCommand::TriggerLockedPanicWipe { .. }
             | FfiCommand::GetMemlockStatus
             | FfiCommand::RunLockedSpoolerTick { .. }
             | FfiCommand::AuditTextOpsec { .. }
-            | FfiCommand::SanitizeMediaBytesIsolated { .. } => Err(ShadowError::Storage(
+            | FfiCommand::SanitizeMediaBytesIsolated { .. }
+            | FfiCommand::SetLanguageCode { .. } => Err(ShadowError::Storage(
                 "invalid internal FFI dispatch state".into(),
             )),
         }
@@ -2554,17 +2761,18 @@ fn error_code(e: &ShadowError) -> &'static str {
 fn resolve_voice_profile(
     anonymize_voice: bool,
     profile_str: Option<&str>,
-) -> VoiceAnonymizerProfile {
-    if let Some(s) = profile_str
-        && !s.trim().is_empty()
-    {
-        return VoiceAnonymizerProfile::from_setting_str(s);
+) -> Result<VoiceAnonymizerProfile, ShadowError> {
+    if let Some(s) = profile_str {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return VoiceAnonymizerProfile::try_from_setting_str(trimmed);
+        }
     }
-    if anonymize_voice {
+    Ok(if anonymize_voice {
         VoiceAnonymizerProfile::DeepShift
     } else {
         VoiceAnonymizerProfile::Off
-    }
+    })
 }
 
 pub fn encode_32_hex(bytes: &[u8; 32]) -> String {
@@ -2584,8 +2792,10 @@ pub fn encode_16_hex(bytes: &[u8; 16]) -> String {
 }
 
 pub fn decode_32_hex(hex: &str) -> Result<[u8; 32], ShadowError> {
-    if hex.len() != 64 {
-        return Err(ShadowError::Serialization("expected 64-char hex ID".into()));
+    if !hex.is_ascii() || hex.len() != 64 {
+        return Err(ShadowError::Serialization(
+            "expected 64-char ASCII hex ID".into(),
+        ));
     }
     let mut out = [0u8; 32];
     for i in 0..32 {
@@ -2596,8 +2806,10 @@ pub fn decode_32_hex(hex: &str) -> Result<[u8; 32], ShadowError> {
 }
 
 pub fn decode_16_hex(hex: &str) -> Result<[u8; 16], ShadowError> {
-    if hex.len() != 32 {
-        return Err(ShadowError::Serialization("expected 32-char hex ID".into()));
+    if !hex.is_ascii() || hex.len() != 32 {
+        return Err(ShadowError::Serialization(
+            "expected 32-char ASCII hex ID".into(),
+        ));
     }
     let mut out = [0u8; 16];
     for i in 0..16 {

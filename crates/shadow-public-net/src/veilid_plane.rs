@@ -114,11 +114,23 @@ impl VeilidDhtWssPlane {
                 .or_else(|| url.strip_prefix("https://"))
                 .unwrap_or(url);
             let host_port = trimmed.split('/').next().unwrap_or(trimmed);
-            let host = host_port.split(':').next().unwrap_or(host_port);
-            let addr = if host_port.contains(':') {
-                host_port.to_string()
+            let (host, addr) = if let Some(rest) = host_port.strip_prefix('[') {
+                if let Some((ip6, tail)) = rest.split_once(']') {
+                    let full_addr = if tail.starts_with(':') {
+                        format!("[{ip6}]{tail}")
+                    } else {
+                        format!("[{ip6}]:443")
+                    };
+                    (ip6, full_addr)
+                } else {
+                    continue;
+                }
+            } else if let Some((h, port_str)) = host_port.rsplit_once(':')
+                && port_str.parse::<u16>().is_ok()
+            {
+                (h, host_port.to_string())
             } else {
-                format!("{host_port}:443")
+                (host_port, format!("{host_port}:443"))
             };
             let Ok(server_name) = rustls_pki_types::ServerName::try_from(host.to_string()) else {
                 continue;
@@ -154,6 +166,10 @@ impl VeilidDhtWssPlane {
 
     pub fn on_roaming_purge(&self) {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_disabled(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Disabled;
     }
 
     pub fn spawn_roaming_watcher(self: &Arc<Self>, roaming: &RoamingController) {
@@ -199,12 +215,21 @@ impl PlaneShareTransport for VeilidDhtWssPlane {
             postcard::to_allocvec(&share).map_err(|e| ShadowError::Serialization(e.to_string()))?;
         let sealed_value = triple_cascade_seal(&enc_key, &dht_key, b"SHADOW-VEILID-VLD0", &raw)?;
         {
+            const MAX_VEILID_DHT_KEYS: usize = 4_096;
             let mut store = self.dht_store.lock().unwrap_or_else(|e| e.into_inner());
+            if store.len() >= MAX_VEILID_DHT_KEYS
+                && !store.contains_key(&dht_key)
+                && let Some(evict_k) = store.keys().next().copied()
+            {
+                store.remove(&evict_k);
+            }
             let q = store.entry(dht_key).or_default();
             if q.len() >= 64 {
                 q.pop_front();
             }
-            let subkey_index = q.len() as u32;
+            let subkey_index = q
+                .back()
+                .map_or(0u32, |last| last.subkey_index.saturating_add(1));
             q.push_back(VeilidDhtSlotRecord {
                 dht_record_key: dht_key,
                 subkey_index,

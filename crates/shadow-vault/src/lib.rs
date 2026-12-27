@@ -36,6 +36,7 @@ use shadow_aont::{NetworkShare, combine_multi_network, split_multi_network};
 use shadow_crypto::mls::PqMlsGroupSnapshot;
 use shadow_crypto::slh_dsa::{DualSignature, DualVerifyingKey};
 use shadow_types::ShadowError;
+use shadow_types::bounded_serde::deserialize_vec_max;
 use shadow_types::model::{ChatMessage, ContactId, ConversationId, GroupId, MessageBody};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -60,6 +61,7 @@ pub struct SignedRemoteKillPill {
     pub nonce: [u8; 16],
     pub expires_at_unix: u64,
     /// `(guardian_index, dual_signature)` pairs from `>= k` distinct registered guardians.
+    #[serde(deserialize_with = "deserialize_vec_max::<_, (u16, DualSignature), 64>")]
     pub guardian_signatures: Vec<(u16, DualSignature)>,
 }
 
@@ -87,8 +89,8 @@ impl SignedRemoteKillPill {
         if &self.target_identity_digest != expected_target_digest {
             return Err(ShadowError::Crypto("kill-pill target mismatch"));
         }
-        if self.expires_at_unix < now_unix {
-            return Err(ShadowError::Crypto("kill-pill expired"));
+        if now_unix == 0 || self.expires_at_unix == 0 || self.expires_at_unix < now_unix {
+            return Err(ShadowError::Crypto("kill-pill expired or zero timestamp"));
         }
         let msg = self.canonical_sign_bytes();
         let mut verified = BTreeSet::new();
@@ -112,7 +114,7 @@ impl SignedRemoteKillPill {
 
 /// Dirty-tracking cache so `commit()` ONLY rewrites modified conversation pages/ratchets/MLS
 /// shards AND physically shreds orphaned pages/contacts/groups deleted since the last commit!
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct IncrementalCommitTracker {
     page_hashes: BTreeMap<(ConversationId, usize), [u8; 32]>,
     conv_page_counts: BTreeMap<ConversationId, usize>,
@@ -217,6 +219,31 @@ impl ForensicVaultSession {
         hidden_creds: Option<&VaultCredentials<'_>>,
         panic_creds: Option<&VaultCredentials<'_>>,
     ) -> Result<Self, ShadowError> {
+        Self::initialize_directory_with_hidden_and_lang(
+            dir,
+            config,
+            real_creds,
+            duress_creds,
+            hidden_creds,
+            panic_creds,
+            "tr",
+        )
+    }
+
+    /// Initialize ALL 3 plausible-deniability vault slots localized to `language_code` (`"tr"` | `"en"`),
+    /// ensuring Real, DuressDecoy, and HiddenSecondary compartments match the user's device locale!
+    pub fn initialize_directory_with_hidden_and_lang(
+        dir: &Path,
+        config: PoolConfig,
+        real_creds: &VaultCredentials<'_>,
+        duress_creds: Option<&VaultCredentials<'_>>,
+        hidden_creds: Option<&VaultCredentials<'_>>,
+        panic_creds: Option<&VaultCredentials<'_>>,
+        language_code: &str,
+    ) -> Result<Self, ShadowError> {
+        let is_tr = language_code.eq_ignore_ascii_case("tr");
+        let norm_lang = if is_tr { "tr" } else { "en" };
+
         let mut pool = UnifiedExtentPool::create_on_disk(dir, config)?;
         if let Some(p) = panic_creds {
             pool.configure_panic_pin(p)?;
@@ -230,7 +257,7 @@ impl ForensicVaultSession {
         let mut decoy_reblind = None;
         if let Some(d) = duress_creds {
             let mut decoy_handle = pool.initialize_or_unlock_slot(VaultSlotKind::DuressDecoy, d)?;
-            let decoy_store = LocalMessengerStore::new_realistic_duress_decoy("tr", now_unix)?;
+            let decoy_store = LocalMessengerStore::new_realistic_duress_decoy(norm_lang, now_unix)?;
             let mut decoy_search = EncryptedSearchIndex::new(decoy_handle.search_subkey());
             for (&cid, list) in &decoy_store.messages_by_conv {
                 for m in list {
@@ -254,7 +281,23 @@ impl ForensicVaultSession {
         if let Some(h) = hidden_creds {
             let mut hidden_handle =
                 pool.initialize_or_unlock_slot(VaultSlotKind::HiddenSecondary, h)?;
-            let hidden_store = LocalMessengerStore::new_with_saved_messages("Gizli Arşiv")?;
+            let hidden_title = if is_tr {
+                "Gizli Arşiv"
+            } else {
+                "Hidden Archive"
+            };
+            let mut hidden_store = LocalMessengerStore::new_with_saved_messages(hidden_title)?;
+            hidden_store.settings.language_code = norm_lang.into();
+            hidden_store.settings.self_display_name = if is_tr {
+                "Piristu Kullanıcısı".into()
+            } else {
+                "Piristu User".into()
+            };
+            hidden_store.settings.self_bio = if is_tr {
+                "Müsait".into()
+            } else {
+                "Available".into()
+            };
             let hidden_search = EncryptedSearchIndex::new(hidden_handle.search_subkey());
             let mut hidden_tracker = IncrementalCommitTracker::default();
             save_sharded_store_and_index(
@@ -274,7 +317,23 @@ impl ForensicVaultSession {
         if let Some(hctx) = hidden_reblind {
             real_handle.attach_hidden_reblind_context(hctx);
         }
-        let store = LocalMessengerStore::new_with_saved_messages("Kayıtlı Mesajlar")?;
+        let saved_title = if is_tr {
+            "Kayıtlı Mesajlar"
+        } else {
+            "Saved Messages"
+        };
+        let mut store = LocalMessengerStore::new_with_saved_messages(saved_title)?;
+        store.settings.language_code = norm_lang.into();
+        store.settings.self_display_name = if is_tr {
+            "Piristu Kullanıcısı".into()
+        } else {
+            "Piristu User".into()
+        };
+        store.settings.self_bio = if is_tr {
+            "Müsait".into()
+        } else {
+            "Available".into()
+        };
         let search_index = EncryptedSearchIndex::new(real_handle.search_subkey());
         let mut commit_tracker = IncrementalCommitTracker::default();
         save_sharded_store_and_index(
@@ -405,7 +464,8 @@ impl ForensicVaultSession {
         AirGappedBackup::export(&self.pool, &self.handle, &self.store, passphrase, kdf)
     }
 
-    /// Restore a verified `.shdw` v3 backup directly into the active vault slot with O(1) RAM streaming!
+    /// Restore a verified `.shdw` v4 backup directly into the active vault slot with O(1) RAM streaming!
+    /// Stages new store/search index & shreds all stale pages/ratchets/MLS/blobs atomically before swapping `self.store`!
     pub fn import_airgapped_backup(
         &mut self,
         backup_bytes: &[u8],
@@ -413,24 +473,46 @@ impl ForensicVaultSession {
         kdf: VaultKdfParams,
     ) -> Result<usize, ShadowError> {
         let mut cur = Cursor::new(backup_bytes);
-        let (store, blob_count) = AirGappedBackup::import_streaming_into_vault(
+        let (new_store, blob_count) = AirGappedBackup::import_streaming_into_vault(
             &mut cur,
             passphrase,
             kdf,
             &mut self.pool,
             &mut self.handle,
         )?;
-        self.store = store;
-        self.search_index = EncryptedSearchIndex::new(self.handle.search_subkey());
-        for (&conv_id, list) in &self.store.messages_by_conv {
+        let mut new_search = EncryptedSearchIndex::new(self.handle.search_subkey());
+        for (&conv_id, list) in &new_store.messages_by_conv {
             for msg in list {
                 if let MessageBody::Text { ref text, .. } = msg.body {
-                    self.search_index.index_message(conv_id, msg.id, text);
+                    new_search.index_message(conv_id, msg.id, text);
                 }
             }
         }
-        self.commit_tracker = IncrementalCommitTracker::default();
-        self.commit()?;
+        // Preserve old stream keys with zeroed hashes so `save_sharded_store_and_index`
+        // rewrites ALL new streams AND physically shreds every obsolete old page/ratchet/MLS stream!
+        let mut staged_tracker = self.commit_tracker.clone();
+        for hash in staged_tracker.page_hashes.values_mut() {
+            *hash = [0u8; 32];
+        }
+        for hash in staged_tracker.ratchet_hashes.values_mut() {
+            *hash = [0u8; 32];
+        }
+        for hash in staged_tracker.mls_hashes.values_mut() {
+            *hash = [0u8; 32];
+        }
+        staged_tracker.runtime_hash = None;
+        staged_tracker.search_hash = None;
+
+        save_sharded_store_and_index(
+            &mut self.pool,
+            &mut self.handle,
+            &new_store,
+            &new_search,
+            &mut staged_tracker,
+        )?;
+        self.store = new_store;
+        self.search_index = new_search;
+        self.commit_tracker = staged_tracker;
         Ok(blob_count)
     }
 
@@ -446,6 +528,7 @@ fn save_sharded_store_and_index(
     search_index: &EncryptedSearchIndex,
     tracker: &mut IncrementalCommitTracker,
 ) -> Result<(), ShadowError> {
+    let mut staged_tracker = tracker.clone();
     let mut conv_page_counts = BTreeMap::new();
 
     for (&conv_id, msgs) in &store.messages_by_conv {
@@ -456,20 +539,24 @@ fn save_sharded_store_and_index(
             let raw = postcard::to_allocvec(&slice.to_vec())
                 .map_err(|e| ShadowError::Serialization(e.to_string()))?;
             let hash = *blake3::hash(&raw).as_bytes();
-            if tracker.page_hashes.get(&(conv_id, p_idx)) != Some(&hash) {
+            if staged_tracker.page_hashes.get(&(conv_id, p_idx)) != Some(&hash) {
                 let key = conv_page_stream_key(conv_id, p_idx);
                 handle.write_stream_bytes(pool, &key, &raw)?;
-                tracker.page_hashes.insert((conv_id, p_idx), hash);
+                staged_tracker.page_hashes.insert((conv_id, p_idx), hash);
             }
         }
-        let prev_count = tracker.conv_page_counts.get(&conv_id).copied().unwrap_or(0);
+        let prev_count = staged_tracker
+            .conv_page_counts
+            .get(&conv_id)
+            .copied()
+            .unwrap_or(0);
         for orphan_idx in new_count..prev_count {
             let key = conv_page_stream_key(conv_id, orphan_idx);
             handle.shred_stream(pool, &key)?;
-            tracker.page_hashes.remove(&(conv_id, orphan_idx));
+            staged_tracker.page_hashes.remove(&(conv_id, orphan_idx));
         }
     }
-    let deleted_convs: Vec<(ConversationId, usize)> = tracker
+    let deleted_convs: Vec<(ConversationId, usize)> = staged_tracker
         .conv_page_counts
         .iter()
         .filter(|(cid, _)| !conv_page_counts.contains_key(cid))
@@ -478,22 +565,22 @@ fn save_sharded_store_and_index(
     for (cid, old_cnt) in deleted_convs {
         for p_idx in 0..old_cnt {
             handle.shred_stream(pool, &conv_page_stream_key(cid, p_idx))?;
-            tracker.page_hashes.remove(&(cid, p_idx));
+            staged_tracker.page_hashes.remove(&(cid, p_idx));
         }
     }
-    tracker.conv_page_counts = conv_page_counts.clone();
+    staged_tracker.conv_page_counts = conv_page_counts.clone();
 
     let active_cids: BTreeSet<ContactId> = store.contact_sessions.keys().copied().collect();
     for (&cid, bundle) in &store.contact_sessions {
         let raw =
             postcard::to_allocvec(bundle).map_err(|e| ShadowError::Serialization(e.to_string()))?;
         let hash = *blake3::hash(&raw).as_bytes();
-        if tracker.ratchet_hashes.get(&cid) != Some(&hash) {
+        if staged_tracker.ratchet_hashes.get(&cid) != Some(&hash) {
             handle.write_stream_bytes(pool, &ratchet_stream_key(cid), &raw)?;
-            tracker.ratchet_hashes.insert(cid, hash);
+            staged_tracker.ratchet_hashes.insert(cid, hash);
         }
     }
-    let deleted_cids: Vec<ContactId> = tracker
+    let deleted_cids: Vec<ContactId> = staged_tracker
         .ratchet_hashes
         .keys()
         .filter(|cid| !active_cids.contains(cid))
@@ -501,7 +588,7 @@ fn save_sharded_store_and_index(
         .collect();
     for cid in deleted_cids {
         handle.shred_stream(pool, &ratchet_stream_key(cid))?;
-        tracker.ratchet_hashes.remove(&cid);
+        staged_tracker.ratchet_hashes.remove(&cid);
     }
 
     let active_gids: BTreeSet<GroupId> = store.group_mls_states.keys().copied().collect();
@@ -509,12 +596,12 @@ fn save_sharded_store_and_index(
         let raw =
             postcard::to_allocvec(snap).map_err(|e| ShadowError::Serialization(e.to_string()))?;
         let hash = *blake3::hash(&raw).as_bytes();
-        if tracker.mls_hashes.get(&gid) != Some(&hash) {
+        if staged_tracker.mls_hashes.get(&gid) != Some(&hash) {
             handle.write_stream_bytes(pool, &group_mls_stream_key(gid), &raw)?;
-            tracker.mls_hashes.insert(gid, hash);
+            staged_tracker.mls_hashes.insert(gid, hash);
         }
     }
-    let deleted_gids: Vec<GroupId> = tracker
+    let deleted_gids: Vec<GroupId> = staged_tracker
         .mls_hashes
         .keys()
         .filter(|gid| !active_gids.contains(gid))
@@ -522,15 +609,15 @@ fn save_sharded_store_and_index(
         .collect();
     for gid in deleted_gids {
         handle.shred_stream(pool, &group_mls_stream_key(gid))?;
-        tracker.mls_hashes.remove(&gid);
+        staged_tracker.mls_hashes.remove(&gid);
     }
 
     let runtime_bytes = postcard::to_allocvec(&store.runtime)
         .map_err(|e| ShadowError::Serialization(e.to_string()))?;
     let runtime_hash = *blake3::hash(&runtime_bytes).as_bytes();
-    if tracker.runtime_hash != Some(runtime_hash) {
+    if staged_tracker.runtime_hash != Some(runtime_hash) {
         handle.write_stream_bytes(pool, b"meta:v2:runtime", &runtime_bytes)?;
-        tracker.runtime_hash = Some(runtime_hash);
+        staged_tracker.runtime_hash = Some(runtime_hash);
     }
 
     let core_meta = CoreMetadataSnapshot {
@@ -556,12 +643,14 @@ fn save_sharded_store_and_index(
 
     let idx_bytes = search_index.to_bytes()?;
     let idx_hash = *blake3::hash(&idx_bytes).as_bytes();
-    if tracker.search_hash != Some(idx_hash) {
+    if staged_tracker.search_hash != Some(idx_hash) {
         handle.write_stream_bytes(pool, b"search:v2:index", &idx_bytes)?;
-        tracker.search_hash = Some(idx_hash);
+        staged_tracker.search_hash = Some(idx_hash);
     }
 
-    handle.commit_root(pool)
+    handle.commit_root(pool)?;
+    *tracker = staged_tracker;
+    Ok(())
 }
 
 fn decode_versioned_core_meta(bytes: &[u8]) -> Result<CoreMetadataSnapshot, ShadowError> {

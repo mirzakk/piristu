@@ -29,16 +29,17 @@ impl StaggerSchedule {
     /// Plane 0 (typically Tor) starts immediately (`0s`) so messaging begins promptly while
     /// secondary planes wake up staggered across randomized intervals (e.g. +14s, +31s, +59s).
     pub fn sample(min_secs: u64, max_secs: u64) -> Result<Self, ShadowError> {
-        let lo = min_secs.max(1);
-        let hi = max_secs.max(lo);
-        let span = hi - lo + 1;
+        const MAX_STAGGER_SECS: u64 = 3_600;
+        let lo = min_secs.clamp(1, MAX_STAGGER_SECS);
+        let hi = max_secs.clamp(lo, MAX_STAGGER_SECS);
+        let span = hi.saturating_sub(lo).saturating_add(1);
         let mut delays = [Duration::ZERO; 5];
         let mut cumulative = 0u64;
         // Plane 0 boots immediately; planes 1..5 stagger by CSPRNG uniform [lo, hi] seconds each!
         for slot in delays.iter_mut().skip(1) {
             let mut rnd = [0u8; 8];
             fill_hybrid_random(&mut rnd)?;
-            let step = lo + (u64::from_le_bytes(rnd) % span);
+            let step = lo.saturating_add(u64::from_le_bytes(rnd) % span);
             cumulative = cumulative.saturating_add(step);
             *slot = Duration::from_secs(cumulative);
         }

@@ -102,6 +102,9 @@ async fn main() {
         data_dir,
         Some(storage_key),
     );
+    store
+        .set_local_static_key(identity.noise_x25519_sk_bytes())
+        .await;
 
     let dpi_mode = match std::env::var("SHADOW_BOX_DPI_MODE") {
         Ok(s) if !s.trim().is_empty() => match parse_dpi_mode_strict(&s) {
