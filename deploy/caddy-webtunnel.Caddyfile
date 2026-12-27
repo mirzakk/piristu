@@ -5,7 +5,7 @@
 {
     admin off
     servers {
-        protocols h1 h2 h3
+        protocols h1 h2
     }
 }
 
@@ -31,8 +31,14 @@ cdn.example.invalid {
     handle @shadow_ws {
         reverse_proxy 127.0.0.1:9501 {
             flush_interval -1
-            header_up X-Real-IP {remote_host}
-            header_up X-Forwarded-Proto https
+            transport http {
+                versions 1.1
+            }
+            header_up -X-Real-IP
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -Forwarded
         }
     }
     # Active-probe decoy: looks like a normal static cloud CDN landing page, NEVER a bare "OK"!

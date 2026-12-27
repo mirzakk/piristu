@@ -29,7 +29,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: android-actions/setup-android@v4
         with:
-          packages: "ndk;28.2.13676358"
+          packages: |
+            ndk;28.2.13676358
+            platforms;android-36
+            build-tools;36.0.0
 
       - name: Build Reproducible 3-ABI JNI & Android APKs
         shell: bash
@@ -40,7 +43,7 @@ jobs:
           chmod +x scripts/build-android-jni.sh android/gradlew
           ./scripts/build-android-jni.sh
           cd android
-          ./gradlew :app:assembleRelease :app:assembleDebug --no-daemon
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:assembleDebug --no-daemon
 
       - name: Build Linux x86_64 Server Daemons
         shell: bash
@@ -48,14 +51,58 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --bin shadow-mixnode --bin shadow-box --bin shadow-delegate
 
-      - name: Package Release Assets & SHA256SUMS
+      - name: Package Release Assets, Optional Signed Release APK & SHA256SUMS
         shell: bash
+        env:
+          SHADOW_KEYSTORE_BASE64: ${{ secrets.SHADOW_KEYSTORE_BASE64 }}
+          SHADOW_KEYSTORE_PASS: ${{ secrets.SHADOW_KEYSTORE_PASS }}
+          SHADOW_KEY_ALIAS: ${{ secrets.SHADOW_KEY_ALIAS }}
+          SHADOW_KEY_PASS: ${{ secrets.SHADOW_KEY_PASS }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-snapshot}"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          BT_DIR="$(ls -d "${SDK_ROOT}/build-tools/"* | sort -V | tail -n 1)"
+          ZIPALIGN="${BT_DIR}/zipalign"
+          APKSIGNER="${BT_DIR}/apksigner"
+
           mkdir -p dist
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "dist/piristu-${TAG}-android-release-unsigned.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/piristu-${TAG}-android-debug.apk"
+          UNSIGNED_APK="dist/piristu-${TAG}-android-release-unsigned.apk"
+          DEBUG_APK="dist/piristu-${TAG}-android-debug.apk"
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "${UNSIGNED_APK}"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "${DEBUG_APK}"
+          "${APKSIGNER}" verify --min-sdk-version 28 --verbose "${DEBUG_APK}"
+
+          SIGNED_PUBLISHED="false"
+          if [[ -n "${SHADOW_KEYSTORE_BASE64:-}" && -n "${SHADOW_KEYSTORE_PASS:-}" ]]; then
+            KS_FILE="$(mktemp /tmp/piristu_ks.XXXXXX)"
+            ALIGNED_TMP="$(mktemp /tmp/piristu_aligned.XXXXXX.apk)"
+            trap 'rm -f "${KS_FILE}" "${ALIGNED_TMP}" "dist/piristu-${TAG}-android-release.apk.idsig"' EXIT
+            printf '%s' "${SHADOW_KEYSTORE_BASE64}" | base64 -d > "${KS_FILE}"
+            chmod 600 "${KS_FILE}"
+
+            ALIAS="${SHADOW_KEY_ALIAS:-piristu_release}"
+            export STORE_PASS="${SHADOW_KEYSTORE_PASS}"
+            export KEY_PASS="${SHADOW_KEY_PASS:-${SHADOW_KEYSTORE_PASS}}"
+
+            "${ZIPALIGN}" -p -f 4 "${UNSIGNED_APK}" "${ALIGNED_TMP}"
+            "${APKSIGNER}" sign \
+              --ks "${KS_FILE}" \
+              --ks-key-alias "${ALIAS}" \
+              --ks-pass "env:STORE_PASS" \
+              --key-pass "env:KEY_PASS" \
+              --v1-signing-enabled false \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --min-sdk-version 28 \
+              --out "dist/piristu-${TAG}-android-release.apk" \
+              "${ALIGNED_TMP}"
+            rm -f "dist/piristu-${TAG}-android-release.apk.idsig"
+            "${APKSIGNER}" verify --min-sdk-version 28 --verbose "dist/piristu-${TAG}-android-release.apk"
+            SIGNED_PUBLISHED="true"
+          fi
+          echo "SIGNED_PUBLISHED=${SIGNED_PUBLISHED}" >> "${GITHUB_ENV}"
+
           tar -czf "dist/piristu-${TAG}-daemons-linux-x86_64.tar.gz" -C target/release shadow-mixnode shadow-box shadow-delegate
           (cd dist && sha256sum * > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
@@ -67,10 +114,29 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          {
+            echo "## Android Installation Guide"
+            echo ""
+            if [[ "${SIGNED_PUBLISHED:-false}" == "true" ]]; then
+              echo "- **Install directly on Android 9+ phones:** Download \`piristu-${TAG}-android-release.apk\` (R8-hardened, 3-ABI stripped, APK Signature Scheme v2+v3 verified)."
+              echo "- **Verify bit-for-bit reproducibility:** Compare \`piristu-${TAG}-android-release-unsigned.apk\` against a clean source build."
+            else
+              echo "> **IMPORTANT:** Android **cannot** install \`-release-unsigned.apk\` directly (\`INSTALL_PARSE_FAILED_NO_CERTIFICATES\`)."
+              echo ""
+              echo "- **Recommended (Production Release):** Download \`piristu-${TAG}-android-release-unsigned.apk\` and sign it in 1 command with your own local keystore using \`./scripts/sign-apk.sh\` (Linux/macOS) or \`.\\scripts\\sign-apk.ps1\` (Windows). See [docs/INSTALL_ANDROID.md](https://github.com/mirzakk/piristu/blob/${TAG}/docs/INSTALL_ANDROID.md)."
+              echo "- **Quick Test / Evaluation Only:** \`piristu-${TAG}-android-debug.apk\` installs directly on Android 9+ phones (debug-signed; do **not** use for sensitive communications)."
+            fi
+            echo ""
+            echo "Always verify checksums with \`sha256sum -c SHA256SUMS.txt\` before installing."
+          } > "${NOTES_FILE}"
+
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --notes-file "${NOTES_FILE}"
           else
             gh release create "${TAG}" dist/* \
               --title "Piristu ${TAG}" \
-              --generate-notes
+              --notes-file "${NOTES_FILE}"
           fi

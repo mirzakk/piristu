@@ -12,7 +12,6 @@ Environment=SHADOW_BOX_DPI_MODE=amnezia
 Environment=SHADOW_BOX_MIN_POW_BITS=12
 Environment=SHADOW_BOX_KEY_PATH=/var/lib/shadow-box/identity.key
 Environment=SHADOW_BOX_PUB_OUT=/var/lib/shadow-box/identity.pub
-Environment=SHADOW_BOX_STORAGE_KEY_PATH=/var/lib/shadow-box/storage.key
 Environment=SHADOW_BOX_DATA_DIR=/var/lib/shadow-box/slots
 Environment=SHADOW_BOX_MAX_SLOTS=65536
 Environment=SHADOW_BOX_REPLICA_PEERS=

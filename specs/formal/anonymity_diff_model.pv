@@ -18,6 +18,9 @@ type key.
 type nonce.
 
 const zero_slot: bitstring.
+const role_alice: bitstring.
+const role_bob: bitstring.
+const role_carol: bitstring.
 
 fun aead_enc(bitstring, key, nonce): bitstring.
 reduc forall m: bitstring, k: key, n: nonce;
@@ -26,23 +29,24 @@ reduc forall m: bitstring, k: key, n: nonce;
 fun pad4096(bitstring): bitstring.
 
 (* Algebraic 3-party DC-Net pairwise pad blinding and XOR-cancellation aggregation:
-   Each member blinds their slot (`msg` or `zero_slot`) with two pairwise one-time pads.
-   Summing all three shares cancels `(p_ab, p_ac, p_bc)` and recovers `msg` identically
-   regardless of whether Alice or Bob spoke! *)
+   Each distinct member (`role_alice`, `role_bob`, `role_carol` — matching signed member indices
+   in `shadow-dcnet`) blinds their slot (`msg` or `zero_slot`) with two pairwise one-time pads.
+   Summing all three distinct member shares cancels `(p_ab, p_ac, p_bc)` and recovers `msg`
+   identically regardless of whether Alice or Bob spoke! *)
 fun dc_pad(key, nonce): bitstring.
-fun dc_share(bitstring, bitstring, bitstring): bitstring.
+fun dc_share(bitstring, bitstring, bitstring, bitstring): bitstring.
 reduc
   forall m: bitstring, pab: bitstring, pac: bitstring, pbc: bitstring;
     dc_aggregate3(
-      dc_share(m, pab, pac),
-      dc_share(zero_slot, pab, pbc),
-      dc_share(zero_slot, pac, pbc)
+      dc_share(role_alice, m, pab, pac),
+      dc_share(role_bob, zero_slot, pab, pbc),
+      dc_share(role_carol, zero_slot, pac, pbc)
     ) = m;
   forall m: bitstring, pab: bitstring, pac: bitstring, pbc: bitstring;
     dc_aggregate3(
-      dc_share(zero_slot, pab, pac),
-      dc_share(m, pab, pbc),
-      dc_share(zero_slot, pac, pbc)
+      dc_share(role_alice, zero_slot, pab, pac),
+      dc_share(role_bob, m, pab, pbc),
+      dc_share(role_carol, zero_slot, pac, pbc)
     ) = m.
 
 (* Observational equivalence of uniform 4096 B real vs cover cells *)
@@ -58,9 +62,9 @@ let DcNetSenderAnonymity(k_ab: key, k_ac: key, k_bc: key, msg: bitstring) =
   let p_ab = dc_pad(k_ab, round_id) in
   let p_ac = dc_pad(k_ac, round_id) in
   let p_bc = dc_pad(k_bc, round_id) in
-  let sub_alice = dc_share(choice[msg, zero_slot], p_ab, p_ac) in
-  let sub_bob   = dc_share(choice[zero_slot, msg], p_ab, p_bc) in
-  let sub_carol = dc_share(zero_slot, p_ac, p_bc) in
+  let sub_alice = dc_share(role_alice, choice[msg, zero_slot], p_ab, p_ac) in
+  let sub_bob   = dc_share(role_bob, choice[zero_slot, msg], p_ab, p_bc) in
+  let sub_carol = dc_share(role_carol, zero_slot, p_ac, p_bc) in
   let broadcast = dc_aggregate3(sub_alice, sub_bob, sub_carol) in
   out(c_dcnet, (round_id, sub_alice, sub_bob, sub_carol, broadcast)).
 

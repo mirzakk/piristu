@@ -15,7 +15,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-mixnode
-    image: piristu-mixnode:1.0.1
+    image: piristu-mixnode:1.1.0
     container_name: piristu-mixnode
     restart: unless-stopped
     user: "65532:65532"
@@ -42,7 +42,7 @@ services:
       SHADOW_MIXNODE_DELAY_MS: "${SHADOW_MIXNODE_DELAY_MS:-150}"
       SHADOW_MIXNODE_DPI_MODE: "${SHADOW_MIXNODE_DPI_MODE:-amnezia}"
       SHADOW_MIXNODE_PEERS: "${SHADOW_MIXNODE_PEERS:-}"
-      SHADOW_MIXNODE_BOX_PEERS: "${SHADOW_MIXNODE_BOX_PEERS:-shadow-box:9443}"
+      SHADOW_MIXNODE_BOX_PEERS: "${SHADOW_MIXNODE_BOX_PEERS:-}"
     ports:
       - "${MIXNODE_BIND_HOST:-127.0.0.1}:9501:9501/tcp"
     volumes:
@@ -56,7 +56,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-box
-    image: piristu-box:1.0.1
+    image: piristu-box:1.1.0
     container_name: piristu-box
     restart: unless-stopped
     user: "65532:65532"
@@ -96,7 +96,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-delegate
-    image: piristu-delegate:1.0.1
+    image: piristu-delegate:1.1.0
     container_name: piristu-delegate
     restart: unless-stopped
     user: "65532:65532"
@@ -121,7 +121,6 @@ services:
       SHADOW_DELEGATE_BIND: "0.0.0.0:9444"
       SHADOW_DELEGATE_DPI_MODE: "${SHADOW_DELEGATE_DPI_MODE:-amnezia}"
       SHADOW_DELEGATE_MIN_POW_BITS: "${SHADOW_DELEGATE_MIN_POW_BITS:-8}"
-      SHADOW_DELEGATE_MAX_CLIENTS: "${SHADOW_DELEGATE_MAX_CLIENTS:-8192}"
     ports:
       - "${DELEGATE_BIND_HOST:-127.0.0.1}:9444:9444/tcp"
     volumes:

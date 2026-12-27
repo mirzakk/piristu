@@ -13,7 +13,6 @@ Environment=SHADOW_DELEGATE_MIN_POW_BITS=8
 Environment=SHADOW_DELEGATE_KEY_PATH=/var/lib/shadow-delegate/identity.key
 Environment=SHADOW_DELEGATE_PUB_OUT=/var/lib/shadow-delegate/identity.pub
 Environment=SHADOW_DELEGATE_DATA_DIR=/var/lib/shadow-delegate/state
-Environment=SHADOW_DELEGATE_MAX_CLIENTS=8192
 EnvironmentFile=-/etc/shadow-omega/shadow-delegate.env
 StateDirectory=shadow-delegate
 StateDirectoryMode=0700

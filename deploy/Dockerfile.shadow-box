@@ -17,7 +17,6 @@ ENV SHADOW_BOX_LISTEN=1
 ENV SHADOW_BOX_BIND=0.0.0.0:9443
 ENV SHADOW_BOX_KEY_PATH=/var/lib/shadow-box/identity.key
 ENV SHADOW_BOX_PUB_OUT=/var/lib/shadow-box/identity.pub
-ENV SHADOW_BOX_STORAGE_KEY_PATH=/var/lib/shadow-box/storage.key
 ENV SHADOW_BOX_DATA_DIR=/var/lib/shadow-box/slots
 ENV SHADOW_BOX_REPLICA_PEERS=""
 ENV SHADOW_BOX_MIN_POW_BITS=12
