@@ -45,11 +45,18 @@ class MixnetForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ensureNeutralNotificationChannel()
         if (!VaultSessionManager.isUnlocked() && !VaultSessionManager.isLockedSpoolerArmed()) {
+            // Satisfy startForegroundService() contract briefly if launched as FGS before stopping!
+            promoteForegroundType(includeMicrophone = false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
-        promoteForegroundType(includeMicrophone = false)
+        if (!promoteForegroundType(includeMicrophone = false)) {
+            stopSelf()
+            return
+        }
         registerRoamingWatcher()
         val spoolPath = File(File(filesDir, "shadow_forensic_vault"), "spool.enc").absolutePath
 
@@ -78,8 +85,11 @@ class MixnetForegroundService : Service() {
                     delay(2_000L)
                 } else if (VaultSessionManager.isLockedSpoolerArmed()) {
                     val tick = ShadowCoreBridge.runLockedSpoolerTick(spoolPath)
-                    val captured = tick.optJSONObject("data")?.optInt("captured_now", 0) ?: 0
-                    if (captured > 0 && AppCamouflageManager.currentMode(this@MixnetForegroundService) == CamouflageMode.SHADOW) {
+                    val tickData = tick.optJSONObject("data")
+                    val gotNew = (tickData?.optBoolean("got_new", false) == true) ||
+                        (tickData?.optBoolean("captured_now", false) == true) ||
+                        ((tickData?.optInt("captured_now", 0) ?: 0) > 0)
+                    if (gotNew && AppCamouflageManager.currentMode(this@MixnetForegroundService) == CamouflageMode.SHADOW) {
                         postNeutralSyncUpdate()
                     }
                     delay(5_000L)
@@ -104,9 +114,15 @@ class MixnetForegroundService : Service() {
                     this,
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
-                promoteForegroundType(includeMicrophone = hasMic)
+                if (!promoteForegroundType(includeMicrophone = hasMic)) {
+                    stopSelf(startId)
+                }
             }
-            ACTION_DEMOTE_DATA_SYNC -> promoteForegroundType(includeMicrophone = false)
+            ACTION_DEMOTE_DATA_SYNC -> {
+                if (!promoteForegroundType(includeMicrophone = false)) {
+                    stopSelf(startId)
+                }
+            }
         }
         return START_NOT_STICKY
     }
@@ -153,9 +169,9 @@ class MixnetForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun promoteForegroundType(includeMicrophone: Boolean) {
+    private fun promoteForegroundType(includeMicrophone: Boolean): Boolean {
         val notif = buildNeutralNotification(getString(R.string.sync_notif_idle))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val baseType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
             } else {
@@ -167,18 +183,36 @@ class MixnetForegroundService : Service() {
                 baseType
             }
             runCatching { startForeground(NOTIFICATION_ID, notif, type) }
-                .onFailure {
+                .map { true }
+                .getOrElse {
                     runCatching {
                         startForeground(
                             NOTIFICATION_ID,
                             notif,
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                         )
-                    }
+                        true
+                    }.getOrDefault(false)
                 }
         } else {
-            startForeground(NOTIFICATION_ID, notif)
+            runCatching {
+                startForeground(NOTIFICATION_ID, notif)
+                true
+            }.getOrDefault(false)
         }
+    }
+
+    private fun ensureNeutralNotificationChannel() {
+        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.sync_channel_name),
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_SECRET
+        }
+        mgr.createNotificationChannel(channel)
     }
 
     private fun postNeutralSyncUpdate() {
@@ -198,17 +232,6 @@ class MixnetForegroundService : Service() {
     }
 
     private fun buildNeutralNotification(subtitle: String): Notification {
-        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.sync_channel_name),
-            NotificationManager.IMPORTANCE_MIN
-        ).apply {
-            setShowBadge(false)
-            lockscreenVisibility = Notification.VISIBILITY_SECRET
-        }
-        mgr.createNotificationChannel(channel)
-
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.sync_notif_title))
             .setContentText(subtitle)
@@ -220,7 +243,6 @@ class MixnetForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "shadow_neutral_sync"
         private const val NOTIFICATION_ID = 4096
-        private const val EVENT_NOTIFICATION_ID = 4097
         private const val ACTION_PROMOTE_CALL_MIC = "org.shadow.app.action.PROMOTE_MIC"
         private const val ACTION_DEMOTE_DATA_SYNC = "org.shadow.app.action.DEMOTE_DATA_SYNC"
         private const val ACTION_STOP = "org.shadow.app.action.STOP_SYNC"
@@ -245,25 +267,35 @@ class MixnetForegroundService : Service() {
 
         fun stop(context: Context) {
             runCatching {
-                context.stopService(Intent(context, MixnetForegroundService::class.java))
+                val stopIntent = Intent(context, MixnetForegroundService::class.java)
+                context.stopService(stopIntent)
             }
         }
 
         fun promoteForVoiceCall(context: Context) {
+            if (!VaultSessionManager.isUnlocked()) return
             runCatching {
-                ContextCompat.startForegroundService(
-                    context,
-                    Intent(context, MixnetForegroundService::class.java).setAction(ACTION_PROMOTE_CALL_MIC)
-                )
+                val intent = Intent(context, MixnetForegroundService::class.java).setAction(ACTION_PROMOTE_CALL_MIC)
+                if (VaultSessionManager.isAppInForeground()) {
+                    ContextCompat.startForegroundService(context, intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 
         fun demoteAfterVoiceCall(context: Context) {
+            if (!VaultSessionManager.isUnlocked() && !VaultSessionManager.isLockedSpoolerArmed()) {
+                stop(context)
+                return
+            }
             runCatching {
-                ContextCompat.startForegroundService(
-                    context,
-                    Intent(context, MixnetForegroundService::class.java).setAction(ACTION_DEMOTE_DATA_SYNC)
-                )
+                val intent = Intent(context, MixnetForegroundService::class.java).setAction(ACTION_DEMOTE_DATA_SYNC)
+                if (VaultSessionManager.isAppInForeground()) {
+                    ContextCompat.startForegroundService(context, intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
     }

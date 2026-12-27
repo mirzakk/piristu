@@ -63,6 +63,7 @@ fun DecoyCalculatorScreen(
     var rawSequence by remember { mutableStateOf("") }
 
     fun evaluateExpression(expr: String): String {
+        val errText = trEnNow("Hata", "Error")
         val clean = expr.trimEnd('=').replace(" ", "")
         if (clean.isEmpty()) return "0"
         return runCatching {
@@ -71,12 +72,12 @@ fun DecoyCalculatorScreen(
             var i = 0
             while (i < clean.length) {
                 val ch = clean[i]
-                val isUnarySign = (ch == '-' || ch == '+') && (i == 0 || clean[i - 1] in "+-*/")
+                val isUnarySign = (ch == '-' || ch == '+') && (i == 0 || clean[i - 1] in "+-*/(")
                 if (ch.isDigit() || ch == '.' || isUnarySign) {
                     val start = i
                     i++
                     while (i < clean.length && (clean[i].isDigit() || clean[i] == '.')) i++
-                    var num = clean.substring(start, i).toDoubleOrNull() ?: return "Hata"
+                    var num = clean.substring(start, i).toDoubleOrNull() ?: return errText
                     if (i < clean.length && clean[i] == '%') {
                         num /= 100.0
                         i++
@@ -87,32 +88,32 @@ fun DecoyCalculatorScreen(
                     i++
                 } else if (ch == ')') {
                     while (ops.isNotEmpty() && ops.last() != '(') {
-                        if (!applyTopOp(nums, ops)) return "Hata"
+                        if (!applyTopOp(nums, ops)) return errText
                     }
-                    if (ops.isEmpty()) return "Hata"
+                    if (ops.isEmpty()) return errText
                     ops.removeAt(ops.lastIndex)
                     i++
                 } else if (ch in "+-*/") {
                     while (ops.isNotEmpty() && ops.last() != '(' && precedence(ops.last()) >= precedence(ch)) {
-                        if (!applyTopOp(nums, ops)) return "Hata"
+                        if (!applyTopOp(nums, ops)) return errText
                     }
                     ops.add(ch)
                     i++
                 } else {
-                    return "Hata"
+                    return errText
                 }
             }
             while (ops.isNotEmpty()) {
-                if (!applyTopOp(nums, ops)) return "Hata"
+                if (!applyTopOp(nums, ops)) return errText
             }
-            val res = nums.singleOrNull() ?: return "Hata"
-            if (res.isNaN() || res.isInfinite()) return "Hata"
+            val res = nums.singleOrNull() ?: return errText
+            if (res.isNaN() || res.isInfinite()) return errText
             if (res % 1.0 == 0.0 && kotlin.math.abs(res) < 1e15) {
                 res.toLong().toString()
             } else {
                 String.format(Locale.US, "%.6f", res).trimEnd('0').trimEnd('.')
             }
-        }.getOrDefault("Hata")
+        }.getOrDefault(errText)
     }
 
     fun press(key: String) {
@@ -145,9 +146,10 @@ fun DecoyCalculatorScreen(
                     display = "0"
                     onSecretUnlockTriggered()
                 } else {
+                    val errText = trEnNow("Hata", "Error")
                     val result = evaluateExpression(candidate)
                     display = result
-                    rawSequence = if (result == "Hata") "" else result
+                    rawSequence = if (result == errText) "" else result
                 }
             }
             else -> {

@@ -3,6 +3,7 @@ package org.shadow.app.security
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import androidx.core.content.edit
 import org.json.JSONArray
 import org.shadow.app.ui.trEnNow
 
@@ -17,12 +18,13 @@ enum class CamouflageMode(private val trLabel: String, private val enLabel: Stri
 
 /**
  * Physical border-search camouflage (`PRT-18`):
- * - Switches launcher alias between SHADOW, working Calculator, and working Notes.
- * - Persists user-customizable secret triggers AND innocent local decoy notes cleanly.
+ * - Switches launcher alias between SHADOW, working Calculator, and working Notes,
+ *   ALWAYS enabling the target alias BEFORE disabling prior aliases so the launcher never kills the app!
+ * - Persists user-customizable secret triggers encrypted under HardwareKeystore AND innocent local decoy notes.
  * - Wipes all camouflage preferences atomically on Panic Wipe!
  */
 object AppCamouflageManager {
-    private const val PREFS_NAME = "ui_display_prefs"
+    internal const val PREFS_NAME = "ui_display_prefs"
     private const val KEY_MODE = "display_mode"
     private const val KEY_CALC_TRIGGER_ENC = "c_cfg_v2"
     private const val KEY_NOTES_TRIGGER_ENC = "n_cfg_v2"
@@ -65,12 +67,13 @@ object AppCamouflageManager {
         val plain = value.toByteArray(Charsets.UTF_8)
         val sealed = HardwareKeystore.sealLocalConfigBytes(plain)
         plain.fill(0)
-        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-        editor.remove(legacyKey)
+        // Preserve legacyKey if HardwareKeystore sealing transiently fails so user trigger is never lost!
         if (sealed != null) {
-            editor.putString(encKey, android.util.Base64.encodeToString(sealed, android.util.Base64.NO_WRAP))
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+                remove(legacyKey)
+                putString(encKey, android.util.Base64.encodeToString(sealed, android.util.Base64.NO_WRAP))
+            }
         }
-        editor.apply()
     }
 
     fun getCalcTrigger(context: Context): String =
@@ -114,29 +117,32 @@ object AppCamouflageManager {
     fun saveDecoyNotes(context: Context, notes: List<String>) {
         val arr = JSONArray()
         notes.take(50).forEach { arr.put(it) }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_DECOY_NOTES, arr.toString())
-            .apply()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putString(KEY_DECOY_NOTES, arr.toString())
+        }
     }
 
     fun applyCamouflage(context: Context, mode: CamouflageMode) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_MODE, mode.name)
-            .apply()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putString(KEY_MODE, mode.name)
+        }
 
         val pm = context.packageManager
-        CamouflageMode.entries.forEach { entry ->
-            val state = if (entry == mode) {
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            } else {
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            }
+        // CRITICAL ORDERING: Enable the NEW launcher alias FIRST so there is never a window with 0 active launchers!
+        val enabledOk = runCatching {
+            pm.setComponentEnabledSetting(
+                ComponentName(context.packageName, mode.aliasClass),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+        }.isSuccess
+        if (!enabledOk) return
+
+        CamouflageMode.entries.filter { it != mode }.forEach { entry ->
             runCatching {
                 pm.setComponentEnabledSetting(
                     ComponentName(context.packageName, entry.aliasClass),
-                    state,
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
                     PackageManager.DONT_KILL_APP
                 )
             }
@@ -144,9 +150,36 @@ object AppCamouflageManager {
     }
 
     fun wipeCamouflagePrefsOnPanic(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .commit()
+        runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit(commit = true) {
+                clear()
+            }
+        }
+        runCatching { context.deleteSharedPreferences(PREFS_NAME) }
+    }
+
+    /**
+     * Restore default launcher alias WITHOUT writing any SharedPreferences file back to disk.
+     * MUST be called LAST during Panic Wipe because Android 14+ may terminate the process as soon
+     * as the currently active disguised activity-alias (`CalculatorLauncher`/`NotesLauncher`) is disabled!
+     */
+    fun restoreDefaultLauncherAliasOnPanic(context: Context) {
+        val pm = context.packageManager
+        runCatching {
+            pm.setComponentEnabledSetting(
+                ComponentName(context.packageName, CamouflageMode.SHADOW.aliasClass),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+        }
+        CamouflageMode.entries.filter { it != CamouflageMode.SHADOW }.forEach { entry ->
+            runCatching {
+                pm.setComponentEnabledSetting(
+                    ComponentName(context.packageName, entry.aliasClass),
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            }
+        }
     }
 }

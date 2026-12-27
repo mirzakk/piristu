@@ -80,8 +80,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.bridge.UiChatFolder
 import org.shadow.app.bridge.UiContact
@@ -178,10 +181,20 @@ fun ProfileAndSettingsScreen(
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
             scope.launch {
-                val raw = withContext(ShadowDispatchers.CryptoIo) {
-                    runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use {
+                            readBoundedProfileStream(it, 16 * 1024 * 1024)
+                        }
+                    }.getOrNull()
                 }
-                if (raw != null && raw.isNotEmpty()) {
+                if (raw == null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        trEnNow("Profil görseli çok büyük (maks. 16 MB)", "Profile image is too large (max 16 MB)"),
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                } else if (raw.isNotEmpty()) {
                     val clean = org.shadow.app.service.IsolatedCdrService.sanitizeInIsolatedSandbox(context, raw, "avatar.png")
                     raw.fill(0)
                     if (clean != null && clean.isNotEmpty()) {
@@ -214,7 +227,7 @@ fun ProfileAndSettingsScreen(
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(item.conversationTitle, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
-                                Text(item.message.text.ifBlank { item.message.filename ?: "Medya" })
+                                Text(item.message.text.ifBlank { item.message.filename ?: trEnNow("Medya", "Media") })
                             }
                         }
                     }
@@ -387,6 +400,9 @@ fun ProfileAndSettingsScreen(
                                     onCheckedChange = { onUpdateBehaviorPrefs(it, null, null) },
                                 )
                             },
+                            modifier = Modifier.clickable {
+                                onUpdateBehaviorPrefs(!selfProfile.hideNotificationPreviews, null, null)
+                            },
                         )
                         HorizontalDivider()
                         ListItem(
@@ -396,6 +412,9 @@ fun ProfileAndSettingsScreen(
                                     checked = selfProfile.callVibrationEnabled,
                                     onCheckedChange = { onUpdateBehaviorPrefs(null, it, null) },
                                 )
+                            },
+                            modifier = Modifier.clickable {
+                                onUpdateBehaviorPrefs(null, !selfProfile.callVibrationEnabled, null)
                             },
                         )
                     }
@@ -682,6 +701,9 @@ fun ProfileAndSettingsScreen(
                                     },
                                 )
                             },
+                            modifier = Modifier.clickable {
+                                onUpdateProfile(null, null, null, null, null, null, null, !selfProfile.expertModeEnabled, null, null, false, null)
+                            },
                         )
                         if (selfProfile.expertModeEnabled) {
                             HorizontalDivider()
@@ -768,11 +790,22 @@ fun ProfileAndSettingsScreen(
                         }
                         val b64 = resp.optJSONObject("data")?.optString("backup_b64").orEmpty()
                         if (b64.isNotBlank()) {
-                            runCatching {
-                                context.contentResolver.openOutputStream(uri)?.use { out ->
-                                    out.write(Base64.decode(b64, Base64.DEFAULT))
-                                }
-                                statusBanner = trEnNow("Şifreli yedek başarıyla kaydedildi.", "Encrypted backup saved successfully.")
+                            val saved = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val decoded = Base64.decode(b64, Base64.DEFAULT)
+                                    try {
+                                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                                            out.write(decoded)
+                                        } != null
+                                    } finally {
+                                        decoded.fill(0)
+                                    }
+                                }.getOrDefault(false)
+                            }
+                            statusBanner = if (saved) {
+                                trEnNow("Şifreli yedek başarıyla kaydedildi.", "Encrypted backup saved successfully.")
+                            } else {
+                                trEnNow("Yedek dosyası yazılamadı.", "Failed to write backup file.")
                             }
                         } else {
                             statusBanner = resp.optString("message", trEnNow("Yedek oluşturulamadı.", "Could not create backup."))
@@ -789,11 +822,19 @@ fun ProfileAndSettingsScreen(
                     val passCopy = backupPass
                     backupPass = ""
                     scope.launch {
-                        val rawBytes = runCatching {
-                            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        }.getOrNull()
-                        if (rawBytes != null) {
-                            val b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+                        val b64 = withContext(Dispatchers.IO) {
+                            runCatching {
+                                context.contentResolver.openInputStream(uri)?.use { stream ->
+                                    val rawBytes = readBoundedProfileStream(stream, 64 * 1024 * 1024) ?: return@use null
+                                    try {
+                                        Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+                                    } finally {
+                                        rawBytes.fill(0)
+                                    }
+                                }
+                            }.getOrNull()
+                        }
+                        if (!b64.isNullOrBlank()) {
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
                                 ShadowCoreBridge.importBackupShdw(b64, passCopy)
                             }
@@ -802,6 +843,8 @@ fun ProfileAndSettingsScreen(
                             } else {
                                 resp.optString("message", trEnNow("Parola hatalı veya dosya bozuk.", "Incorrect passphrase or corrupted backup file."))
                             }
+                        } else {
+                            statusBanner = trEnNow("Yedek dosyası okunamadı veya 64 MB sınırını aşıyor.", "Backup file could not be read or exceeds 64 MB limit.")
                         }
                     }
                 }
@@ -816,7 +859,10 @@ fun ProfileAndSettingsScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(trEnNow("Cihaz İçi Depolama Özeti", "On-Device Storage Summary"), fontWeight = FontWeight.Bold)
                         Text(
-                            text = "${storageStats.conversationCount} sohbet · ${storageStats.messageCount} mesaj · ${storageStats.mediaItemCount} medya (${formatReadableBytes(storageStats.totalMediaBytes)}) · ${storageStats.activeStoryCount} aktif durum",
+                            text = trEnNow(
+                                "${storageStats.conversationCount} sohbet · ${storageStats.messageCount} mesaj · ${storageStats.mediaItemCount} medya (${formatReadableBytes(storageStats.totalMediaBytes)}) · ${storageStats.activeStoryCount} aktif durum",
+                                "${storageStats.conversationCount} chats · ${storageStats.messageCount} messages · ${storageStats.mediaItemCount} media (${formatReadableBytes(storageStats.totalMediaBytes)}) · ${storageStats.activeStoryCount} active stories"
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.mutedText,
                         )
@@ -951,7 +997,10 @@ fun ProfileAndSettingsScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Text(
-                                            text = "Pay ${idx + 1} (${fullShare.length} kar.): ${fullShare.take(20)}…${fullShare.takeLast(8)}",
+                                            text = trEnNow(
+                                                "Pay ${idx + 1} (${fullShare.length} kar.): ${fullShare.take(20)}…${fullShare.takeLast(8)}",
+                                                "Share ${idx + 1} (${fullShare.length} chars): ${fullShare.take(20)}…${fullShare.takeLast(8)}"
+                                            ),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = ext.mutedText,
                                             modifier = Modifier.weight(1f),
@@ -1204,6 +1253,24 @@ fun ProfileAndSettingsScreen(
             onRegenerate = onCreateInvite,
             onDismiss = { showMyQrCard = false },
         )
+    }
+}
+
+private fun readBoundedProfileStream(stream: InputStream, maxBytes: Int): ByteArray? {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(16_384)
+    var total = 0
+    try {
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    } finally {
+        buf.fill(0)
     }
 }
 

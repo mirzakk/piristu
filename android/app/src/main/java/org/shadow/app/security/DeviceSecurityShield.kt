@@ -1,6 +1,7 @@
 package org.shadow.app.security
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -22,6 +23,7 @@ import android.view.Display
 import android.view.View
 import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -92,10 +94,9 @@ object DeviceSecurityShield {
             .getBoolean(KEY_USB_WIPE_LOCKED, false)
 
     fun setUsbWipeWhenLockedEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_USB_WIPE_LOCKED, enabled)
-            .apply()
+        context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE).edit {
+            putBoolean(KEY_USB_WIPE_LOCKED, enabled)
+        }
     }
 
     fun isStrictTamperEnforcementEnabled(context: Context): Boolean =
@@ -103,10 +104,9 @@ object DeviceSecurityShield {
             .getBoolean(KEY_STRICT_TAMPER, false)
 
     fun setStrictTamperEnforcementEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_STRICT_TAMPER, enabled)
-            .apply()
+        context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE).edit {
+            putBoolean(KEY_STRICT_TAMPER, enabled)
+        }
     }
 
     fun isSnatchLockEnabled(context: Context): Boolean =
@@ -114,18 +114,19 @@ object DeviceSecurityShield {
             .getBoolean(KEY_SNATCH_LOCK, false)
 
     fun setSnatchLockEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_SNATCH_LOCK, enabled)
-            .apply()
+        context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE).edit {
+            putBoolean(KEY_SNATCH_LOCK, enabled)
+        }
         if (enabled) registerSnatchLockSensor(context) else unregisterSnatchLockSensor(context)
     }
 
     fun wipeShieldPrefsOnPanic(context: Context) {
-        context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .commit()
+        runCatching {
+            context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE).edit(commit = true) {
+                clear()
+            }
+        }
+        runCatching { context.deleteSharedPreferences(SHIELD_PREFS) }
     }
 
     private fun isEmulatorBuild(): Boolean =
@@ -297,12 +298,16 @@ object DeviceSecurityShield {
 
     /**
      * Register Android 14/15+ Cellular IMSI-Catcher / Null-Cipher (2G / EEA0 / A5-0) monitor.
-     * Gracefully degrades if READ_PHONE_STATE is not granted or OS < API 34.
+     * Uses `applicationContext` and unregisters any prior callback to prevent Activity/callback leaks.
      */
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
     fun registerCellularDowngradeMonitor(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val appCtx = context.applicationContext
+        unregisterCellularDowngradeMonitor(appCtx)
         runCatching {
-            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+            val tm = appCtx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
             val cb = object : TelephonyCallback(), TelephonyCallback.DisplayInfoListener {
                 override fun onDisplayInfoChanged(telephonyDisplayInfo: android.telephony.TelephonyDisplayInfo) {
                     val netType = telephonyDisplayInfo.networkType
@@ -315,8 +320,18 @@ object DeviceSecurityShield {
                     _cellularDowngradeAlert.value = is2gLegacy
                 }
             }
-            tm.registerTelephonyCallback(context.mainExecutor, cb)
+            tm.registerTelephonyCallback(appCtx.mainExecutor, cb)
             activeTelephonyCallback = cb
+        }
+    }
+
+    fun unregisterCellularDowngradeMonitor(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val cb = activeTelephonyCallback as? TelephonyCallback ?: return
+        activeTelephonyCallback = null
+        runCatching {
+            val tm = context.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            tm?.unregisterTelephonyCallback(cb)
         }
     }
 
@@ -363,9 +378,14 @@ object DeviceSecurityShield {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
                 val isUsbData = action == UsbManager.ACTION_USB_DEVICE_ATTACHED ||
+                    action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED ||
                     (action == "android.hardware.usb.action.USB_STATE" &&
                         intent.getBooleanExtra("connected", false) &&
-                        intent.getBooleanExtra("configured", false))
+                        (intent.getBooleanExtra("configured", false) ||
+                            intent.getBooleanExtra("adb", false) ||
+                            intent.getBooleanExtra("mtp", false) ||
+                            intent.getBooleanExtra("ptp", false) ||
+                            intent.getBooleanExtra("host_connected", false)))
                 if (!isUsbData || ctx == null) return
 
                 val wipeEnabled = isUsbWipeWhenLockedEnabled(ctx)
@@ -384,6 +404,7 @@ object DeviceSecurityShield {
         }
         val filter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
             addAction("android.hardware.usb.action.USB_STATE")
         }
         runCatching {

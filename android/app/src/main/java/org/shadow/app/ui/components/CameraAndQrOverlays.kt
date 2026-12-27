@@ -77,6 +77,7 @@ import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.service.IsolatedCdrService
 import java.util.concurrent.Executors
 import android.graphics.Matrix
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -108,13 +109,21 @@ fun QrCodeScannerOverlay(
     }
 
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
-    val deliveredOnce = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val deliveredOnce = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
+    val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val analysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
     val lastDeliveredUri = remember { AtomicReference<String?>(null) }
     val multipartAssembler = remember { SecureMediaAndNfcManager.QrMultipartAssembler() }
     var multipartStatus by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(Unit) {
-        onDispose { analyzerExecutor.shutdown() }
+        onDispose {
+            disposed.set(true)
+            runCatching { analysisRef.getAndSet(null)?.clearAnalyzer() }
+            runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+            analyzerExecutor.shutdown()
+        }
     }
 
     Box(
@@ -129,47 +138,55 @@ fun QrCodeScannerOverlay(
                     val previewView = PreviewView(ctx)
                     val providerFuture = ProcessCameraProvider.getInstance(ctx)
                     providerFuture.addListener({
+                        if (disposed.get()) return@addListener
                         val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+                        if (disposed.get()) return@addListener
+                        cameraProviderRef.set(provider)
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
                         val analysis = ImageAnalysis.Builder()
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
+                        analysisRef.set(analysis)
                         analysis.setAnalyzer(analyzerExecutor) { proxy: ImageProxy ->
                             try {
                                 val plane = proxy.planes.firstOrNull()
-                                if (plane != null) {
+                                if (plane != null && !disposed.get()) {
                                     val buf = plane.buffer
                                     val bytes = ByteArray(buf.remaining())
-                                    buf.get(bytes)
-                                    val decoded = SecureMediaAndNfcManager.decodeQrFromLumaBytes(
-                                        bytes,
-                                        proxy.width,
-                                        proxy.height,
-                                        plane.rowStride,
-                                    )
-                                    if (!decoded.isNullOrBlank()) {
-                                        if (continuousMode) {
-                                            if (lastDeliveredUri.getAndSet(decoded) != decoded) {
+                                    try {
+                                        buf.get(bytes)
+                                        val decoded = SecureMediaAndNfcManager.decodeQrFromLumaBytes(
+                                            bytes,
+                                            proxy.width,
+                                            proxy.height,
+                                            plane.rowStride,
+                                        )
+                                        if (!decoded.isNullOrBlank()) {
+                                            if (continuousMode) {
+                                                if (lastDeliveredUri.getAndSet(decoded) != decoded) {
+                                                    previewView.post { onQrScanned(decoded) }
+                                                }
+                                            } else if (decoded.startsWith("shadow-qr-part://")) {
+                                                val assembled = multipartAssembler.ingest(decoded)
+                                                val (got, total) = multipartAssembler.progress()
+                                                previewView.post {
+                                                    multipartStatus = if (assembled != null) {
+                                                        trEnNow("Tamamlandı!", "Complete!")
+                                                    } else {
+                                                        trEnNow("PQ-QR taranıyor: $got / $total", "Scanning PQ-QR: $got / $total")
+                                                    }
+                                                }
+                                                if (assembled != null && deliveredOnce.compareAndSet(false, true)) {
+                                                    previewView.post { onQrScanned(assembled) }
+                                                }
+                                            } else if (deliveredOnce.compareAndSet(false, true)) {
                                                 previewView.post { onQrScanned(decoded) }
                                             }
-                                        } else if (decoded.startsWith("shadow-qr-part://")) {
-                                            val assembled = multipartAssembler.ingest(decoded)
-                                            val (got, total) = multipartAssembler.progress()
-                                            previewView.post {
-                                                multipartStatus = if (assembled != null) {
-                                                    trEnNow("Tamamlandı!", "Complete!")
-                                                } else {
-                                                    trEnNow("PQ-QR taranıyor: $got / $total", "Scanning PQ-QR: $got / $total")
-                                                }
-                                            }
-                                            if (assembled != null && deliveredOnce.compareAndSet(false, true)) {
-                                                previewView.post { onQrScanned(assembled) }
-                                            }
-                                        } else if (deliveredOnce.compareAndSet(false, true)) {
-                                            previewView.post { onQrScanned(decoded) }
                                         }
+                                    } finally {
+                                        bytes.fill(0)
                                     }
                                 }
                             } finally {
@@ -261,9 +278,26 @@ fun RamCameraRedactionOverlay(
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
     val imageCapture = remember { ImageCapture.Builder().build() }
     val captureExecutor = remember { Executors.newSingleThreadExecutor() }
+    val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val disposed = remember { AtomicBoolean(false) }
+
+    LaunchedEffect(capturedBitmap != null) {
+        if (capturedBitmap != null) {
+            runCatching { cameraProviderRef.get()?.unbindAll() }
+        }
+    }
 
     DisposableEffect(Unit) {
-        onDispose { captureExecutor.shutdown() }
+        onDispose {
+            disposed.set(true)
+            runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+            captureExecutor.shutdown()
+            val old = capturedBitmap
+            capturedBitmap = null
+            if (old != null) {
+                runCatching { if (!old.isRecycled) old.recycle() }
+            }
+        }
     }
 
     Box(
@@ -272,7 +306,7 @@ fun RamCameraRedactionOverlay(
             .background(Color.Black),
     ) {
         val bmp = capturedBitmap
-        if (bmp == null) {
+        if (bmp == null || bmp.isRecycled) {
             if (hasCameraPermission) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -280,7 +314,10 @@ fun RamCameraRedactionOverlay(
                         val previewView = PreviewView(ctx)
                         val providerFuture = ProcessCameraProvider.getInstance(ctx)
                         providerFuture.addListener({
+                            if (disposed.get() || capturedBitmap != null) return@addListener
                             val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+                            if (disposed.get() || capturedBitmap != null) return@addListener
+                            cameraProviderRef.set(provider)
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
@@ -307,20 +344,38 @@ fun RamCameraRedactionOverlay(
                                         val buf = image.planes.firstOrNull()?.buffer
                                         if (buf != null) {
                                             val jpegBytes = ByteArray(buf.remaining())
-                                            buf.get(jpegBytes)
-                                            val decoded = BitmapFactory.decodeByteArray(
-                                                jpegBytes,
-                                                0,
-                                                jpegBytes.size
-                                            )
+                                            val decoded = try {
+                                                buf.get(jpegBytes)
+                                                BitmapFactory.decodeByteArray(
+                                                    jpegBytes,
+                                                    0,
+                                                    jpegBytes.size
+                                                )
+                                            } finally {
+                                                jpegBytes.fill(0)
+                                            }
                                             if (decoded != null) {
                                                 val rot = image.imageInfo.rotationDegrees
-                                                capturedBitmap = if (rot != 0) {
+                                                val finalBmp = if (rot != 0) {
                                                     val m = Matrix().apply { postRotate(rot.toFloat()) }
-                                                    Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
-                                                        .also { decoded.recycle() }
+                                                    val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
+                                                    if (rotated !== decoded) {
+                                                        decoded.recycle()
+                                                    }
+                                                    rotated
                                                 } else {
                                                     decoded
+                                                }
+                                                ContextCompat.getMainExecutor(context).execute {
+                                                    if (disposed.get()) {
+                                                        runCatching { if (!finalBmp.isRecycled) finalBmp.recycle() }
+                                                    } else {
+                                                        val old = capturedBitmap
+                                                        capturedBitmap = finalBmp
+                                                        if (old != null && old !== finalBmp) {
+                                                            runCatching { if (!old.isRecycled) old.recycle() }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -420,7 +475,13 @@ fun RamCameraRedactionOverlay(
                 ) {
                     OutlinedButton(onClick = {
                         redactionBoxes.clear()
+                        val old = capturedBitmap
                         capturedBitmap = null
+                        if (old != null) {
+                            ContextCompat.getMainExecutor(context).execute {
+                                runCatching { if (!old.isRecycled) old.recycle() }
+                            }
+                        }
                     }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))

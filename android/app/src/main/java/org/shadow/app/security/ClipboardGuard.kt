@@ -20,7 +20,8 @@ object ClipboardGuard {
     private var pendingClear: Runnable? = null
 
     fun copySensitive(context: Context, label: String, secretText: String) {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val appCtx = context.applicationContext
+        val clipboard = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val clip = ClipData.newPlainText(label, secretText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clip.description.extras = PersistableBundle().apply {
@@ -29,10 +30,16 @@ object ClipboardGuard {
         }
         clipboard.setPrimaryClip(clip)
 
-        pendingClear?.let { mainHandler.removeCallbacks(it) }
-        val clearTask = Runnable { clearClipboardInternal(clipboard) }
-        pendingClear = clearTask
-        mainHandler.postDelayed(clearTask, AUTO_WIPE_MS)
+        mainHandler.post {
+            pendingClear?.let { mainHandler.removeCallbacks(it) }
+            val clearTask = Runnable {
+                pendingClear = null
+                val mgr = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@Runnable
+                clearClipboardInternal(mgr)
+            }
+            pendingClear = clearTask
+            mainHandler.postDelayed(clearTask, AUTO_WIPE_MS)
+        }
     }
 
     /** Immediately scrub clipboard (invoked on Vault Lock & Panic Wipe!). */
@@ -47,12 +54,6 @@ object ClipboardGuard {
     }
 
     private fun clearClipboardInternal(clipboard: ClipboardManager) {
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                clipboard.clearPrimaryClip()
-            } else {
-                clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-            }
-        }
+        runCatching { clipboard.clearPrimaryClip() }
     }
 }

@@ -37,9 +37,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,12 +54,15 @@ import org.shadow.app.ui.components.QrCodeScannerOverlay
 @Composable
 fun OmegaDefenseScreen(
     status: UiOmegaDefenseStatus,
+    isGlobalZeroServer: Boolean = false,
     onSelectIsolationRole: (String) -> Unit,
     onToggleTimezoneFlattening: (Boolean) -> Unit = {},
     onToggleFivePlaneAont: (Boolean) -> Unit = {},
     onRefreshStatus: () -> Unit = {},
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var canaryProbeSeq by remember { mutableIntStateOf(1) }
     var fountainFrames by remember { mutableStateOf<List<String>>(emptyList()) }
     var animIndex by remember { mutableIntStateOf(0) }
     var tzFlatteningEnabled by remember { mutableStateOf(false) }
@@ -90,7 +95,12 @@ fun OmegaDefenseScreen(
             title = trEnNow("Air-Gap Optical Fountain-QR Tarayıcı", "Air-Gap Optical Fountain-QR Scanner"),
             continuousMode = true,
             statusSubtitle = scanProgressText,
-            onQrScanned = { uri ->
+            onQrScanned = { rawUri ->
+                val uri = if (rawUri.trim().startsWith("piristu-qr://")) {
+                    "shadow-qr://" + rawUri.trim().removePrefix("piristu-qr://")
+                } else {
+                    rawUri.trim()
+                }
                 if (uri.startsWith("shadow-qr://")) {
                     scope.launch {
                         val resp = withContext(ShadowDispatchers.CryptoIo) {
@@ -126,8 +136,18 @@ fun OmegaDefenseScreen(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
+        val netLabelTr = when {
+            isGlobalZeroServer -> "Sıfır-Sunucu Küresel Ağ (${status.configuredEndpoints.size} uç)"
+            status.isLiveNetwork -> "CANLI PQ-Noise TCP (${status.configuredEndpoints.size} uç)"
+            else -> "Yerel Test Mixnet"
+        }
+        val netLabelEn = when {
+            isGlobalZeroServer -> "Zero-Server Global Fabric (${status.configuredEndpoints.size} relays)"
+            status.isLiveNetwork -> "LIVE PQ-Noise TCP (${status.configuredEndpoints.size} endpoints)"
+            else -> "Local Loopback Mixnet"
+        }
         Text(
-            text = trEnNow("Ağ: ${if (status.isLiveNetwork) "CANLI PQ-Noise TCP (${status.configuredEndpoints.size} uç)" else "Yerel Test Mixnet"} · DPI: ${status.activeDpiMode}", "Network: ${if (status.isLiveNetwork) "LIVE PQ-Noise TCP (${status.configuredEndpoints.size} endpoints)" else "Local Test Mixnet"} · DPI: ${status.activeDpiMode}"),
+            text = trEnNow("Ağ: $netLabelTr · DPI: ${status.activeDpiMode}", "Network: $netLabelEn · DPI: ${status.activeDpiMode}"),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary
         )
@@ -179,8 +199,14 @@ fun OmegaDefenseScreen(
                         onClick = {
                             scope.launch {
                                 val bridges = bridgeLineInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                                val netCacheDir = File(context.cacheDir, "shadow_net").absolutePath
                                 val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                    ShadowCoreBridge.enableGlobalZeroServerNet(globalNetProfile, globalPtMode, bridges)
+                                    ShadowCoreBridge.enableGlobalZeroServerNet(
+                                        profile = globalNetProfile,
+                                        pluggableTransport = globalPtMode,
+                                        bridgeLines = bridges,
+                                        cacheDir = netCacheDir,
+                                    )
                                 }
                                 globalNetStatusText = if (resp.optString("status") == "ok") {
                                     onRefreshStatus()
@@ -195,9 +221,10 @@ fun OmegaDefenseScreen(
                     OutlinedButton(
                         onClick = {
                             scope.launch {
+                                val seq = (canaryProbeSeq++).toLong()
                                 val r = withContext(ShadowDispatchers.CryptoIo) {
                                     if (bridgeLineInput.isNotBlank()) ShadowCoreBridge.importBridgeLine(bridgeLineInput)
-                                    else ShadowCoreBridge.runLiveCanaryProbe()
+                                    else ShadowCoreBridge.runLiveCanaryProbe(seq)
                                 }
                                 globalNetStatusText = if (r.optString("status") == "ok") {
                                     onRefreshStatus()
@@ -320,7 +347,10 @@ fun OmegaDefenseScreen(
                             }
                         }
                         Text(
-                            text = "Kare ${animIndex + 1}/${fountainFrames.size}: ${activeUri.take(44)}...",
+                            text = trEnNow(
+                                "Kare ${animIndex + 1}/${fountainFrames.size}: ${activeUri.take(44)}...",
+                                "Frame ${animIndex + 1}/${fountainFrames.size}: ${activeUri.take(44)}..."
+                            ),
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelSmall
                         )
@@ -374,7 +404,7 @@ fun OmegaDefenseScreen(
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(trEnNow("3. 4-Matematiksel Aile, DC-Net & Canlı Kriptografik Doğrulama", "3. Quad-Assumption KEM, DC-Net & Live Crypto Self-Test"), fontWeight = FontWeight.Bold)
-                Text("Kaskad: ${status.tripleAeadCascade}", style = MaterialTheme.typography.bodySmall)
+                Text(trEnNow("Kaskad: ${status.tripleAeadCascade}", "Cascade: ${status.tripleAeadCascade}"), style = MaterialTheme.typography.bodySmall)
                 status.quadKemFamilies.forEach { fam -> Text("• $fam", style = MaterialTheme.typography.labelSmall) }
                 Text(trEnNow("Kalan Yönlü Shannon OTP: ${status.totalOtpRemainingBytes} Bayt · Donanım Entropisi: ${status.externalEntropyInjections}", "Directional Shannon OTP Left: ${status.totalOtpRemainingBytes} B · HW Entropy: ${status.externalEntropyInjections}"), style = MaterialTheme.typography.bodySmall)
                 Text(trEnNow("DC-Net Tur Sayısı: ${status.dcnetRoundsCompleted} · McEliece Doğrulandı: ${if (status.mcelieceCodeKemReady) "EVET" else "BEKLİYOR"}", "DC-Net Rounds: ${status.dcnetRoundsCompleted} · McEliece Verified: ${if (status.mcelieceCodeKemReady) "YES" else "PENDING"}"), style = MaterialTheme.typography.labelSmall)
@@ -410,7 +440,7 @@ fun OmegaDefenseScreen(
                             }
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("McEliece Testi") }
+                    ) { Text(trEnNow("McEliece Testi", "McEliece Self-Test")) }
                 }
                 liveActionResult?.let {
                     Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
@@ -428,7 +458,13 @@ fun OmegaDefenseScreen(
                 Text(trEnNow("Taşıyıcılar: ${status.stegoCarriers.joinToString(" | ")}", "Carriers: ${status.stegoCarriers.joinToString(" | ")}"), style = MaterialTheme.typography.bodySmall)
                 Text(trEnNow("• 128-bit+ PQ Tek-Sunuculu RLWE-OMR (<96 KiB Sıkıştırılmış PIR): ${if (status.rlweSingleServerPirReady) "HAZIR" else "TALEP ÜZERİNE"}", "• 128-bit+ PQ Single-Server RLWE-OMR (<96 KiB Compressed PIR): ${if (status.rlweSingleServerPirReady) "READY" else "ON DEMAND"}"), style = MaterialTheme.typography.labelSmall)
                 Text(trEnNow("• Doğrulanmış Dizin Epoch: ${status.verifiedDirectoryEpoch} · TUF Sürüm: ${status.verifiedTufVersion}", "• Verified Directory Epoch: ${status.verifiedDirectoryEpoch} · TUF Version: ${status.verifiedTufVersion}"), style = MaterialTheme.typography.labelSmall)
-                Text("• Anti-ENF (Q=40) + Anti-PRNU CMOS + Canary Filigran Temizleyici: ${status.watermarksNeutralizedCount} temizlendi", style = MaterialTheme.typography.labelSmall)
+                Text(
+                    trEnNow(
+                        "• Anti-ENF (27-Harmonik, Q≤28) + Anti-PRNU CMOS + Canary Filigran Temizleyici: ${status.watermarksNeutralizedCount} temizlendi",
+                        "• Anti-ENF (27-Harmonic, Q≤28) + Anti-PRNU CMOS + Canary Watermark Scrubber: ${status.watermarksNeutralizedCount} neutralized"
+                    ),
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
         }
 
@@ -483,7 +519,7 @@ fun OmegaDefenseScreen(
                                 killPillStatusText = if (r.optString("status") == "ok") {
                                     trEnNow("✓ ${keys.size} vasi (k=$k) kriptografik olarak kasa içine kaydedildi!", "✓ ${keys.size} guardians (k=$k) cryptographically stored in vault!")
                                 } else {
-                                    "Hata: ${r.optString("message")}"
+                                    trEnNow("Hata: ${r.optString("message")}", "Error: ${r.optString("message")}")
                                 }
                             }
                         },

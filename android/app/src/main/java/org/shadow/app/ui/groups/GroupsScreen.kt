@@ -29,7 +29,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -50,6 +55,7 @@ fun CreateOrJoinGroupDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var mode by remember { mutableIntStateOf(0) } // 0 = Create, 1 = Join via Invite
     var title by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
@@ -61,9 +67,25 @@ fun CreateOrJoinGroupDialog(
     ) { fileUri ->
         VaultSessionManager.markSystemPickerFinished()
         if (fileUri != null) {
-            runCatching {
-                val txt = context.contentResolver.openInputStream(fileUri)?.bufferedReader()?.use { it.readText() }.orEmpty().trim()
-                if (txt.isNotBlank()) joinLink = txt
+            scope.launch {
+                val txt = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(fileUri)?.use { stream ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(8_192)
+                            var total = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > 1024 * 1024) return@use null
+                                out.write(buf, 0, n)
+                            }
+                            String(out.toByteArray(), Charsets.UTF_8).trim()
+                        }
+                    }.getOrNull()
+                }
+                if (!txt.isNullOrBlank()) joinLink = txt
             }
         }
     }

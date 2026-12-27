@@ -56,7 +56,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -89,6 +94,7 @@ fun ContactsScreen(
     onConsumeAddSheetTrigger: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var searchQuery by remember { mutableStateOf("") }
     var showAddSheet by remember { mutableStateOf(false) }
     var showMyQrCard by remember { mutableStateOf(false) }
@@ -103,9 +109,25 @@ fun ContactsScreen(
     ) { fileUri ->
         VaultSessionManager.markSystemPickerFinished()
         if (fileUri != null) {
-            runCatching {
-                val txt = context.contentResolver.openInputStream(fileUri)?.bufferedReader()?.use { it.readText() }.orEmpty().trim()
-                if (txt.isNotBlank()) incomingUri = txt
+            scope.launch {
+                val txt = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(fileUri)?.use { stream ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(8_192)
+                            var total = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > 1024 * 1024) return@use null
+                                out.write(buf, 0, n)
+                            }
+                            String(out.toByteArray(), Charsets.UTF_8).trim()
+                        }
+                    }.getOrNull()
+                }
+                if (!txt.isNullOrBlank()) incomingUri = txt
             }
         }
     }
@@ -120,12 +142,15 @@ fun ContactsScreen(
     if (showQrScanner) {
         QrCodeScannerOverlay(
             title = trEnNow("Kişi Davet QR Kodunu Tara", "Scan Contact Invite QR Code"),
-            onQrScanned = { scanned ->
+            onQrScanned = { rawScanned ->
                 showQrScanner = false
+                val scanned = rawScanned.trim().let {
+                    if (it.startsWith("piristu://")) "shadow://" + it.removePrefix("piristu://") else it
+                }
                 if (scanned.startsWith("shadow://invite/")) {
-                    onAcceptInvite(scanned.trim(), "", true)
+                    onAcceptInvite(scanned, "", true)
                 } else {
-                    incomingUri = scanned.trim()
+                    incomingUri = scanned
                     showAcceptDialog = true
                 }
             },
@@ -156,7 +181,7 @@ fun ContactsScreen(
                         onCreateInvite()
                         showMyQrCard = true
                     }) {
-                        Icon(Icons.Rounded.QrCode, contentDescription = "QR Kodum")
+                        Icon(Icons.Rounded.QrCode, contentDescription = trEnNow("QR Kodum", "My QR Code"))
                     }
                 },
             )
@@ -193,7 +218,7 @@ fun ContactsScreen(
 
             if (favorites.isNotEmpty()) {
                 Text(
-                    text = "Favoriler",
+                    text = trEnNow("Favoriler", "Favorites"),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = FontWeight.SemiBold,
@@ -334,9 +359,14 @@ fun ContactsScreen(
                     leadingContent = { Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
-                        // Auto-detect invite from clipboard for 1-tap UX
+                        // Auto-detect invite from clipboard for 1-tap UX (accepts both piristu:// and shadow://)
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
+                        val rawClip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
+                        val clip = if (rawClip.startsWith("piristu://")) {
+                            "shadow://" + rawClip.removePrefix("piristu://")
+                        } else {
+                            rawClip
+                        }
                         if (clip.startsWith("shadow://invite/")) {
                             incomingUri = clip
                         }

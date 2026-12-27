@@ -1,7 +1,7 @@
 package org.shadow.app.security
 
 import android.content.Context
-import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -19,11 +19,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dedicated off-main-thread single-lane dispatcher for ALL Rust JNI / Argon2id / Vault I/O calls.
- * Prevents Android UI ANRs while serializing stateful vault mutations cleanly!
+ * Uses an explicit 4 MiB stack (4x Android's 1 MiB default) as defense-in-depth for post-quantum
+ * cryptography and eliminates Android UI ANRs while serializing stateful vault mutations cleanly!
  */
 object ShadowDispatchers {
+    private const val CRYPTO_IO_STACK_BYTES = 4L * 1024L * 1024L
+
     val CryptoIo: CoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "shadow-crypto-io").apply { isDaemon = true }
+        Thread(null, runnable, "shadow-crypto-io", CRYPTO_IO_STACK_BYTES).apply { isDaemon = true }
     }.asCoroutineDispatcher()
 }
 
@@ -120,23 +123,40 @@ object VaultSessionManager {
     fun isSystemPickerActive(): Boolean = systemPickerActive.get()
 
     fun lockAndZeroizeImmediately(context: Context? = null, armBackgroundSpooler: Boolean = false) {
+        val wasUnlocked = unlocked
+        val appCtx = context?.applicationContext
         ShadowHcePairingService.clearPairingUri()
-        if (armBackgroundSpooler && unlocked) {
-            val r = ShadowCoreBridge.armLockedSpooler()
-            lockedSpoolerArmed = (r.optString("status") == "ok")
-        } else {
-            lockedSpoolerArmed = false
-        }
         unlocked = false
         activeVoiceCall = false
-        ShadowCoreBridge.lockAndZeroizeNative()
-        if (context != null) {
-            ClipboardGuard.clearNow(context)
-            if (!lockedSpoolerArmed) {
-                MixnetForegroundService.stop(context)
+        if (!armBackgroundSpooler || !wasUnlocked) {
+            lockedSpoolerArmed = false
+        }
+        if (appCtx != null) {
+            ClipboardGuard.clearNow(appCtx)
+            if (!armBackgroundSpooler || !wasUnlocked) {
+                MixnetForegroundService.stop(appCtx)
             }
         }
         _lockEvents.value = _lockEvents.value + 1
+
+        val nativeLockWork = Runnable {
+            val armed = if (armBackgroundSpooler && wasUnlocked) {
+                val r = ShadowCoreBridge.armLockedSpooler()
+                r.optString("status") == "ok"
+            } else {
+                false
+            }
+            lockedSpoolerArmed = armed
+            ShadowCoreBridge.lockAndZeroizeNative()
+            if (appCtx != null && !armed) {
+                MixnetForegroundService.stop(appCtx)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            panicExecutor.execute(nativeLockWork)
+        } else {
+            nativeLockWork.run()
+        }
     }
 
     /**
@@ -156,10 +176,17 @@ object VaultSessionManager {
         _lockEvents.value = _lockEvents.value + 1
         panicExecutor.execute {
             executePanicWipeSync(appCtx, wasUnlocked)
+            // Re-emit lock event AFTER blob_cache_0.bin, StrongBox keys, and camouflage prefs
+            // are completely shredded so Compose transitions cleanly to fresh Onboarding (`Step 1 / 3`)!
+            _lockEvents.value = _lockEvents.value + 1
         }
     }
 
     fun triggerEmergencyPanicWipe(context: Context? = null) {
+        if (context != null && Looper.myLooper() == Looper.getMainLooper()) {
+            triggerEmergencyPanicWipeAsync(context)
+            return
+        }
         val wasUnlocked = unlocked
         unlocked = false
         activeVoiceCall = false
@@ -169,28 +196,34 @@ object VaultSessionManager {
             ClipboardGuard.clearNow(context)
             executePanicWipeSync(context.applicationContext, wasUnlocked)
         } else if (wasUnlocked) {
-            ShadowCoreBridge.emergencyPanicWipeNative()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                panicExecutor.execute { ShadowCoreBridge.emergencyPanicWipeNative() }
+            } else {
+                ShadowCoreBridge.emergencyPanicWipeNative()
+            }
         }
         _lockEvents.value = _lockEvents.value + 1
     }
 
     private fun shredAndDeleteFile(file: File) {
         if (!file.exists() || !file.isFile) return
-        runCatching {
-            val len = file.length().coerceIn(64L, 4 * 1024 * 1024L).toInt()
-            val rnd = ByteArray(len.coerceAtMost(64 * 1024))
-            val sr = SecureRandom()
-            RandomAccessFile(file, "rws").use { raf ->
-                var rem = len
-                raf.seek(0)
-                while (rem > 0) {
-                    val chunk = rem.coerceAtMost(rnd.size)
-                    sr.nextBytes(rnd)
-                    raf.write(rnd, 0, chunk)
-                    rem -= chunk
+        val rnd = ByteArray(65_536)
+        try {
+            runCatching {
+                var rem = file.length().coerceAtLeast(64L)
+                val sr = SecureRandom()
+                RandomAccessFile(file, "rws").use { raf ->
+                    raf.seek(0)
+                    while (rem > 0L) {
+                        val chunk = rem.coerceAtMost(rnd.size.toLong()).toInt()
+                        sr.nextBytes(rnd)
+                        raf.write(rnd, 0, chunk)
+                        rem -= chunk.toLong()
+                    }
+                    raf.fd.sync()
                 }
-                raf.fd.sync()
             }
+        } finally {
             rnd.fill(0)
         }
         runCatching { file.delete() }
@@ -208,9 +241,19 @@ object VaultSessionManager {
         HardwareKeystore.destroyHardwareKeyAndPepper(context)
         AppCamouflageManager.wipeCamouflagePrefsOnPanic(context)
         DeviceSecurityShield.wipeShieldPrefsOnPanic(context)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            runCatching { context.deleteSharedPreferences("shadow_shield_prefs") }
-            runCatching { context.deleteSharedPreferences("shadow_camouflage_prefs") }
+        runCatching { context.deleteSharedPreferences(AppCamouflageManager.PREFS_NAME) }
+        runCatching { context.deleteSharedPreferences("shadow_shield_prefs") }
+        runCatching { context.deleteSharedPreferences("shadow_camouflage_prefs") }
+        // Forensic sweep of ALL remaining shared_prefs XML files in app data directory!
+        runCatching {
+            val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
+            prefsDir.listFiles()?.forEach { xml ->
+                if (xml.isFile && xml.name.endsWith(".xml")) {
+                    val prefName = xml.name.removeSuffix(".xml")
+                    runCatching { context.deleteSharedPreferences(prefName) }
+                    if (xml.exists()) shredAndDeleteFile(xml)
+                }
+            }
         }
         // Forensic cleanup of ALL residual files in filesDir & cacheDir (including Air-Gap exports & spool!)
         runCatching {
@@ -230,5 +273,9 @@ object VaultSessionManager {
                 }
             }
         }
+        // Re-emit lock event BEFORE disabling any active camouflage alias so foreground Compose
+        // immediately observes deleted container/prefs, then restore default launcher alias LAST!
+        _lockEvents.value = _lockEvents.value + 1
+        AppCamouflageManager.restoreDefaultLauncherAliasOnPanic(context)
     }
 }

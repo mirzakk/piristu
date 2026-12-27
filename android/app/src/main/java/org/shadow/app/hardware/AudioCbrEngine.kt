@@ -20,6 +20,7 @@ import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -48,19 +49,20 @@ object AudioCbrEngine {
     const val SAMPLE_RATE_HZ = 16_000
     const val CBR_FRAME_SAMPLES = 6_400 // 400 ms @ 16 kHz
 
+    @Volatile
     private var recordJob: Job? = null
+    @Volatile
     private var playoutJob: Job? = null
+    @Volatile
     private var groupPttPlayoutJob: Job? = null
+    private val focusLock = Any()
     private var activeFocusRequest: AudioFocusRequest? = null
 
-    fun requestVoiceFocus(context: Context, isCall: Boolean) {
-        runCatching {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+    fun requestVoiceFocus(context: Context, isCall: Boolean): AudioFocusRequest? {
+        return runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
             val attrs = AudioAttributes.Builder()
-                .setUsage(
-                    if (isCall) AudioAttributes.USAGE_VOICE_COMMUNICATION
-                    else AudioAttributes.USAGE_MEDIA
-                )
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             val req = AudioFocusRequest.Builder(
@@ -70,16 +72,37 @@ object AudioCbrEngine {
                 .setAudioAttributes(attrs)
                 .setAcceptsDelayedFocusGain(false)
                 .build()
-            activeFocusRequest = req
+            val prev = synchronized(focusLock) {
+                val p = activeFocusRequest
+                activeFocusRequest = req
+                p
+            }
+            if (prev != null && prev !== req) {
+                runCatching { am.abandonAudioFocusRequest(prev) }
+            }
             am.requestAudioFocus(req)
-        }
+            req
+        }.getOrNull()
     }
 
-    fun abandonVoiceFocus(context: Context) {
+    fun abandonVoiceFocus(context: Context, token: AudioFocusRequest? = null) {
         runCatching {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            activeFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-            activeFocusRequest = null
+            val toAbandon = synchronized(focusLock) {
+                when {
+                    token == null -> {
+                        val cur = activeFocusRequest
+                        activeFocusRequest = null
+                        cur
+                    }
+                    activeFocusRequest === token -> {
+                        activeFocusRequest = null
+                        token
+                    }
+                    else -> token
+                }
+            }
+            toAbandon?.let { am.abandonAudioFocusRequest(it) }
         }
     }
 
@@ -106,8 +129,10 @@ object AudioCbrEngine {
         }
     }
 
-    fun resetAudioRouting(context: Context) {
-        abandonVoiceFocus(context)
+    fun resetAudioRouting(context: Context, token: AudioFocusRequest? = null) {
+        abandonVoiceFocus(context, token)
+        val hasNewerFocus = synchronized(focusLock) { activeFocusRequest != null }
+        if (token != null && hasNewerFocus) return
         runCatching {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -147,7 +172,7 @@ object AudioCbrEngine {
 
             if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
                 runCatching { recorder?.release() }
-                withContext(Dispatchers.Main) { onComplete(ShortArray(0)) }
+                withContext(Dispatchers.Main + NonCancellable) { onComplete(ShortArray(0)) }
                 return@launch
             }
 
@@ -184,7 +209,7 @@ object AudioCbrEngine {
                         c.fill(0)
                     }
                     chunks.clear()
-                    withContext(Dispatchers.Main) { onComplete(out) }
+                    withContext(Dispatchers.Main + NonCancellable) { onComplete(out) }
                 }
             }
         }
@@ -367,8 +392,10 @@ object AudioCbrEngine {
             var sensorMgr: SensorManager? = null
             var proxListener: SensorEventListener? = null
             var earpieceActive = false
+            var focusToken: AudioFocusRequest? = null
             if (context != null) {
-                requestVoiceFocus(context, isCall = false)
+                focusToken = requestVoiceFocus(context, isCall = false)
+                setSpeakerphone(context, enabled = true)
                 runCatching {
                     val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
                     val prox = sm?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
@@ -395,13 +422,18 @@ object AudioCbrEngine {
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
             ).coerceAtLeast(3200)
-            val track = buildSpeechAudioTrack(SAMPLE_RATE_HZ, minBuf, AudioAttributes.USAGE_MEDIA)
+            // Use USAGE_VOICE_COMMUNICATION so Android 12+ earpiece proximity routing is genuinely enforced!
+            val track = buildSpeechAudioTrack(
+                SAMPLE_RATE_HZ,
+                minBuf,
+                AudioAttributes.USAGE_VOICE_COMMUNICATION
+            )
 
             if (track == null || workingCopy.isEmpty()) {
                 workingCopy.fill(0)
                 proxListener?.let { l -> runCatching { sensorMgr?.unregisterListener(l) } }
-                context?.let { resetAudioRouting(it) }
-                withContext(Dispatchers.Main) { onCompleted() }
+                context?.let { resetAudioRouting(it, focusToken) }
+                withContext(Dispatchers.Main + NonCancellable) { onCompleted() }
                 return@launch
             }
             try {
@@ -431,8 +463,8 @@ object AudioCbrEngine {
                 runCatching { track.stop() }
                 runCatching { track.release() }
                 proxListener?.let { l -> runCatching { sensorMgr?.unregisterListener(l) } }
-                context?.let { resetAudioRouting(it) }
-                withContext(Dispatchers.Main) { onCompleted() }
+                context?.let { resetAudioRouting(it, focusToken) }
+                withContext(Dispatchers.Main + NonCancellable) { onCompleted() }
             }
         }
         return { job.cancel() }

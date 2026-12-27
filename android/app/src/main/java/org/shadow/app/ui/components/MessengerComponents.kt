@@ -45,8 +45,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,7 +74,6 @@ import org.shadow.app.ui.theme.LocalShadowColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
 
 private val AvatarGradients = listOf(
     listOf(Color(0xFF0EA5E9), Color(0xFF2563EB)),
@@ -88,6 +91,7 @@ private val AvatarGradients = listOf(
 @Composable
 fun ShadowAvatar(
     name: String,
+    modifier: Modifier = Modifier,
     size: Dp = 48.dp,
     bitmap: Bitmap? = null,
     isSavedMessages: Boolean = false,
@@ -95,10 +99,9 @@ fun ShadowAvatar(
     hasUnviewedStory: Boolean = false,
     isVerified: Boolean = false,
     colorSeed: Int? = null,
-    modifier: Modifier = Modifier,
 ) {
     val ext = LocalShadowColors.current
-    val idx = abs(colorSeed ?: name.hashCode()) % AvatarGradients.size
+    val idx = Math.floorMod(colorSeed ?: name.hashCode(), AvatarGradients.size)
     val gradient = AvatarGradients[idx]
     val initials = remember(name) {
         name.trim()
@@ -222,6 +225,7 @@ fun QrProfileCardDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isReady = payloadUri.isNotBlank() && !payloadUri.endsWith("/hazirlaniyor")
     val frames = remember(payloadUri) {
         SecureMediaAndNfcManager.splitIntoAnimatedQrFrames(payloadUri)
@@ -248,13 +252,19 @@ fun QrProfileCardDialog(
     ) { destUri ->
         VaultSessionManager.markSystemPickerFinished()
         if (destUri != null && isReady) {
-            runCatching {
-                context.contentResolver.openOutputStream(destUri)?.use { out ->
-                    out.write(payloadUri.toByteArray(Charsets.UTF_8))
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(destUri)?.use { out ->
+                            out.write(payloadUri.toByteArray(Charsets.UTF_8))
+                        } != null
+                    }.getOrDefault(false)
                 }
-                actionNote = trEnNow("Davet kartı kaydedildi!", "Invite card saved!")
-            }.onFailure {
-                actionNote = trEnNow("Kaydetme başarısız.", "Failed to save.")
+                actionNote = if (ok) {
+                    trEnNow("Davet kartı kaydedildi!", "Invite card saved!")
+                } else {
+                    trEnNow("Kaydetme başarısız.", "Failed to save.")
+                }
             }
         }
     }
@@ -311,7 +321,10 @@ fun QrProfileCardDialog(
                 }
                 if (isReady && frames.size > 1) {
                     Text(
-                        text = "Animasyonlu PQ-QR · Kare ${frameIdx + 1} / ${frames.size}",
+                        text = trEnNow(
+                            "Animasyonlu PQ-QR · Kare ${frameIdx + 1} / ${frames.size}",
+                            "Animated PQ-QR · Frame ${frameIdx + 1} / ${frames.size}"
+                        ),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.Medium,
@@ -355,6 +368,8 @@ fun QrProfileCardDialog(
                             }
                             runCatching {
                                 context.startActivity(Intent.createChooser(sendIntent, trEnNow("Davet Bağlantısını Paylaş", "Share Invite Link")))
+                            }.onFailure {
+                                VaultSessionManager.markSystemPickerFinished()
                             }
                         },
                         modifier = Modifier.weight(1f),
@@ -404,9 +419,9 @@ fun EmptyStateView(
     icon: ImageVector,
     title: String,
     subtitle: String,
+    modifier: Modifier = Modifier,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier

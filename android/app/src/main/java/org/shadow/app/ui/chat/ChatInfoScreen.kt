@@ -21,20 +21,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -68,6 +68,7 @@ import androidx.compose.ui.Modifier
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.asImageBitmap
@@ -138,13 +139,26 @@ fun ChatInfoScreen(
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
 
+    DisposableEffect(Unit) {
+        onDispose {
+            val old = previewMediaBitmap
+            previewMediaBitmap = null
+            if (old != null) {
+                runCatching { if (!old.isRecycled) old.recycle() }
+            }
+        }
+    }
+
     LaunchedEffect(previewMediaItem) {
-        previewMediaBitmap?.let { runCatching { if (!it.isRecycled) it.recycle() } }
+        val old = previewMediaBitmap
         previewMediaBitmap = null
+        if (old != null) {
+            runCatching { if (!old.isRecycled) old.recycle() }
+        }
         val item = previewMediaItem
         if (item != null && item.kind == "image") {
             previewMediaBitmap = withContext(ShadowDispatchers.CryptoIo) {
-                ShadowCoreBridge.downloadAttachmentBytes(item.manifestJson)?.let { bytes ->
+                ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, item.messageIdHex)?.let { bytes ->
                     // FAIL-CLOSED ISOLATED CDR (FAZ 4): NEVER decode untrusted bytes in Skia directly!
                     val clean = org.shadow.app.service.IsolatedCdrService.sanitizeInIsolatedSandbox(
                         context,
@@ -232,14 +246,14 @@ fun ChatInfoScreen(
                         InfoQuickAction(Icons.Rounded.Call, trEnNow("Sesli Ara", "Voice Call"), onStartVoiceCall)
                     }
                     InfoQuickAction(
-                        icon = if (conversation.muted) Icons.Rounded.VolumeUp else Icons.Rounded.NotificationsOff,
+                        icon = if (conversation.muted) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.NotificationsOff,
                         label = if (conversation.muted) trEnNow("Sesi Aç", "Unmute") else trEnNow("Sessize Al", "Mute"),
                         onClick = onToggleMute,
                     )
                     if (contact != null) {
                         InfoQuickAction(
                             icon = if (contact.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            label = if (contact.favorite) "Favoride" else "Favori",
+                            label = if (contact.favorite) trEnNow("Favoride", "Favorited") else trEnNow("Favori", "Favorite"),
                             onClick = { onToggleFavorite(!contact.favorite) },
                         )
                         InfoQuickAction(
@@ -266,7 +280,7 @@ fun ChatInfoScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(trEnNow("Güvenlik Doğrulama Sorusu Geldi", "Security Verification Question Received"), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Text("Soru: $pendingSmpQuestion", style = MaterialTheme.typography.bodyMedium)
+                        Text("${trEnNow("Soru", "Question")}: $pendingSmpQuestion", style = MaterialTheme.typography.bodyMedium)
                         OutlinedTextField(
                             value = smpReplyInput,
                             onValueChange = { smpReplyInput = it },
@@ -340,7 +354,7 @@ fun ChatInfoScreen(
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     TabRow(selectedTabIndex = galleryTab) {
-                        Tab(selected = galleryTab == 0, onClick = { galleryTab = 0 }, text = { Text("Medya (${imagesOnly.size})") })
+                        Tab(selected = galleryTab == 0, onClick = { galleryTab = 0 }, text = { Text(trEnNow("Medya (${imagesOnly.size})", "Media (${imagesOnly.size})")) })
                         Tab(selected = galleryTab == 1, onClick = { galleryTab = 1 }, text = { Text(trEnNow("Dosyalar (${filesOnly.size})", "Files (${filesOnly.size})")) })
                         Tab(selected = galleryTab == 2, onClick = { galleryTab = 2 }, text = { Text(trEnNow("Yıldızlı (${starredInConv.size})", "Starred (${starredInConv.size})")) })
                     }
@@ -376,7 +390,7 @@ fun ChatInfoScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                        Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                         Text(item.filename, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
                                         Text(formatReadableBytes(item.sizeBytes), fontSize = 12.sp, color = ext.mutedText)
                                     }
@@ -391,7 +405,7 @@ fun ChatInfoScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Icon(Icons.Rounded.Star, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                                        Text(sm.text.ifBlank { sm.filename ?: "Medya" }, maxLines = 1)
+                                        Text(sm.text.ifBlank { sm.filename ?: trEnNow("Medya", "Media") }, maxLines = 1)
                                     }
                                 }
                             }
@@ -440,7 +454,7 @@ fun ChatInfoScreen(
                         HorizontalDivider()
                         groupMeta.members.forEach { member ->
                             val roleLabel = when (member.role) {
-                                "Owner" -> "Kurucu"
+                                "Owner" -> trEnNow("Kurucu", "Owner")
                                 "Admin" -> trEnNow("Yönetici", "Admin")
                                 else -> trEnNow("Üye", "Member")
                             }
@@ -664,7 +678,7 @@ fun ChatInfoScreen(
             text = {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     val bmp = previewMediaBitmap
-                    if (bmp != null) {
+                    if (bmp != null && !bmp.isRecycled) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = item.filename,

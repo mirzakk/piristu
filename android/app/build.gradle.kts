@@ -6,12 +6,12 @@ plugins {
 
 android {
     namespace = "org.shadow.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "org.piristu.app"
         minSdk = 28 // Android 9+ for StrongBox Hardware Keystore
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 3
         versionName = "1.1.0-piristu"
 
@@ -65,6 +65,13 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    lint {
+        abortOnError = true
+        warningsAsErrors = true
+        // Dependencies are audited and pinned for reproducible Zero-GMS builds (bumped via Dependabot).
+        disable += setOf("GradleDependency")
     }
 
     compileOptions {

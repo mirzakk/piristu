@@ -12,11 +12,13 @@ import android.os.IBinder
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import androidx.core.os.BundleCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * REAL OS-Isolated Sandboxed Media CDR Service (`android:isolatedProcess="true"`).
@@ -29,27 +31,55 @@ import java.io.ByteArrayOutputStream
 class IsolatedCdrService : Service() {
     private var workerThread: HandlerThread? = null
     private var serviceMessenger: Messenger? = null
+    @Volatile
+    private var nativeLoaded: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
-        runCatching { System.loadLibrary("shadow_ffi") }
+        nativeLoaded = runCatching {
+            System.loadLibrary("shadow_ffi")
+            true
+        }.getOrDefault(false)
         val ht = HandlerThread("isolated-cdr-worker").apply { start() }
         workerThread = ht
         serviceMessenger = Messenger(object : Handler(ht.looper) {
             override fun handleMessage(msg: Message) {
                 when (msg.what) {
                     MSG_SANITIZE_MEDIA_FD -> {
-                        val inPfd = msg.data.getParcelable<ParcelFileDescriptor>(KEY_INPUT_FD)
-                        val outPfd = msg.data.getParcelable<ParcelFileDescriptor>(KEY_OUTPUT_FD)
+                        msg.data.classLoader = ParcelFileDescriptor::class.java.classLoader
+                        val inPfd = BundleCompat.getParcelable(
+                            msg.data,
+                            KEY_INPUT_FD,
+                            ParcelFileDescriptor::class.java
+                        )
+                        val outPfd = BundleCompat.getParcelable(
+                            msg.data,
+                            KEY_OUTPUT_FD,
+                            ParcelFileDescriptor::class.java
+                        )
                         val filename = msg.data.getString(KEY_FILENAME) ?: "file.png"
-                        val outLen = if (inPfd != null && outPfd != null) {
-                            runCatching {
-                                nativeSanitizeMediaFd(inPfd.detachFd(), outPfd.detachFd(), filename)
-                            }.getOrDefault(-1L)
-                        } else {
-                            runCatching { inPfd?.close() }
-                            runCatching { outPfd?.close() }
-                            -1L
+                        var inDetached = false
+                        var outDetached = false
+                        val outLen = try {
+                            if (nativeLoaded && inPfd != null && outPfd != null) {
+                                val inFd = inPfd.detachFd()
+                                inDetached = true
+                                val outFd = try {
+                                    outPfd.detachFd().also { outDetached = true }
+                                } catch (_: Throwable) {
+                                    // Transfer ownership of already-detached input FD to native close-on-error path!
+                                    runCatching { nativeSanitizeMediaFd(inFd, -1, filename) }
+                                    return@handleMessage
+                                }
+                                runCatching {
+                                    nativeSanitizeMediaFd(inFd, outFd, filename)
+                                }.getOrDefault(-1L)
+                            } else {
+                                -1L
+                            }
+                        } finally {
+                            if (!inDetached) runCatching { inPfd?.close() }
+                            if (!outDetached) runCatching { outPfd?.close() }
                         }
                         val reply = Message.obtain(null, MSG_SANITIZE_FD_RESULT).apply {
                             data = Bundle().apply { putLong(KEY_RESULT_LEN, outLen) }
@@ -78,7 +108,7 @@ class IsolatedCdrService : Service() {
         const val KEY_INPUT_FD = "input_fd"
         const val KEY_OUTPUT_FD = "output_fd"
         const val KEY_RESULT_LEN = "result_len"
-        private const val MAX_CDR_BYTES = 64 * 1024 * 1024
+        const val MAX_CDR_BYTES = 64 * 1024 * 1024
 
         @JvmStatic
         private external fun nativeSanitizeMediaFd(inputFd: Int, outputFd: Int, filename: String): Long
@@ -115,8 +145,8 @@ class IsolatedCdrService : Service() {
                 }
             })
 
-            var writerThread: Thread? = null
-            var readerThread: Thread? = null
+            val writerThreadRef = AtomicReference<Thread?>(null)
+            val readerThreadRef = AtomicReference<Thread?>(null)
             val cleanOutput = ByteArrayOutputStream()
 
             val conn = object : ServiceConnection {
@@ -140,19 +170,19 @@ class IsolatedCdrService : Service() {
                         return
                     }
 
-                    writerThread = Thread({
+                    writerThreadRef.set(Thread({
                         runCatching {
                             ParcelFileDescriptor.AutoCloseOutputStream(inPipe[1]).use { os ->
                                 os.write(rawBytes)
                                 os.flush()
                             }
                         }
-                    }, "cdr-pipe-writer").apply { start() }
+                    }, "cdr-pipe-writer").apply { start() })
 
-                    readerThread = Thread({
-                        runCatching {
+                    readerThreadRef.set(Thread({
+                        val buf = ByteArray(16_384)
+                        try {
                             ParcelFileDescriptor.AutoCloseInputStream(outPipe[0]).use { ins ->
-                                val buf = ByteArray(16_384)
                                 var total = 0
                                 while (total <= MAX_CDR_BYTES) {
                                     val n = ins.read(buf)
@@ -161,11 +191,23 @@ class IsolatedCdrService : Service() {
                                     total += n
                                 }
                             }
+                        } catch (_: Throwable) {
+                            // Interrupted or pipe closed on timeout/cancel.
+                        } finally {
+                            buf.fill(0)
                         }
-                    }, "cdr-pipe-reader").apply { start() }
+                    }, "cdr-pipe-reader").apply { start() })
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
+                    if (!resultLenDeferred.isCompleted) resultLenDeferred.complete(-1L)
+                }
+
+                override fun onBindingDied(name: ComponentName?) {
+                    if (!resultLenDeferred.isCompleted) resultLenDeferred.complete(-1L)
+                }
+
+                override fun onNullBinding(name: ComponentName?) {
                     if (!resultLenDeferred.isCompleted) resultLenDeferred.complete(-1L)
                 }
             }
@@ -189,14 +231,29 @@ class IsolatedCdrService : Service() {
 
             try {
                 val expectedLen = withTimeoutOrNull(timeoutMs) { resultLenDeferred.await() } ?: -1L
-                runCatching { writerThread?.join(2_000L) }
-                runCatching { readerThread?.join(5_000L) }
-                if (expectedLen > 0L && cleanOutput.size().toLong() == expectedLen) {
+                if (expectedLen <= 0L) {
+                    runCatching { inPipe[1].close() }
+                    runCatching { outPipe[0].close() }
+                    writerThreadRef.get()?.interrupt()
+                    readerThreadRef.get()?.interrupt()
+                }
+                val wt = writerThreadRef.get()
+                val rt = readerThreadRef.get()
+                runCatching { wt?.join(if (expectedLen > 0L) 2_000L else 500L) }
+                runCatching { rt?.join(if (expectedLen > 0L) 5_000L else 500L) }
+                val readerDone = rt == null || !rt.isAlive
+                if (expectedLen > 0L && readerDone && cleanOutput.size().toLong() == expectedLen) {
                     cleanOutput.toByteArray()
                 } else {
                     null
                 }
             } finally {
+                runCatching { inPipe[0].close() }
+                runCatching { inPipe[1].close() }
+                runCatching { outPipe[0].close() }
+                runCatching { outPipe[1].close() }
+                writerThreadRef.get()?.interrupt()
+                readerThreadRef.get()?.interrupt()
                 runCatching { context.unbindService(conn) }
                 replyThread.quitSafely()
             }

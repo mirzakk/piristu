@@ -29,18 +29,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallMade
+import androidx.compose.material.icons.automirrored.rounded.CallMissed
+import androidx.compose.material.icons.automirrored.rounded.CallReceived
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
-import androidx.compose.material.icons.rounded.CallMade
-import androidx.compose.material.icons.rounded.CallMissed
-import androidx.compose.material.icons.rounded.CallReceived
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.RecordVoiceOver
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -182,9 +182,9 @@ fun CallsHistoryScreen(
                         val peerName = contactsById[log.contactIdHex]?.displayName ?: trEnNow("Bilinmeyen Kişi", "Unknown Contact")
                         val isMissed = log.status == "Missed" || log.status == "Rejected"
                         val dirIcon = when {
-                            isMissed -> Icons.Rounded.CallMissed
-                            log.outgoing -> Icons.Rounded.CallMade
-                            else -> Icons.Rounded.CallReceived
+                            isMissed -> Icons.AutoMirrored.Rounded.CallMissed
+                            log.outgoing -> Icons.AutoMirrored.Rounded.CallMade
+                            else -> Icons.AutoMirrored.Rounded.CallReceived
                         }
                         val dirTint = if (isMissed) ext.dangerRed else ext.verifiedGreen
 
@@ -271,7 +271,7 @@ fun CallsHistoryScreen(
                                         showNewCallPicker = false
                                         onStartCall(contact.idHex, true)
                                     }) {
-                                        Icon(Icons.Rounded.RecordVoiceOver, contentDescription = "Telsiz ara")
+                                        Icon(Icons.Rounded.RecordVoiceOver, contentDescription = trEnNow("Telsiz ara", "Walkie-talkie call"))
                                     }
                                     IconButton(onClick = {
                                         showNewCallPicker = false
@@ -423,7 +423,7 @@ fun MixnetVoiceCallScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     CallCircleControl(
-                        icon = Icons.Rounded.VolumeUp,
+                        icon = Icons.AutoMirrored.Rounded.VolumeUp,
                         label = trEnNow("Hoparlör", "Speaker"),
                         active = activeCall.speakerOn,
                         onClick = onToggleSpeaker,
@@ -582,9 +582,9 @@ fun IncomingCallOverlay(
                             .clickable(interactionSource = rejSrc, indication = null, onClick = onReject),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.CallEnd, contentDescription = "Reddet", tint = Color.White, modifier = Modifier.size(34.dp))
+                        Icon(Icons.Rounded.CallEnd, contentDescription = trEnNow("Reddet", "Decline"), tint = Color.White, modifier = Modifier.size(34.dp))
                     }
-                    Text("Reddet", color = Color.White, fontSize = 13.sp)
+                    Text(trEnNow("Reddet", "Decline"), color = Color.White, fontSize = 13.sp)
                 }
 
                 val accSrc = remember { MutableInteractionSource() }
@@ -598,9 +598,9 @@ fun IncomingCallOverlay(
                             .clickable(interactionSource = accSrc, indication = null, onClick = onAccept),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.Call, contentDescription = "Kabul Et", tint = Color.White, modifier = Modifier.size(34.dp))
+                        Icon(Icons.Rounded.Call, contentDescription = trEnNow("Kabul Et", "Accept"), tint = Color.White, modifier = Modifier.size(34.dp))
                     }
-                    Text("Kabul Et", color = Color.White, fontSize = 13.sp)
+                    Text(trEnNow("Kabul Et", "Accept"), color = Color.White, fontSize = 13.sp)
                 }
             }
         }

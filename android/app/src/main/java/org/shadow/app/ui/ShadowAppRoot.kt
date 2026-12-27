@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -42,6 +43,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,6 +106,7 @@ import org.shadow.app.ui.theme.ShadowAppTheme
 import org.shadow.app.ui.theme.ShadowThemeMode
 import org.shadow.app.ui.vault.OnboardingWizardScreen
 import org.shadow.app.ui.vault.VaultLockScreen
+import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
 
@@ -150,14 +153,17 @@ fun ShadowAppRoot(
     val containerFile = remember { File(vaultDir, "blob_cache_0.bin") }
 
     var isVaultInitialized by remember { mutableStateOf(containerFile.exists()) }
+    var unlocked by remember { mutableStateOf(VaultSessionManager.isUnlocked()) }
     var camouflagePassed by remember {
-        mutableStateOf(AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW)
+        mutableStateOf(
+            VaultSessionManager.isUnlocked() ||
+                AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW
+        )
     }
-    var unlocked by remember { mutableStateOf(false) }
     var authBusy by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var openConv by remember { mutableStateOf<UiConversation?>(null) }
     var jumpToMsgIdHex by remember { mutableStateOf<String?>(null) }
     var loadedMsgLimit by remember { mutableIntStateOf(50) }
@@ -223,6 +229,7 @@ fun ShadowAppRoot(
     LaunchedEffect(lockEventCounter) {
         if (lockEventCounter > 0) {
             unlocked = false
+            selectedTab = 0
             activeCall = null
             activeCallPttTx = false
             incomingCall = null
@@ -386,8 +393,12 @@ fun ShadowAppRoot(
         while (unlocked) {
             delay(2500L)
             val timeout = selfProfile.autoLockTimeoutSecs
-            if (timeout > 0L && activeCall == null && VaultSessionManager.idleDurationSecs() >= timeout) {
-                VaultSessionManager.lockAndZeroizeImmediately()
+            if (timeout > 0L &&
+                activeCall == null &&
+                !VaultSessionManager.isSystemPickerActive() &&
+                VaultSessionManager.idleDurationSecs() >= timeout
+            ) {
+                VaultSessionManager.lockAndZeroizeImmediately(context)
                 break
             }
             val pollData = withContext(ShadowDispatchers.CryptoIo) {
@@ -527,7 +538,9 @@ fun ShadowAppRoot(
     val themeMode = ShadowThemeMode.fromWire(selfProfile.themeMode)
     val accentPalette = ShadowAccentPalette.fromWire(selfProfile.accentPalette)
 
-    CurrentShadowLang = selfProfile.languageCode
+    SideEffect {
+        CurrentShadowLang = selfProfile.languageCode
+    }
     CompositionLocalProvider(LocalShadowLang provides selfProfile.languageCode) {
     ShadowAppTheme(
         mode = themeMode,
@@ -565,35 +578,49 @@ fun ShadowAppRoot(
                         authError = null
                         scope.launch {
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
-                                val initResp = ShadowCoreBridge.initializeVault3SlotsChars(
-                                    vaultDir = vaultDir,
-                                    realPin = realPin,
-                                    duressPin = duressPin,
-                                    hiddenPin = hiddenPin,
-                                    panicPin = panicPin,
-                                    hardwarePepper = hwPepper,
-                                    fastKdfDev = false,
-                                )
-                                if (initResp.optString("status") == "ok") {
-                                    if (!profileDraft.restoreShdwB64.isNullOrBlank() &&
-                                        !profileDraft.restoreShdwPassphrase.isNullOrBlank()
-                                    ) {
-                                        ShadowCoreBridge.importBackupShdw(
-                                            profileDraft.restoreShdwB64,
-                                            profileDraft.restoreShdwPassphrase,
-                                        )
-                                    } else {
-                                        ShadowCoreBridge.updateSelfProfile(
-                                            displayName = profileDraft.displayName,
-                                            bio = profileDraft.bio,
-                                            avatarBytes = profileDraft.avatarBytes,
-                                            avatarFilename = profileDraft.avatarFilename,
-                                            avatarColorSeed = profileDraft.avatarColorSeed,
-                                        )
+                                runCatching {
+                                    val deviceLang = defaultDeviceLang()
+                                    ShadowCoreBridge.setLanguageCode(deviceLang)
+                                    val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
+                                    val initResp = ShadowCoreBridge.initializeVault3SlotsChars(
+                                        vaultDir = vaultDir,
+                                        realPin = realPin,
+                                        duressPin = duressPin,
+                                        hiddenPin = hiddenPin,
+                                        panicPin = panicPin,
+                                        hardwarePepper = hwPepper,
+                                        fastKdfDev = false,
+                                    )
+                                    if (initResp.optString("status") == "ok") {
+                                        if (!profileDraft.restoreShdwB64.isNullOrBlank() &&
+                                            !profileDraft.restoreShdwPassphrase.isNullOrBlank()
+                                        ) {
+                                            ShadowCoreBridge.importBackupShdw(
+                                                profileDraft.restoreShdwB64,
+                                                profileDraft.restoreShdwPassphrase,
+                                            )
+                                        } else {
+                                            ShadowCoreBridge.updateSelfProfile(
+                                                displayName = profileDraft.displayName,
+                                                bio = profileDraft.bio,
+                                                avatarBytes = profileDraft.avatarBytes,
+                                                avatarFilename = profileDraft.avatarFilename,
+                                                avatarColorSeed = profileDraft.avatarColorSeed,
+                                                languageCode = deviceLang,
+                                            )
+                                        }
                                     }
+                                    initResp
+                                }.getOrElse { ex ->
+                                    realPin.fill('\u0000')
+                                    duressPin?.fill('\u0000')
+                                    hiddenPin?.fill('\u0000')
+                                    panicPin?.fill('\u0000')
+                                    JSONObject()
+                                        .put("status", "error")
+                                        .put("code", "KEYSTORE_ERROR")
+                                        .put("message", ex.message ?: "Keystore error")
                                 }
-                                initResp
                             }
                             authBusy = false
                             if (resp.optString("status") == "ok") {
@@ -601,6 +628,11 @@ fun ShadowAppRoot(
                                 isVaultInitialized = true
                                 unlocked = true
                                 launchCryptoRefresh()
+                            } else if (resp.optString("code") == "KEYSTORE_ERROR") {
+                                authError = trEnNow(
+                                    "Donanım anahtar deposu hatası: ${resp.optString("message")}",
+                                    "Hardware keystore error: ${resp.optString("message")}"
+                                )
                             } else {
                                 authError = resp.optString("message", trEnNow("Kurulum tamamlanamadı.", "Setup could not be completed."))
                             }
@@ -622,13 +654,21 @@ fun ShadowAppRoot(
                         authError = null
                         scope.launch {
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
-                                ShadowCoreBridge.unlockVaultChars(
-                                    vaultDir = vaultDir,
-                                    pin = pinChars,
-                                    hardwarePepper = hwPepper,
-                                    fastKdfDev = false,
-                                )
+                                runCatching {
+                                    val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
+                                    ShadowCoreBridge.unlockVaultChars(
+                                        vaultDir = vaultDir,
+                                        pin = pinChars,
+                                        hardwarePepper = hwPepper,
+                                        fastKdfDev = false,
+                                    )
+                                }.getOrElse { ex ->
+                                    pinChars.fill('\u0000')
+                                    JSONObject()
+                                        .put("status", "error")
+                                        .put("code", "KEYSTORE_ERROR")
+                                        .put("message", ex.message ?: "Keystore error")
+                                }
                             }
                             authBusy = false
                             when {
@@ -638,9 +678,15 @@ fun ShadowAppRoot(
                                     launchCryptoRefresh()
                                 }
                                 resp.optString("code") == "VAULT_PANIC_WIPED" -> {
-                                    VaultSessionManager.triggerEmergencyPanicWipe(context)
+                                    VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
                                     isVaultInitialized = false
                                     unlocked = false
+                                }
+                                resp.optString("code") == "KEYSTORE_ERROR" -> {
+                                    authError = trEnNow(
+                                        "Donanım anahtar deposu hatası: ${resp.optString("message")}",
+                                        "Hardware keystore error: ${resp.optString("message")}"
+                                    )
                                 }
                                 else -> {
                                     authError = trEnNow("PIN kodu hatalı. Lütfen tekrar deneyin.", "Incorrect PIN or passphrase. Please try again.")
@@ -764,16 +810,17 @@ fun ShadowAppRoot(
                                 onNetworkConfigChanged = { launchCryptoRefresh() },
                                 onLockVaultNow = {
                                     expertOverlay = ExpertOverlay.None
-                                    VaultSessionManager.lockAndZeroizeImmediately()
+                                    VaultSessionManager.lockAndZeroizeImmediately(context)
                                 },
                                 onPanicWipeNow = {
                                     expertOverlay = ExpertOverlay.None
-                                    VaultSessionManager.triggerEmergencyPanicWipe(context)
+                                    VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
                                 },
                             )
                         } else {
                             OmegaDefenseScreen(
                                 status = omegaStatus,
+                                isGlobalZeroServer = selfProfile.globalZeroServerEnabled,
                                 onSelectIsolationRole = { role ->
                                     launchCryptoRefresh { ShadowCoreBridge.setAirGapRole(role) }
                                 },
@@ -1038,7 +1085,10 @@ fun ShadowAppRoot(
                     onSendSharedContact = { name, uri ->
                         launchCryptoRefresh { ShadowCoreBridge.sendSharedContact(currentConv.idHex, name, uri) }
                     },
-                    onAcceptInviteFromBubble = { uri, isGroup ->
+                    onAcceptInviteFromBubble = { rawUri, isGroup ->
+                        val uri = rawUri.trim().let {
+                            if (it.startsWith("piristu://")) "shadow://" + it.removePrefix("piristu://") else it
+                        }
                         launchCryptoRefresh {
                             if (isGroup) ShadowCoreBridge.joinGroupViaLink(uri)
                             else if (uri.startsWith("shadow://invite/")) {
@@ -1154,8 +1204,17 @@ fun ShadowAppRoot(
                                         if (rep.rootOrTamperDetected) {
                                             append(trEn("Root/sistem müdahalesi algılandı. ", "Root/system tamper detected. "))
                                         }
+                                        if (rep.selinuxPermissive) {
+                                            append(trEn("SELinux permissive/devre dışı. ", "SELinux permissive/disabled. "))
+                                        }
                                         if (rep.debuggerOrFridaDetected) {
                                             append(trEn("Debugger/Frida aktif. ", "Debugger/Frida active. "))
+                                        }
+                                        if (rep.tracerPidAttached) {
+                                            append(trEn("Süreç izleyici (TracerPid) bağlı. ", "Process tracer (TracerPid) attached. "))
+                                        }
+                                        if (rep.cellularDowngradeSuspected) {
+                                            append(trEn("2G/GSM baz istasyonu düşürme şüphesi. ", "2G/GSM cellular downgrade suspected. "))
                                         }
                                         if (rep.suspiciousAccessibilityServices.isNotEmpty()) {
                                             append("${trEn("Erişilebilirlik", "Accessibility")}: ${rep.suspiciousAccessibilityServices.joinToString(", ")}. ")
@@ -1379,9 +1438,9 @@ fun ShadowAppRoot(
                                     }
                                 },
                                 onUpdateLanguage = { lang ->
+                                    CurrentShadowLang = lang
                                     launchCryptoRefresh {
-                                        CurrentShadowLang = lang
-                                ShadowCoreBridge.updateSelfProfile(languageCode = lang)
+                                        ShadowCoreBridge.updateSelfProfile(languageCode = lang)
                                     }
                                 },
                                 onCreateInvite = {
@@ -1423,7 +1482,7 @@ fun ShadowAppRoot(
                                 onOpenExpertOmegaShield = { expertOverlay = ExpertOverlay.OmegaShield },
                                 onLockAppNow = { VaultSessionManager.lockAndZeroizeImmediately(context) },
                                 onEmergencyResetConfirmed = {
-                                    VaultSessionManager.triggerEmergencyPanicWipe(context)
+                                    VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
                                 },
                             )
                         }

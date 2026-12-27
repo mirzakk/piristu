@@ -37,8 +37,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import org.json.JSONObject
 import org.shadow.app.bridge.LiveBoxEndpointConfig
 import org.shadow.app.bridge.LiveMixNodeEndpointConfig
@@ -103,49 +105,67 @@ fun ParanoiaSettingsScreen(
     ) { uri ->
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
-            runCatching {
-                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-                val json = JSONObject(raw)
-                val bLines = json.optString("box_lines").ifBlank {
-                    val arr = json.optJSONArray("boxes")
-                    buildList {
-                        if (arr != null) {
-                            for (i in 0 until arr.length()) {
-                                val o = arr.optJSONObject(i) ?: continue
-                                add("${o.optString("addr")}|${o.optString("pub")}|${o.optInt("pow_bits", 4)}")
+            scope.launch {
+                val parsed = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(8_192)
+                            var total = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > 1024 * 1024) throw IllegalArgumentException("Manifest exceeds 1 MiB limit")
+                                out.write(buf, 0, n)
                             }
-                        }
-                    }.joinToString("\n")
+                            out.toByteArray()
+                        } ?: ByteArray(0)
+                        JSONObject(String(bytes, Charsets.UTF_8))
+                    }
                 }
-                val mLines = json.optString("mixnode_lines").ifBlank {
-                    val arr = json.optJSONArray("mixnodes")
-                    buildList {
-                        if (arr != null) {
-                            for (i in 0 until arr.length()) {
-                                val o = arr.optJSONObject(i) ?: continue
-                                add("${o.optString("id")}|${o.optString("addr")}|${o.optString("pub")}|${o.optInt("asn", 64512)}|${o.optString("org")}|${o.optString("iso")}")
+                parsed.onSuccess { json ->
+                    val bLines = json.optString("box_lines").ifBlank {
+                        val arr = json.optJSONArray("boxes")
+                        buildList {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    add("${o.optString("addr")}|${o.optString("pub")}|${o.optInt("pow_bits", 4)}")
+                                }
                             }
-                        }
-                    }.joinToString("\n")
+                        }.joinToString("\n")
+                    }
+                    val mLines = json.optString("mixnode_lines").ifBlank {
+                        val arr = json.optJSONArray("mixnodes")
+                        buildList {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    add("${o.optString("id")}|${o.optString("addr")}|${o.optString("pub")}|${o.optInt("asn", 64512)}|${o.optString("org")}|${o.optString("iso")}")
+                                }
+                            }
+                        }.joinToString("\n")
+                    }
+                    val delObj = json.optJSONObject("delegate")
+                    if (bLines.isNotBlank()) boxLines = bLines
+                    if (mLines.isNotBlank()) mixnodeLines = mLines
+                    if (delObj != null) {
+                        delegateAddr = delObj.optString("addr", delegateAddr)
+                        delegatePubB64 = delObj.optString("pub", delegatePubB64)
+                    }
+                    if (json.has("pow_bits")) defaultPowBits = json.optInt("pow_bits", 4).toString()
+                    if (json.has("dpi_mode")) selectedDpi = json.optString("dpi_mode", selectedDpi)
+                    liveNetIsError = false
+                    liveNetStatus = trEnLang(
+                        lang,
+                        trEnNow("Küme manifesti yüklendi — Canlı Ağa Bağlan'a dokunun.", "Cluster manifest loaded — tap Connect Live Network."),
+                        "Cluster manifest loaded — tap Connect Live Network."
+                    )
+                }.onFailure { ex ->
+                    liveNetIsError = true
+                    liveNetStatus = ex.message ?: "Manifest parse error"
                 }
-                val delObj = json.optJSONObject("delegate")
-                if (bLines.isNotBlank()) boxLines = bLines
-                if (mLines.isNotBlank()) mixnodeLines = mLines
-                if (delObj != null) {
-                    delegateAddr = delObj.optString("addr", delegateAddr)
-                    delegatePubB64 = delObj.optString("pub", delegatePubB64)
-                }
-                if (json.has("pow_bits")) defaultPowBits = json.optInt("pow_bits", 4).toString()
-                if (json.has("dpi_mode")) selectedDpi = json.optString("dpi_mode", selectedDpi)
-                liveNetIsError = false
-                liveNetStatus = trEnLang(
-                    lang,
-                    trEnNow("Küme manifesti yüklendi — Canlı Ağa Bağlan'a dokunun.", "Cluster manifest loaded — tap Connect Live Network."),
-                    "Cluster manifest loaded — tap Connect Live Network."
-                )
-            }.onFailure { ex ->
-                liveNetIsError = true
-                liveNetStatus = ex.message ?: "Manifest parse error"
             }
         }
     }
@@ -456,10 +476,20 @@ fun ParanoiaSettingsScreen(
                                 }
                                 val b64 = resp.optJSONObject("data")?.optString("backup_b64").orEmpty()
                                 if (resp.optString("status") == "ok" && b64.isNotBlank()) {
-                                    val outFile = File(context.filesDir, "shadow_airgap_export.shdw.b64")
-                                    outFile.writeText(b64)
-                                    backupIsError = false
-                                    backupStatus = trEnLang(lang, "Yedek kaydedildi (${b64.length} B).", "Backup saved (${b64.length} B).")
+                                    val saved = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val outFile = File(context.filesDir, "shadow_airgap_export.shdw.b64")
+                                            outFile.writeText(b64)
+                                            true
+                                        }.getOrDefault(false)
+                                    }
+                                    if (saved) {
+                                        backupIsError = false
+                                        backupStatus = trEnLang(lang, "Yedek kaydedildi (${b64.length} B).", "Backup saved (${b64.length} B).")
+                                    } else {
+                                        backupIsError = true
+                                        backupStatus = trEnLang(lang, "Yedek dosyası yazılamadı.", "Could not write backup file.")
+                                    }
                                 } else {
                                     backupIsError = true
                                     backupStatus = resp.optString("message", "Export error")
@@ -475,13 +505,17 @@ fun ParanoiaSettingsScreen(
                             val pass = backupPassphrase
                             backupPassphrase = ""
                             scope.launch {
-                                val inFile = File(context.filesDir, "shadow_airgap_export.shdw.b64")
-                                if (!inFile.exists()) {
+                                val content = withContext(Dispatchers.IO) {
+                                    val inFile = File(context.filesDir, "shadow_airgap_export.shdw.b64")
+                                    if (!inFile.exists() || inFile.length() > 64L * 1024L * 1024L) null
+                                    else runCatching { inFile.readText() }.getOrNull()
+                                }
+                                if (content == null) {
                                     backupIsError = true
-                                    backupStatus = trEnLang(lang, "Yedek dosyası bulunamadı.", "Backup file not found.")
+                                    backupStatus = trEnLang(lang, "Yedek dosyası bulunamadı veya çok büyük.", "Backup file not found or too large.")
                                 } else {
                                     val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                        ShadowCoreBridge.importBackupShdw(inFile.readText(), pass)
+                                        ShadowCoreBridge.importBackupShdw(content, pass)
                                     }
                                     if (resp.optString("status") == "ok") {
                                         backupIsError = false

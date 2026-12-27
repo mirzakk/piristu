@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Network strictly routed through Rust shadow-core 5-hop mixnet + PQ-Noise + anti-DPI wrapper -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -25,7 +26,10 @@
     <!-- In-person zero-MITM NFC key & mutual OTP pairing -->
     <uses-permission android:name="android.permission.NFC" />
     <!-- Emergency blackout DTN mesh (BLE / Wi-Fi Direct, neverForLocation enforced) -->
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
@@ -47,6 +51,7 @@
         android:usesCleartextTraffic="false"
         android:memtagMode="sync"
         android:allowNativeHeapPointerTagging="true"
+        tools:targetApi="s"
         android:icon="@mipmap/ic_launcher_piristu"
         android:label="@string/app_name"
         android:theme="@style/Theme.Shadow"

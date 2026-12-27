@@ -27,13 +27,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -51,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,8 +71,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.bridge.UiSelfProfile
 import org.shadow.app.bridge.UiStoryItem
@@ -120,14 +124,32 @@ fun StoriesScreen(
     }
     val decodedStoryBitmaps = remember { mutableStateMapOf<String, Bitmap>() }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            val bmps = decodedStoryBitmaps.values.toList()
+            decodedStoryBitmaps.clear()
+            bmps.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
+        }
+    }
+
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
             scope.launch {
-                val raw = withContext(ShadowDispatchers.CryptoIo) {
-                    runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use {
+                            readBoundedStoryStream(it, 16 * 1024 * 1024)
+                        }
+                    }.getOrNull()
                 }
-                if (raw != null && raw.isNotEmpty()) {
+                if (raw == null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        trEnNow("Görsel çok büyük (maks. 16 MB)", "Image is too large (max 16 MB)"),
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                } else if (raw.isNotEmpty()) {
                     val clean = IsolatedCdrService.sanitizeInIsolatedSandbox(context, raw, "story.png")
                     raw.fill(0)
                     if (clean != null && clean.isNotEmpty()) {
@@ -143,10 +165,9 @@ fun StoriesScreen(
 
     LaunchedEffect(viewerList, viewerIdx) {
         val current = viewerList.getOrNull(viewerIdx)
-        val manifest = current?.mediaManifestJson
-        if (current != null && !manifest.isNullOrBlank() && !decodedStoryBitmaps.containsKey(current.storyIdHex)) {
+        if (current != null && current.hasMedia && !decodedStoryBitmaps.containsKey(current.storyIdHex)) {
             val bmp = withContext(ShadowDispatchers.CryptoIo) {
-                val bytes = ShadowCoreBridge.downloadAttachmentBytes(manifest)
+                val bytes = ShadowCoreBridge.fetchStoryMediaOnDemand(current.storyIdHex)
                 val safeBytes = if (bytes != null) {
                     val clean = IsolatedCdrService.sanitizeInIsolatedSandbox(context, bytes, "story.png")
                     bytes.fill(0)
@@ -267,7 +288,7 @@ fun StoriesScreen(
                     ) {
                         if (current.hasMedia) {
                             val bmp = decodedStoryBitmaps[current.storyIdHex]
-                            if (bmp != null) {
+                            if (bmp != null && !bmp.isRecycled) {
                                 Image(
                                     bitmap = bmp.asImageBitmap(),
                                     contentDescription = trEnNow("Durum Fotoğrafı", "Status Photo"),
@@ -316,7 +337,7 @@ fun StoriesScreen(
                                     shape = CircleShape,
                                     color = Color.Black.copy(alpha = 0.28f),
                                     modifier = Modifier.clickable {
-                                        onReplyToStoryAuthor(current.authorContactIdHex, "$emoji (Duruma tepki)")
+                                        onReplyToStoryAuthor(current.authorContactIdHex, "$emoji ${trEnNow("(Duruma tepki)", "(Reacted to status)")}")
                                         viewerList = emptyList()
                                     },
                                 ) {
@@ -346,13 +367,13 @@ fun StoriesScreen(
                                     }
                                 },
                             ) {
-                                Icon(Icons.Rounded.Send, contentDescription = trEnNow("Yanıtla", "Reply"), tint = Color.White)
+                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = trEnNow("Yanıtla", "Reply"), tint = Color.White)
                             }
                         }
                     }
                 } else {
                     Text(
-                        text = "24 saat sonra otomatik olarak silinir",
+                        text = trEnNow("24 saat sonra otomatik olarak silinir", "Automatically disappears after 24 hours"),
                         color = Color.White.copy(alpha = 0.75f),
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center,
@@ -383,7 +404,7 @@ fun StoriesScreen(
                     },
                     containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 ) {
-                    Icon(Icons.Rounded.Edit, contentDescription = "Metin durumu")
+                    Icon(Icons.Rounded.Edit, contentDescription = trEnNow("Metin durumu", "Text status"))
                 }
                 FloatingActionButton(
                     onClick = {
@@ -571,6 +592,24 @@ fun StoriesScreen(
                 TextButton(onClick = { showComposer = false }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
+    }
+}
+
+private fun readBoundedStoryStream(stream: InputStream, maxBytes: Int): ByteArray? {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(16_384)
+    var total = 0
+    try {
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    } finally {
+        buf.fill(0)
     }
 }
 

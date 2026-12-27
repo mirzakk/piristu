@@ -1,10 +1,8 @@
 package org.shadow.app
 
 import android.app.Activity
-import android.app.PendingIntent
 import android.content.ComponentCallbacks2
 import android.content.Intent
-import android.content.IntentFilter
 import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
@@ -106,9 +104,12 @@ class MainActivity : ComponentActivity() {
                 runCatching { registerScreenCaptureCallback(mainExecutor, cb) }
             }
         }
-        if (Build.VERSION.SDK_INT >= 35) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             screenRecordingConsumer?.let { consumer ->
-                runCatching { windowManager.addScreenRecordingCallback(mainExecutor, consumer) }
+                runCatching {
+                    val initialState = windowManager.addScreenRecordingCallback(mainExecutor, consumer)
+                    consumer.accept(initialState)
+                }
             }
         }
     }
@@ -121,28 +122,14 @@ class MainActivity : ComponentActivity() {
         runCatching {
             val adapter = nfcAdapter ?: return@runCatching
             if (adapter.isEnabled) {
+                // Single unified ReaderMode handles both ISO-DEP (HCE) and NDEF tags (piristu/shadow URIs)
+                // without conflicting with ForegroundDispatch.
                 SecureMediaAndNfcManager.enableHceReaderMode(this, adapter) { uri ->
                     runOnUiThread {
                         pendingNfcUri.value = uri
                         pendingNfcHardwareVerified.value = true
                     }
                 }
-                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                } else {
-                    PendingIntent.FLAG_UPDATE_CURRENT
-                }
-                val pi = PendingIntent.getActivity(
-                    this,
-                    0,
-                    Intent(this, javaClass).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                    flags
-                )
-                val ndefFilter = IntentFilter(NfcAdapter.ACTION_NDEF_DISCOVERED).apply {
-                    addDataScheme("shadow")
-                    addDataScheme("shadow-qr")
-                }
-                adapter.enableForegroundDispatch(this, pi, arrayOf(ndefFilter), null)
             }
         }
     }
@@ -170,7 +157,6 @@ class MainActivity : ComponentActivity() {
         }
         runCatching {
             nfcAdapter?.disableReaderMode(this)
-            nfcAdapter?.disableForegroundDispatch(this)
         }
         super.onPause()
     }
@@ -206,7 +192,7 @@ class MainActivity : ComponentActivity() {
                 runCatching { unregisterScreenCaptureCallback(cb) }
             }
         }
-        if (Build.VERSION.SDK_INT >= 35) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             screenRecordingConsumer?.let { consumer ->
                 runCatching { windowManager.removeScreenRecordingCallback(consumer) }
             }
@@ -220,5 +206,11 @@ class MainActivity : ComponentActivity() {
         AudioCbrEngine.stopLiveMixnetCbrLoop()
         AudioCbrEngine.stopGroupPttPlayoutLoop()
         VaultSessionManager.lockAndZeroizeImmediately(this)
+    }
+
+    override fun onDestroy() {
+        DeviceSecurityShield.unregisterCellularDowngradeMonitor(this)
+        DeviceSecurityShield.unregisterSnatchLockSensor(this)
+        super.onDestroy()
     }
 }

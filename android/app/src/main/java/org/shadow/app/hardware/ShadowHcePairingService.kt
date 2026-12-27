@@ -12,37 +12,78 @@ import java.nio.charset.StandardCharsets
  * FORENSIC HARDENING:
  * - Strictly restricted to **unlocked foreground one-shot use**: refuses to respond if the vault is
  *   locked, the app is in the background, or the 90-second pairing window has expired!
- * - Automatically clears `activePairingUri` immediately after the final chunk is transmitted
- *   (one-shot use prevents silent drive-by NFC skimming!).
+ * - Strictly validates SELECT APDU (`CLA=00, INS=A4, P1=04, P2=00, Lc=SHADOW_AID.size, AID==SHADOW_AID`)
+ *   and requires an active `aidSelected` session before serving READ chunks!
+ * - Atomically snapshots UTF-8 payload bytes + expiration timestamp and zeroizes bytes on clear/completion!
  */
 class ShadowHcePairingService : HostApduService() {
+    @Volatile
+    private var aidSelected: Boolean = false
+
     override fun processCommandApdu(commandApdu: ByteArray?, extras: Bundle?): ByteArray {
         if (!VaultSessionManager.isUnlocked() || !VaultSessionManager.isAppInForeground()) {
+            aidSelected = false
             clearPairingUri()
             return SW_NOT_FOUND
         }
-        val uri = currentValidPairingUri() ?: return SW_NOT_FOUND
+        val snapshot = currentValidSnapshot() ?: run {
+            aidSelected = false
+            return SW_NOT_FOUND
+        }
         val apdu = commandApdu ?: return SW_ERROR
-        if (apdu.size >= 5 && apdu[0] == 0x00.toByte() && apdu[1] == 0xA4.toByte() && apdu[2] == 0x04.toByte()) {
-            val lenBytes = uri.toByteArray(StandardCharsets.UTF_8).size
+        // Strict ISO-7816-4 SELECT by AID: 00 A4 04 00 <Lc> <SHADOW_AID> [Le]
+        if (apdu.size >= 5 &&
+            apdu[0] == 0x00.toByte() &&
+            apdu[1] == 0xA4.toByte() &&
+            apdu[2] == 0x04.toByte()
+        ) {
+            if (apdu[3] != 0x00.toByte()) {
+                aidSelected = false
+                return SW_NOT_FOUND
+            }
+            val lc = apdu[4].toInt() and 0xFF
+            if (lc != SHADOW_AID.size || apdu.size < 5 + lc) {
+                aidSelected = false
+                return SW_NOT_FOUND
+            }
+            val requestedAid = apdu.copyOfRange(5, 5 + lc)
+            if (!requestedAid.contentEquals(SHADOW_AID)) {
+                aidSelected = false
+                return SW_NOT_FOUND
+            }
+            val lenBytes = snapshot.utf8Bytes.size
+            if (lenBytes <= 0 || lenBytes > 0xFFFF) {
+                aidSelected = false
+                return SW_ERROR
+            }
+            aidSelected = true
             val header = byteArrayOf(
                 ((lenBytes shr 8) and 0xFF).toByte(),
                 (lenBytes and 0xFF).toByte(),
             )
             return header + SW_OK
         }
-        if (apdu.size >= 4 && apdu[0] == 0x80.toByte() && apdu[1] == 0xB0.toByte()) {
-            val uriBytes = uri.toByteArray(StandardCharsets.UTF_8)
+        // Strict READ chunk: 80 B0 <chunkIdx> 00 [Le] (requires prior valid SELECT!)
+        if (apdu.size >= 4 &&
+            apdu[0] == 0x80.toByte() &&
+            apdu[1] == 0xB0.toByte()
+        ) {
+            if (!aidSelected || apdu[3] != 0x00.toByte()) {
+                return SW_NOT_FOUND
+            }
+            val uriBytes = snapshot.utf8Bytes
             val chunkIdx = apdu[2].toInt() and 0xFF
             val offset = chunkIdx * CHUNK_BYTES
             if (offset >= uriBytes.size) {
+                aidSelected = false
                 clearPairingUri()
                 return SW_OK
             }
             val end = (offset + CHUNK_BYTES).coerceAtMost(uriBytes.size)
             val chunk = uriBytes.copyOfRange(offset, end)
             if (end >= uriBytes.size) {
-                // One-shot transmission complete: immediately clear active URI from RAM!
+                // One-shot transmission complete: immediately clear active URI & zeroize RAM!
+                aidSelected = false
                 clearPairingUri()
             }
             return chunk + SW_OK
@@ -51,10 +92,17 @@ class ShadowHcePairingService : HostApduService() {
     }
 
     override fun onDeactivated(reason: Int) {
+        aidSelected = false
         if (!VaultSessionManager.isAppInForeground()) {
             clearPairingUri()
         }
     }
+
+    private class PairingSnapshot(
+        val uri: String,
+        val utf8Bytes: ByteArray,
+        val expiresAtMs: Long,
+    )
 
     companion object {
         val SHADOW_AID: ByteArray = byteArrayOf(
@@ -67,31 +115,45 @@ class ShadowHcePairingService : HostApduService() {
         private val SW_ERROR = byteArrayOf(0x6F.toByte(), 0x00)
 
         @Volatile
-        private var pairingExpiresAtMs: Long = 0L
+        private var activeSnapshot: PairingSnapshot? = null
 
-        @Volatile
-        var activePairingUri: String? = null
+        var activePairingUri: String?
+            get() = currentValidSnapshot()?.uri
             set(value) {
-                field = value
-                pairingExpiresAtMs = if (value != null) {
-                    SystemClock.elapsedRealtime() + PAIRING_TTL_MS
+                val prev = activeSnapshot
+                activeSnapshot = if (!value.isNullOrBlank()) {
+                    val bytes = value.toByteArray(StandardCharsets.UTF_8)
+                    if (bytes.size <= 0xFFFF) {
+                        PairingSnapshot(
+                            uri = value,
+                            utf8Bytes = bytes,
+                            expiresAtMs = SystemClock.elapsedRealtime() + PAIRING_TTL_MS,
+                        )
+                    } else {
+                        bytes.fill(0)
+                        null
+                    }
                 } else {
-                    0L
+                    null
                 }
+                prev?.utf8Bytes?.fill(0)
             }
 
-        fun currentValidPairingUri(): String? {
-            val uri = activePairingUri ?: return null
-            if (SystemClock.elapsedRealtime() > pairingExpiresAtMs) {
+        private fun currentValidSnapshot(): PairingSnapshot? {
+            val snap = activeSnapshot ?: return null
+            if (SystemClock.elapsedRealtime() > snap.expiresAtMs) {
                 clearPairingUri()
                 return null
             }
-            return uri
+            return snap
         }
 
+        fun currentValidPairingUri(): String? = currentValidSnapshot()?.uri
+
         fun clearPairingUri() {
-            activePairingUri = null
-            pairingExpiresAtMs = 0L
+            val prev = activeSnapshot
+            activeSnapshot = null
+            prev?.utf8Bytes?.fill(0)
         }
     }
 }

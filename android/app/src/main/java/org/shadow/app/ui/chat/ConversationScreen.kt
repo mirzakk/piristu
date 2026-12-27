@@ -46,6 +46,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Forward
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
@@ -61,7 +62,6 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEmotions
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
@@ -152,6 +152,7 @@ import org.shadow.app.ui.theme.LocalShadowColors
 
 private val QuickEmojis = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
 private val ComposerEmojis = listOf("😀", "😂", "❤️", "👍", "🔥", "🎉", "🙏", "😎", "🤔", "👏", "💯", "✨")
+private const val MAX_ATTACHMENT_READ_BYTES = 64 * 1024 * 1024
 
 /**
  * Full-Featured Modern Consumer Chat Screen (WhatsApp / Signal / Telegram UX).
@@ -226,6 +227,7 @@ fun ConversationScreen(
     var pendingOpsecText by remember { mutableStateOf<String?>(null) }
     var pendingOpsecWarnings by remember { mutableStateOf<List<String>>(emptyList()) }
     val decodedImages = remember { mutableStateMapOf<String, Bitmap>() }
+    val decodedImageOrder = remember(conversation.idHex) { ArrayDeque<String>() }
     val snackbarHostState = remember { SnackbarHostState() }
     var smpInlineAnswer by remember { mutableStateOf("") }
     var showConfirmClearDialog by remember { mutableStateOf(false) }
@@ -234,14 +236,6 @@ fun ConversationScreen(
     androidx.activity.compose.BackHandler(enabled = !showRamCamera && lightboxMessage == null && inAppDocPreviewTitle == null) {
         onDraftChanged(draft.trim().takeIf { it.isNotEmpty() })
         onBack()
-    }
-
-    // VLN-28 FIX: Recycle all in-RAM decrypted chat Bitmaps cleanly when leaving conversation!
-    DisposableEffect(conversation.idHex) {
-        onDispose {
-            decodedImages.values.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
-            decodedImages.clear()
-        }
     }
 
     var hasAudioPerm by remember {
@@ -309,6 +303,23 @@ fun ConversationScreen(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var stopPlaybackFn by remember { mutableStateOf<(() -> Unit)?>(null) }
 
+    // VLN-28 FIX: Cleanly release active voice playback/recording & in-RAM decrypted chat Bitmaps on exit!
+    DisposableEffect(conversation.idHex) {
+        onDispose {
+            stopPlaybackFn?.invoke()
+            stopPlaybackFn = null
+            voiceCaptureHandle?.cancelAndDiscard()
+            voiceCaptureHandle = null
+            groupPttCaptureHandle?.cancelAndDiscard()
+            groupPttCaptureHandle = null
+            AudioCbrEngine.stopGroupPttPlayoutLoop()
+            val toRecycle = decodedImages.values.toList()
+            decodedImages.clear()
+            decodedImageOrder.clear()
+            toRecycle.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
+        }
+    }
+
     val localPollSelections = remember { mutableStateMapOf<String, List<Int>>() }
 
     LaunchedEffect(isRecordingVoice) {
@@ -325,10 +336,25 @@ fun ConversationScreen(
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
-            runCatching {
-                val fname = resolveDisplayFilename(context, uri) ?: "fotograf.png"
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    onSendFileBytes(stream.readBytes(), fname, null)
+            scope.launch {
+                val pair = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val fname = resolveDisplayFilename(context, uri) ?: "fotograf.png"
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                            readBoundedAttachmentBytes(stream, MAX_ATTACHMENT_READ_BYTES)
+                        }
+                        fname to bytes
+                    }.getOrNull()
+                }
+                val bytes = pair?.second
+                if (bytes == null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        trEnNow("Fotoğraf okunamadı veya 64 MB sınırını aşıyor", "Photo could not be read or exceeds 64 MB limit"),
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    onSendFileBytes(bytes, pair.first, null)
                 }
             }
         }
@@ -338,10 +364,25 @@ fun ConversationScreen(
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
-            runCatching {
-                val fname = resolveDisplayFilename(context, uri) ?: "belge.txt"
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    onSendFileBytes(stream.readBytes(), fname, null)
+            scope.launch {
+                val pair = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val fname = resolveDisplayFilename(context, uri) ?: "belge.txt"
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                            readBoundedAttachmentBytes(stream, MAX_ATTACHMENT_READ_BYTES)
+                        }
+                        fname to bytes
+                    }.getOrNull()
+                }
+                val bytes = pair?.second
+                if (bytes == null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        trEnNow("Dosya okunamadı veya 64 MB sınırını aşıyor", "File could not be read or exceeds 64 MB limit"),
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    onSendFileBytes(bytes, pair.first, null)
                 }
             }
         }
@@ -354,14 +395,18 @@ fun ConversationScreen(
         VaultSessionManager.markSystemPickerFinished()
         val target = pendingSaveFileMsg
         pendingSaveFileMsg = null
-        if (destUri != null && target?.attachmentManifestJson != null) {
+        if (destUri != null && target != null) {
             scope.launch(ShadowDispatchers.CryptoIo) {
-                val bytes = ShadowCoreBridge.downloadAttachmentBytes(target.attachmentManifestJson)
+                val bytes = ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, target.idHex)
                 if (bytes != null) {
-                    runCatching {
-                        context.contentResolver.openOutputStream(destUri)?.use { out ->
-                            out.write(bytes)
+                    try {
+                        runCatching {
+                            context.contentResolver.openOutputStream(destUri)?.use { out ->
+                                out.write(bytes)
+                            }
                         }
+                    } finally {
+                        bytes.fill(0)
                     }
                 }
             }
@@ -384,7 +429,7 @@ fun ConversationScreen(
         messages.filter { it.kind == "image" && it.attachmentManifestJson != null && !decodedImages.containsKey(it.idHex) }
             .forEach { imgMsg ->
                 val bmp = withContext(ShadowDispatchers.CryptoIo) {
-                    val bytes = ShadowCoreBridge.downloadAttachmentBytes(imgMsg.attachmentManifestJson!!)
+                    val bytes = ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, imgMsg.idHex)
                     // FAIL-CLOSED ISOLATED CDR (FAZ 4): NEVER pass raw untrusted bytes to Skia BitmapFactory!
                     val safeBytes = if (bytes != null) {
                         val clean = IsolatedCdrService.sanitizeInIsolatedSandbox(context, bytes, imgMsg.filename ?: "img.png")
@@ -398,12 +443,14 @@ fun ConversationScreen(
                     }
                 }
                 if (bmp != null) {
-                    if (decodedImages.size >= 24) {
-                        val oldestKey = decodedImages.keys.firstOrNull()
-                        if (oldestKey != null) {
-                            decodedImages.remove(oldestKey)?.let { runCatching { if (!it.isRecycled) it.recycle() } }
-                        }
+                    val activeLightboxId = lightboxMessage?.idHex
+                    while (decodedImages.size >= 24) {
+                        val victimKey = decodedImageOrder.firstOrNull { it != activeLightboxId } ?: break
+                        decodedImageOrder.remove(victimKey)
+                        decodedImages.remove(victimKey)
                     }
+                    decodedImageOrder.remove(imgMsg.idHex)
+                    decodedImageOrder.addLast(imgMsg.idHex)
                     decodedImages[imgMsg.idHex] = bmp
                 }
             }
@@ -615,7 +662,7 @@ fun ConversationScreen(
                                         fontSize = 12.sp,
                                     )
                                     Text(
-                                        text = bannerMsg.text.ifBlank { bannerMsg.filename ?: "Medya" },
+                                        text = bannerMsg.text.ifBlank { bannerMsg.filename ?: trEnNow("Medya", "Media") },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         style = MaterialTheme.typography.bodySmall,
@@ -709,7 +756,7 @@ fun ConversationScreen(
                                     groupPttActive = false
                                     groupPttTalking = false
                                 }) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Telsizi kapat")
+                                    Icon(Icons.Rounded.Close, contentDescription = trEnNow("Telsizi kapat", "Close walkie-talkie"))
                                 }
                             }
                         }
@@ -937,7 +984,7 @@ fun ConversationScreen(
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = pinnedMessage.text.ifBlank { pinnedMessage.filename ?: "Medya" },
+                                text = pinnedMessage.text.ifBlank { pinnedMessage.filename ?: trEnNow("Medya", "Media") },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodySmall,
@@ -1041,23 +1088,26 @@ fun ConversationScreen(
                                 // User choice #3: Zero-Export In-App RAM-Only Viewer (NEVER writes plaintext to /Downloads!)
                                 scope.launch {
                                     val bytes = withContext(ShadowDispatchers.CryptoIo) {
-                                        msg.attachmentManifestJson?.let { ShadowCoreBridge.downloadAttachmentBytes(it) }
+                                        ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, msg.idHex)
                                     }
                                     if (bytes == null) {
                                         snackbarHostState.showSnackbar(trEnLang(currentLang, "Dosya şifresi çözülemedi.", "File could not be decrypted."))
                                     } else {
-                                        val fname = msg.filename ?: "belge"
-                                        val isText = fname.endsWith(".txt", true) || fname.endsWith(".md", true) || fname.endsWith(".json", true) || bytes.take(256).all { it in 9..13 || it in 32..126 }
-                                        val preview = if (isText) {
-                                            String(bytes.copyOf(bytes.size.coerceAtMost(16_384)), Charsets.UTF_8)
-                                        } else {
-                                            trEnLang(
-                                                currentLang,
-                                                trEnNow("🛡️ Sıfır-Dışa-Aktarım Koruması Aktif\n\nDosya: $fname (${formatReadableBytes(bytes.size.toLong())})\nBu dosya yalnızca şifreli kasa belleğinde doğrulandı (BLAKE3 Merkle ✓). Dışa aktarma (/Downloads) güvenlik amacıyla varsayılan olarak kilitlidir; gerekirse Ayarlar > Gizlilik bölümünden açabilirsiniz.", "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified strictly in encrypted vault RAM (BLAKE3 Merkle ✓). Exporting to /Downloads is locked by default for forensic safety; you can override this in Settings > Privacy."),
-                                                "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified in volatile vault RAM (BLAKE3 Merkle ✓). Plaintext /Downloads export is locked by default; unlock in Settings > Privacy if needed."
-                                            )
+                                        val fname = msg.filename ?: trEnNow("belge", "document")
+                                        val preview = try {
+                                            val isText = fname.endsWith(".txt", true) || fname.endsWith(".md", true) || fname.endsWith(".json", true) || bytes.take(256).all { it in 9..13 || it in 32..126 }
+                                            if (isText) {
+                                                String(bytes.copyOf(bytes.size.coerceAtMost(16_384)), Charsets.UTF_8)
+                                            } else {
+                                                trEnLang(
+                                                    currentLang,
+                                                    trEnNow("🛡️ Sıfır-Dışa-Aktarım Koruması Aktif\n\nDosya: $fname (${formatReadableBytes(bytes.size.toLong())})\nBu dosya yalnızca şifreli kasa belleğinde doğrulandı (BLAKE3 Merkle ✓). Dışa aktarma (/Downloads) güvenlik amacıyla varsayılan olarak kilitlidir; gerekirse Ayarlar > Gizlilik bölümünden açabilirsiniz.", "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified strictly in encrypted vault RAM (BLAKE3 Merkle ✓). Exporting to /Downloads is locked by default for forensic safety; you can override this in Settings > Privacy."),
+                                                    "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified in volatile vault RAM (BLAKE3 Merkle ✓). Plaintext /Downloads export is locked by default; unlock in Settings > Privacy if needed."
+                                                )
+                                            }
+                                        } finally {
+                                            bytes.fill(0)
                                         }
-                                        bytes.fill(0)
                                         inAppDocPreviewTitle = fname
                                         inAppDocPreviewText = preview
                                     }
@@ -1162,7 +1212,7 @@ fun ConversationScreen(
                     },
                 )
                 ListItem(
-                    headlineContent = { Text(if (target.pinned) trEnNow("Sabitlemeyi Kaldır", "Unpin") else "Sabitle") },
+                    headlineContent = { Text(if (target.pinned) trEnNow("Sabitlemeyi Kaldır", "Unpin") else trEnNow("Sabitle", "Pin")) },
                     leadingContent = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                     modifier = Modifier.clickable {
                         onTogglePinMessage(target.idHex, !target.pinned)
@@ -1295,7 +1345,7 @@ fun ConversationScreen(
                     OutlinedTextField(
                         value = q,
                         onValueChange = { q = it },
-                        label = { Text("Soru") },
+                        label = { Text(trEnNow("Soru", "Question")) },
                         placeholder = { Text(trEnNow("Örn. Akşam nerede buluşalım?", "e.g., Where should we meet tonight?")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1516,7 +1566,7 @@ fun ConversationScreen(
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (bmp != null) {
+                        if (bmp != null && !bmp.isRecycled) {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
                                 contentDescription = imgMsg.filename ?: trEnNow("Fotoğraf", "Photo"),
@@ -1738,7 +1788,7 @@ private fun ModernMessageBubble(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = if (isPlayingVoice) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                        contentDescription = "Oynat",
+                                        contentDescription = trEnNow("Oynat", "Play"),
                                         tint = bubbleText,
                                     )
                                 }
@@ -1800,7 +1850,7 @@ private fun ModernMessageBubble(
                                 .clickable(onClick = onOpenImage),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (decodedBitmap != null) {
+                            if (decodedBitmap != null && !decodedBitmap.isRecycled) {
                                 Image(
                                     bitmap = decodedBitmap.asImageBitmap(),
                                     contentDescription = msg.filename ?: trEnNow("Fotoğraf", "Photo"),
@@ -1837,7 +1887,7 @@ private fun ModernMessageBubble(
                                 modifier = Modifier.size(40.dp),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = bubbleText)
+                                    Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null, tint = bubbleText)
                                 }
                             }
                             Column(modifier = Modifier.weight(1f)) {
@@ -1849,7 +1899,7 @@ private fun ModernMessageBubble(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = if (msg.attachmentSizeBytes > 0) formatReadableBytes(msg.attachmentSizeBytes) else "Belge",
+                                    text = if (msg.attachmentSizeBytes > 0) formatReadableBytes(msg.attachmentSizeBytes) else trEnNow("Belge", "Document"),
                                     color = bubbleText.copy(alpha = 0.78f),
                                     fontSize = 11.sp,
                                 )
@@ -1936,7 +1986,7 @@ private fun ModernMessageBubble(
 
                     "group_invite" -> {
                         Text(
-                            text = "👥 ${msg.groupInviteTitle ?: "Grup Daveti"}",
+                            text = "👥 ${msg.groupInviteTitle ?: trEnNow("Grup Daveti", "Group Invite")}",
                             color = bubbleText,
                             fontWeight = FontWeight.Bold,
                         )
@@ -2005,6 +2055,24 @@ private fun ModernMessageBubble(
                 }
             }
         }
+    }
+}
+
+private fun readBoundedAttachmentBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray? {
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(16_384)
+    var total = 0
+    try {
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    } finally {
+        buf.fill(0)
     }
 }
 

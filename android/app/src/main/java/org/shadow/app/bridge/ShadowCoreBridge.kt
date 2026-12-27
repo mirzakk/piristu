@@ -680,7 +680,7 @@ object ShadowCoreBridge {
             val targetId = m.replyToIdHex
             if (targetId != null && byId.containsKey(targetId)) {
                 val orig = byId[targetId]!!
-                val snippet = orig.text.ifBlank { orig.filename ?: "Medya" }
+                val snippet = orig.text.ifBlank { orig.filename ?: trEnNow("Medya", "Media") }
                 m.copy(replyPreview = "${orig.senderName}: $snippet")
             } else {
                 m
@@ -1311,7 +1311,7 @@ object ShadowCoreBridge {
                 add(
                     UiLinkedDevice(
                         deviceIdHex = o.optString("device_id_hex", ""),
-                        deviceName = o.optString("device_name", "Cihaz"),
+                        deviceName = o.optString("device_name", trEnNow("Cihaz", "Device")),
                         linkedAtUnix = o.optLong("linked_at_unix", 0L),
                         lastSyncSeq = o.optLong("last_sync_seq", 0L),
                     )
@@ -1410,7 +1410,7 @@ object ShadowCoreBridge {
             when (item) {
                 is String -> when (item) {
                     "PossibleGpsCoordinates" -> out.add(trEnNow("Ham GPS koordinatı tespit edildi (konum sızıntısı riski)", "Raw GPS coordinates detected (location leak risk)"))
-                    "PossibleIpv4Literal" -> out.add("IPv4 adresi tespit edildi")
+                    "PossibleIpv4Literal" -> out.add(trEnNow("IPv4 adresi tespit edildi", "IPv4 address detected"))
                     "PossibleEmailIdentifier" -> out.add(trEnNow("E-posta adresi tespit edildi (kimlik sızıntısı riski)", "Email address detected (identity leak risk)"))
                     "PossiblePhoneNumber" -> out.add(trEnNow("Telefon numarası tespit edildi (kimlik sızıntısı riski)", "Phone number detected (identity leak risk)"))
                     else -> out.add(item)
@@ -1517,6 +1517,13 @@ object ShadowCoreBridge {
         val d = resp.optJSONObject("data") ?: return null
         return parseSelfProfile(d)
     }
+
+    fun setLanguageCode(languageCode: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "set_language_code")
+                .put("language_code", languageCode)
+        )
 
     fun markConversationRead(convIdHex: String): JSONObject =
         dispatchRaw(
@@ -1765,7 +1772,7 @@ object ShadowCoreBridge {
                         createdAtUnix = obj.optLong("created_at_unix", 0L),
                         senderName = obj.optString("sender_name", ""),
                         kind = obj.optString("kind", "file"),
-                        filename = manifest.optString("safe_filename", "dosya"),
+                        filename = manifest.optString("safe_filename", trEnNow("dosya", "file")),
                         sizeBytes = manifest.optLong("total_bytes", 0L),
                         manifestJson = manifest.toString(),
                     )
@@ -1921,16 +1928,19 @@ object ShadowCoreBridge {
             externalEntropyInjections = data?.optLong("external_entropy_injections", 0L) ?: 0L,
             mcelieceCodeKemReady = data?.optBoolean("mceliece_code_kem_ready", false) ?: false,
             realMixnetHops = data?.optInt("real_mixnet_hops", 0) ?: 0,
-            activePlanesCount = data?.optInt("active_planes_count", 1) ?: 1,
+            activePlanesCount = data?.optInt("active_planes", data.optInt("active_planes_count", 1)) ?: 1,
         )
     }
 
     // === FAZ 2 / 4 / 5 / 6 BRIDGE COMMANDS (Global Zero-Server Net, Air-Gap Pairing, Kill-Pill) ===
+    private val canarySeqCounter = java.util.concurrent.atomic.AtomicLong(1L)
+
     fun enableGlobalZeroServerNet(
         profile: String = "balanced",
         pluggableTransport: String = "direct",
         bridgeLines: List<String> = emptyList(),
         nymGatewayUri: String? = null,
+        cacheDir: String? = null,
     ): JSONObject {
         val cmd = JSONObject()
             .put("cmd", "enable_global_zero_server_net")
@@ -1938,11 +1948,12 @@ object ShadowCoreBridge {
             .put("pluggable_transport", pluggableTransport)
             .put("bridge_lines", JSONArray(bridgeLines))
         if (!nymGatewayUri.isNullOrBlank()) cmd.put("nym_gateway_uri", nymGatewayUri)
+        if (!cacheDir.isNullOrBlank()) cmd.put("cache_dir", cacheDir)
         return dispatchRaw(cmd)
     }
 
     fun importBridgeLine(line: String): JSONObject =
-        dispatchRaw(JSONObject().put("cmd", "import_bridge_line").put("line", line.trim()))
+        dispatchRaw(JSONObject().put("cmd", "import_bridge_line").put("raw_line", line.trim()))
 
     fun notifyNetworkRoaming(): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "notify_network_roaming"))
@@ -1950,8 +1961,8 @@ object ShadowCoreBridge {
     fun fetchGlobalPlaneStatus(): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "global_plane_status"))
 
-    fun runLiveCanaryProbe(): JSONObject =
-        dispatchRaw(JSONObject().put("cmd", "run_live_canary_probe"))
+    fun runLiveCanaryProbe(seq: Long = canarySeqCounter.getAndIncrement()): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "run_live_canary_probe").put("seq", seq))
 
     fun exportAirGapPairingKey(): String? {
         val resp = dispatchRaw(JSONObject().put("cmd", "export_air_gap_pairing_key"))

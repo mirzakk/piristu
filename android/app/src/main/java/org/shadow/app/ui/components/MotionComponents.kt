@@ -116,8 +116,8 @@ fun AnimatedSmoothBar(
     targetProgress: Float,
     color: Color,
     trackColor: Color,
-    height: Dp = 5.dp,
     modifier: Modifier = Modifier,
+    height: Dp = 5.dp,
 ) {
     val animated by animateFloatAsState(
         targetValue = targetProgress.coerceIn(0f, 1f),

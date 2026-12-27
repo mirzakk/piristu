@@ -58,9 +58,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.shadow.app.security.ShadowDispatchers
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -128,10 +131,30 @@ private class ZeroizablePinBuffer(private val capacity: Int = 64) {
         return diff == 0
     }
 
+    fun copyChars(): CharArray = buf.copyOf(length)
+
     fun exportAndZeroize(): CharArray {
         val out = buf.copyOf(length)
         clear()
         return out
+    }
+}
+
+private fun readBoundedStream(stream: InputStream, maxBytes: Int): ByteArray? {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(16_384)
+    var total = 0
+    try {
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    } finally {
+        buf.fill(0)
     }
 }
 
@@ -188,10 +211,20 @@ fun OnboardingWizardScreen(
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
             scope.launch {
-                val raw = withContext(ShadowDispatchers.CryptoIo) {
-                    runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use {
+                            readBoundedStream(it, 16 * 1024 * 1024)
+                        }
+                    }.getOrNull()
                 }
-                if (raw != null && raw.isNotEmpty()) {
+                if (raw == null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        trEnNow("Profil görseli çok büyük (maks. 16 MB)", "Profile image is too large (max 16 MB)"),
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                } else if (raw.isNotEmpty()) {
                     val clean = org.shadow.app.service.IsolatedCdrService.sanitizeInIsolatedSandbox(context, raw, "profil.png")
                     raw.fill(0)
                     if (clean != null && clean.isNotEmpty()) {
@@ -208,11 +241,28 @@ fun OnboardingWizardScreen(
     val backupFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val raw = stream.readBytes()
-                    restoreShdwB64 = Base64.encodeToString(raw, Base64.NO_WRAP)
+            scope.launch {
+                val encoded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val raw = readBoundedStream(stream, 64 * 1024 * 1024) ?: return@use null
+                            try {
+                                Base64.encodeToString(raw, Base64.NO_WRAP)
+                            } finally {
+                                raw.fill(0)
+                            }
+                        }
+                    }.getOrNull()
+                }
+                if (!encoded.isNullOrBlank()) {
+                    restoreShdwB64 = encoded
                     showRestoreDialog = true
+                } else {
+                    android.widget.Toast.makeText(
+                        context,
+                        trEnNow("Yedek dosyası okunamadı veya çok büyük (maks. 64 MB)", "Backup file could not be read or exceeds 64 MB"),
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         }
@@ -472,8 +522,8 @@ fun OnboardingWizardScreen(
                                     if (confirmingPin) trEn("Aynı 12+ karakterlik parolayı tekrar girin.", "Re-enter the same 12+ character passphrase.")
                                     else trEn("En az 12 karakterli harf+rakam+sembol parolası oluşturun (Maksimum KDF direnci).", "Create a 12+ char alphanumeric+symbol passphrase (Maximum KDF entropy).")
                                 } else {
-                                    if (confirmingPin) trEn("Aynı 6 haneli PIN kodunu tekrar girin.", "Re-enter the same 6-digit PIN.")
-                                    else trEn("6 haneli hızlı sayısal PIN veya 12+ karakterli güçlü parola seçebilirsiniz.", "Choose either a 6-digit quick PIN or a 12+ char strong passphrase.")
+                                    if (confirmingPin) trEn("Aynı 6-16 haneli PIN kodunu tekrar girin.", "Re-enter the same 6–16 digit PIN.")
+                                    else trEn("6-16 haneli sayısal PIN veya 12+ karakterli güçlü parola seçebilirsiniz.", "Choose either a 6–16 digit numeric PIN or a 12+ char strong passphrase.")
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -494,7 +544,7 @@ fun OnboardingWizardScreen(
                                             localPinError = null
                                             pinPadShuffle += 1
                                         },
-                                        label = { Text(trEn("6 Haneli PIN", "6-Digit PIN"), fontSize = 12.sp) },
+                                        label = { Text(trEn("6-16 Haneli PIN", "6–16 Digit PIN"), fontSize = 12.sp) },
                                         modifier = Modifier.weight(1f),
                                     )
                                     FilterChip(
@@ -576,35 +626,12 @@ fun OnboardingWizardScreen(
                                     onDigit = { ch ->
                                         localPinError = null
                                         if (!confirmingPin) {
-                                            if (firstPinBuf.length < 12 && firstPinBuf.append(ch)) {
+                                            if (firstPinBuf.length < 16 && firstPinBuf.append(ch)) {
                                                 firstPinLen = firstPinBuf.length
                                             }
-                                            if (firstPinBuf.length == 6) {
-                                                confirmingPin = true
-                                                confirmPinBuf.clear()
-                                                confirmPinLen = 0
-                                                pinPadShuffle += 1
-                                            }
                                         } else {
-                                            if (confirmPinBuf.length < 12 && confirmPinBuf.append(ch)) {
+                                            if (confirmPinBuf.length < 16 && confirmPinBuf.append(ch)) {
                                                 confirmPinLen = confirmPinBuf.length
-                                            }
-                                            if (confirmPinBuf.length == firstPinBuf.length) {
-                                                if (confirmPinBuf.contentEquals(firstPinBuf)) {
-                                                    confirmPinBuf.clear()
-                                                    confirmPinLen = 0
-                                                    pinPadShuffle += 1
-                                                    step = 3
-                                                } else {
-                                                    localPinError = trEnLang(
-                                                        lang,
-                                                        trEnNow("PIN kodları eşleşmedi, lütfen tekrar deneyin.", "PINs do not match, please try again."),
-                                                        "PINs did not match. Please try again."
-                                                    )
-                                                    confirmPinBuf.clear()
-                                                    confirmPinLen = 0
-                                                    pinPadShuffle += 1
-                                                }
                                             }
                                         }
                                     },
@@ -627,6 +654,51 @@ fun OnboardingWizardScreen(
                                         }
                                     },
                                 )
+                                Button(
+                                    onClick = {
+                                        if (!confirmingPin) {
+                                            if (firstPinBuf.length < 6) {
+                                                localPinError = trEnLang(
+                                                    lang,
+                                                    "PIN en az 6 haneli olmalıdır.",
+                                                    "PIN must be at least 6 digits."
+                                                )
+                                            } else {
+                                                confirmingPin = true
+                                                confirmPinBuf.clear()
+                                                confirmPinLen = 0
+                                                pinPadShuffle += 1
+                                            }
+                                        } else {
+                                            if (confirmPinBuf.contentEquals(firstPinBuf)) {
+                                                confirmPinBuf.clear()
+                                                confirmPinLen = 0
+                                                pinPadShuffle += 1
+                                                step = 3
+                                            } else {
+                                                localPinError = trEnLang(
+                                                    lang,
+                                                    "PIN kodları eşleşmedi, lütfen tekrar deneyin.",
+                                                    "PINs did not match. Please try again."
+                                                )
+                                                confirmPinBuf.clear()
+                                                confirmPinLen = 0
+                                                pinPadShuffle += 1
+                                            }
+                                        }
+                                    },
+                                    enabled = if (!confirmingPin) firstPinLen >= 6 else confirmPinLen >= 6,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp),
+                                ) {
+                                    Text(
+                                        text = if (confirmingPin) trEn("PIN'i Doğrula", "Confirm PIN") else trEn("Devam Et", "Continue"),
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp,
+                                    )
+                                }
                             }
                         }
 
@@ -721,15 +793,15 @@ fun OnboardingWizardScreen(
                                             reshuffleKey = pinPadShuffle,
                                             onDigit = { ch ->
                                                 when (activeExtraTarget) {
-                                                    0 -> if (duressPinBuf.length < 8) {
+                                                    0 -> if (duressPinBuf.length < 16) {
                                                         duressPinBuf.append(ch)
                                                         duressPinLen = duressPinBuf.length
                                                     }
-                                                    1 -> if (hiddenPinBuf.length < 8) {
+                                                    1 -> if (hiddenPinBuf.length < 16) {
                                                         hiddenPinBuf.append(ch)
                                                         hiddenPinLen = hiddenPinBuf.length
                                                     }
-                                                    else -> if (emergencyPinBuf.length < 8) {
+                                                    else -> if (emergencyPinBuf.length < 16) {
                                                         emergencyPinBuf.append(ch)
                                                         emergencyPinLen = emergencyPinBuf.length
                                                     }
@@ -791,29 +863,22 @@ fun OnboardingWizardScreen(
                                     }
                                     localPinError = null
 
-                                    val rChars = firstPinBuf.exportAndZeroize()
+                                    val rChars = firstPinBuf.copyChars()
                                     val dChars = if (duressPinBuf.length >= 4) {
-                                        duressPinBuf.exportAndZeroize()
+                                        duressPinBuf.copyChars()
                                     } else {
-                                        duressPinBuf.clear()
                                         null
                                     }
                                     val hChars = if (hiddenPinBuf.length >= 4) {
-                                        hiddenPinBuf.exportAndZeroize()
+                                        hiddenPinBuf.copyChars()
                                     } else {
-                                        hiddenPinBuf.clear()
                                         null
                                     }
                                     val pChars = if (emergencyPinBuf.length >= 4) {
-                                        emergencyPinBuf.exportAndZeroize()
+                                        emergencyPinBuf.copyChars()
                                     } else {
-                                        emergencyPinBuf.clear()
                                         null
                                     }
-                                    firstPinLen = 0
-                                    duressPinLen = 0
-                                    hiddenPinLen = 0
-                                    emergencyPinLen = 0
                                     val draft = OnboardingProfileDraft(
                                         displayName = displayName.trim().ifBlank { trEnNow("Kullanıcı", "User") },
                                         bio = bio.trim().ifBlank { trEnNow("Müsait", "Available") },
@@ -930,7 +995,10 @@ fun VaultLockScreen(
                                 text = buildString {
                                     append(trEn("Güvenlik Uyarısı: ", "Security Warning: "))
                                     if (rep.rootOrTamperDetected) append(trEn("Root/Sistem müdahalesi. ", "Root/tamper. "))
+                                    if (rep.selinuxPermissive) append(trEn("SELinux permissive/devre dışı. ", "SELinux permissive/disabled. "))
                                     if (rep.debuggerOrFridaDetected) append(trEn("Debugger/Frida aktif. ", "Debugger/Frida active. "))
+                                    if (rep.tracerPidAttached) append(trEn("Süreç izleyici (TracerPid) bağlı. ", "Process tracer attached. "))
+                                    if (rep.cellularDowngradeSuspected) append(trEn("2G/GSM düşürme şüphesi. ", "2G/GSM downgrade suspected. "))
                                     if (rep.externalOrVirtualDisplaysActive) append(trEn("Ekran yansıtma aktif. ", "Screen capture active. "))
                                     if (rep.suspiciousAccessibilityServices.isNotEmpty()) append("A11y: ${rep.suspiciousAccessibilityServices.joinToString()}")
                                 },
@@ -1026,7 +1094,7 @@ fun VaultLockScreen(
                     RandomizedSecurePinPad(
                         reshuffleKey = reshuffleCounter,
                         onDigit = { ch ->
-                            if (!isBusy && pinBuf.length < 12 && pinBuf.append(ch)) {
+                            if (!isBusy && pinBuf.length < 16 && pinBuf.append(ch)) {
                                 pinLen = pinBuf.length
                             }
                         },
@@ -1049,7 +1117,7 @@ fun VaultLockScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (pinLen > 0 && !isBusy) {
+                    if (passphraseUnlockMode && pinLen > 0 && !isBusy) {
                         OutlinedButton(
                             onClick = {
                                 pinBuf.clear()

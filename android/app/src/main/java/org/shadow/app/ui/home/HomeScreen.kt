@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -37,7 +38,6 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Unarchive
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -391,10 +391,10 @@ fun ChatsTabScreen(
                     }),
                 )
                 ListItem(
-                    headlineContent = { Text(if (target.muted) trEnNow("Bildirimleri Aç", "Unmute Notifications") else "Sessize Al") },
+                    headlineContent = { Text(if (target.muted) trEnNow("Bildirimleri Aç", "Unmute Notifications") else trEnNow("Sessize Al", "Mute")) },
                     leadingContent = {
                         Icon(
-                            if (target.muted) Icons.Rounded.VolumeUp else Icons.Rounded.NotificationsOff,
+                            if (target.muted) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.NotificationsOff,
                             contentDescription = null,
                         )
                     },
@@ -576,7 +576,7 @@ private fun ConversationRowItem(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val preview = when {
-                    !conv.draftText.isNullOrBlank() -> "Taslak: ${conv.draftText}"
+                    !conv.draftText.isNullOrBlank() -> "${trEnNow("Taslak", "Draft")}: ${conv.draftText}"
                     conv.lastPreview.isNotBlank() -> conv.lastPreview
                     conv.isSavedMessages -> trEnNow("Kişisel şifreli notlarınız ve dosyalarınız", "Your personal encrypted notes and files")
                     conv.isGroup -> trEnNow("Grup sohbeti", "Group chat")
