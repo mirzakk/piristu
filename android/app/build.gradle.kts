@@ -12,8 +12,8 @@ android {
         applicationId = "org.piristu.app"
         minSdk = 28 // Android 9+ for StrongBox Hardware Keystore
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1.0-piristu"
+        versionCode = 4
+        versionName = "1.2.0-piristu"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

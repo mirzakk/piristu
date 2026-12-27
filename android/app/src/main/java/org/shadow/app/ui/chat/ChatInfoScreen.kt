@@ -87,6 +87,7 @@ import org.shadow.app.bridge.UiContact
 import org.shadow.app.bridge.UiConversation
 import org.shadow.app.bridge.UiConversationMedia
 import org.shadow.app.bridge.UiGroupMetadata
+import org.shadow.app.bridge.UiInviteBundle
 import org.shadow.app.bridge.UiMessage
 import org.shadow.app.ui.components.QrProfileCardDialog
 import org.shadow.app.ui.components.ShadowAvatar
@@ -117,7 +118,7 @@ fun ChatInfoScreen(
     onStartFriendlyVerification: (question: String, answer: String) -> Unit,
     onRespondFriendlyVerification: (answer: String) -> Unit = {},
     onUpdateGroupInfo: (title: String, description: String) -> Unit = { _, _ -> },
-    onCreateGroupJoinLink: suspend () -> String?,
+    onCreateGroupJoinBundle: suspend () -> UiInviteBundle?,
     onRemoveGroupMember: (leafIndex: Int) -> Unit,
     onToggleGroupAdmin: (leafIndex: Int, makeAdmin: Boolean) -> Unit,
     onLeaveGroup: () -> Unit = {},
@@ -132,7 +133,7 @@ fun ChatInfoScreen(
     var showEditAliasDialog by remember { mutableStateOf(false) }
     var showEditGroupDialog by remember { mutableStateOf(false) }
     var smpReplyInput by remember { mutableStateOf("") }
-    var groupInviteUri by remember { mutableStateOf<String?>(null) }
+    var groupInviteBundle by remember { mutableStateOf<UiInviteBundle?>(null) }
     var previewMediaItem by remember { mutableStateOf<UiConversationMedia?>(null) }
     var previewMediaBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var confirmAction by remember { mutableStateOf<String?>(null) } // "clear" | "leave" | "delete_contact" | "delete_conv"
@@ -265,7 +266,7 @@ fun ChatInfoScreen(
                         InfoQuickAction(
                             icon = Icons.Rounded.QrCode,
                             label = trEnNow("Davet QR", "Invite QR"),
-                            onClick = { scope.launch { groupInviteUri = onCreateGroupJoinLink() } },
+                            onClick = { scope.launch { groupInviteBundle = onCreateGroupJoinBundle() } },
                         )
                     }
                 }
@@ -446,7 +447,7 @@ fun ChatInfoScreen(
                             Text(trEnNow("Grup Üyeleri (${groupMeta.members.size})", "Group Members (${groupMeta.members.size})"), fontWeight = FontWeight.Bold)
                             Row {
                                 TextButton(onClick = { showEditGroupDialog = true }) { Text(trEnNow("Düzenle", "Edit")) }
-                                TextButton(onClick = { scope.launch { groupInviteUri = onCreateGroupJoinLink() } }) {
+                                TextButton(onClick = { scope.launch { groupInviteBundle = onCreateGroupJoinBundle() } }) {
                                     Text(trEnNow("Davet QR", "Invite QR"))
                                 }
                             }
@@ -728,13 +729,15 @@ fun ChatInfoScreen(
         )
     }
 
-    // Group Invite Visual QR Card
-    groupInviteUri?.let { uri ->
+    // Group Invite Visual QR Card (SINGLE STATIC PQ-QR!)
+    groupInviteBundle?.let { bundle ->
         QrProfileCardDialog(
             title = trEnNow("${conversation.title} · Davet Kartı", "${conversation.title} · Invite Card"),
-            subtitle = trEnNow("Katılmasını istediğiniz kişilere bu QR kodu okutun veya Paylaş butonuna dokunun.", "Have people scan this QR code or tap Share to join."),
-            payloadUri = uri,
-            onDismiss = { groupInviteUri = null },
+            subtitle = trEnNow("Katılmasını istediğiniz kişilere bu sabit QR kodu okutun veya kısa bağlantıyı paylaşın.", "Have people scan this static QR code or share the short invite link to join."),
+            payloadUri = bundle.uri,
+            offlineCardUri = bundle.offlineUri,
+            ownerName = conversation.title,
+            onDismiss = { groupInviteBundle = null },
         )
     }
 }

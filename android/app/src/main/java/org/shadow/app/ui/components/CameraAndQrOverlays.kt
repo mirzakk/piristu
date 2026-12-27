@@ -6,20 +6,34 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.util.Size as AndroidSize
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,7 +51,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +68,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,45 +76,63 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.shadow.app.hardware.SecureMediaAndNfcManager
+import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.service.IsolatedCdrService
 import java.util.concurrent.Executors
-import android.graphics.Matrix
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * REAL Live CameraX + ZXing ISO-18004 QR Scanner Overlay (ZERO GMS / ZERO Gallery Access).
- * Supports single-shot pairing URIs (`shadow://invite/...`, `shadow://group-join/...`) AND
- * continuous multi-frame Air-Gap Optical Fountain-QR droplet ingestion (`continuousMode = true`).
+ * Flagship CameraX + Multi-Pass ISO-18004 QR Scanner Overlay (ZERO GMS / ZERO Cloud):
+ * - 1280x720 high-resolution CameraX `ImageAnalysis` + OEM-safe `rowStride`/`pixelStride` packing
+ * - Continuous + Tap-to-Focus autofocus metering, 1x/2x optical/digital zoom, and Flashlight toggle
+ * - Professional illuminated viewfinder with animated scan line + haptic feedback on lock
+ * - Built-in "Scan from Gallery Image" (`RGBLuminanceSource` multi-pass) for QR screenshots
+ * - Handles single static QR (`piristu://i/...`, `piristu://g/...`), legacy multi-part QR, AND
+ *   continuous Air-Gap Optical Fountain-QR droplets (`continuousMode = true`).
  */
 @Composable
 fun QrCodeScannerOverlay(
     title: String,
     continuousMode: Boolean = false,
     statusSubtitle: String? = null,
+    allowGalleryImport: Boolean = !continuousMode,
+    onPasteLinkManually: (() -> Unit)? = null,
     onQrScanned: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -113,18 +151,109 @@ fun QrCodeScannerOverlay(
     val disposed = remember { AtomicBoolean(false) }
     val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
     val analysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
+    val cameraRef = remember { AtomicReference<Camera?>(null) }
+    val previewViewRef = remember { AtomicReference<PreviewView?>(null) }
     val lastDeliveredUri = remember { AtomicReference<String?>(null) }
     val multipartAssembler = remember { SecureMediaAndNfcManager.QrMultipartAssembler() }
+
     var multipartStatus by remember { mutableStateOf<String?>(null) }
+    var feedbackBanner by remember { mutableStateOf<String?>(null) }
+    var scanLocked by remember { mutableStateOf(false) }
+    var torchEnabled by remember { mutableStateOf(false) }
+    var hasFlash by remember { mutableStateOf(false) }
+    var zoomStep by remember { mutableIntStateOf(0) } // 0 = 1.0x, 1 = 1.6x, 2 = 2.2x
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+
+    val galleryQrPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { imageUri ->
+        VaultSessionManager.markSystemPickerFinished()
+        if (imageUri != null) {
+            scope.launch {
+                val decoded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(imageUri)?.use { stream ->
+                            SecureMediaAndNfcManager.decodeQrFromStreamBounded(stream)
+                        }
+                    }.getOrNull()
+                }
+                if (!decoded.isNullOrBlank()) {
+                    val extracted = SecureMediaAndNfcManager.extractPairingUri(decoded)
+                    if (extracted != null) {
+                        scanLocked = true
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (deliveredOnce.compareAndSet(false, true)) {
+                            onQrScanned(extracted)
+                        }
+                    } else {
+                        feedbackBanner = trEnNow(
+                            "Görseldeki QR kod geçerli bir Piristu daveti değil.",
+                            "The QR code in this image is not a valid Piristu invite."
+                        )
+                    }
+                } else {
+                    feedbackBanner = trEnNow(
+                        "Bu görselde okunabilir QR kod bulunamadı.",
+                        "No readable QR code found in this image."
+                    )
+                }
+            }
+        }
+    }
+
+    // Periodic gentle center autofocus refresh so phone cameras stay tack-sharp on glossy screens
+    LaunchedEffect(hasCameraPermission) {
+        if (!hasCameraPermission) return@LaunchedEffect
+        while (!disposed.get()) {
+            delay(3500L)
+            val cam = cameraRef.get()
+            val pv = previewViewRef.get()
+            if (cam != null && pv != null && pv.width > 0 && pv.height > 0 && !scanLocked) {
+                runCatching {
+                    val pt = pv.meteringPointFactory.createPoint(pv.width / 2f, pv.height / 2f)
+                    val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                        .build()
+                    cam.cameraControl.startFocusAndMetering(action)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(focusTapOffset) {
+        if (focusTapOffset != null) {
+            delay(900L)
+            focusTapOffset = null
+        }
+    }
+
+    LaunchedEffect(feedbackBanner) {
+        if (feedbackBanner != null) {
+            delay(3000L)
+            feedbackBanner = null
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
             disposed.set(true)
+            runCatching { cameraRef.getAndSet(null)?.cameraControl?.enableTorch(false) }
             runCatching { analysisRef.getAndSet(null)?.clearAnalyzer() }
             runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
             analyzerExecutor.shutdown()
         }
     }
+
+    val scanAnimTransition = rememberInfiniteTransition(label = "qr_scan_line")
+    val scanLineProgress by scanAnimTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2100, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "qr_scan_y",
+    )
 
     Box(
         modifier = Modifier
@@ -133,56 +262,117 @@ fun QrCodeScannerOverlay(
     ) {
         if (hasCameraPermission) {
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            focusTapOffset = offset
+                            val cam = cameraRef.get()
+                            val pv = previewViewRef.get()
+                            if (cam != null && pv != null) {
+                                runCatching {
+                                    val pt = pv.meteringPointFactory.createPoint(offset.x, offset.y)
+                                    val action = FocusMeteringAction.Builder(
+                                        pt,
+                                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                    ).setAutoCancelDuration(4, TimeUnit.SECONDS).build()
+                                    cam.cameraControl.startFocusAndMetering(action)
+                                }
+                            }
+                        }
+                    },
                 factory = { ctx ->
-                    val previewView = PreviewView(ctx)
+                    val previewView = PreviewView(ctx).apply {
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    }
+                    previewViewRef.set(previewView)
                     val providerFuture = ProcessCameraProvider.getInstance(ctx)
                     providerFuture.addListener({
                         if (disposed.get()) return@addListener
                         val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
                         if (disposed.get()) return@addListener
                         cameraProviderRef.set(provider)
-                        val preview = Preview.Builder().build().also {
-                            it.surfaceProvider = previewView.surfaceProvider
-                        }
+
+                        val hdResolution = ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    AndroidSize(1280, 720),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                )
+                            )
+                            .build()
+
+                        val preview = Preview.Builder()
+                            .setResolutionSelector(hdResolution)
+                            .build()
+                            .also { it.surfaceProvider = previewView.surfaceProvider }
+
                         val analysis = ImageAnalysis.Builder()
+                            .setResolutionSelector(hdResolution)
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
                         analysisRef.set(analysis)
+
                         analysis.setAnalyzer(analyzerExecutor) { proxy: ImageProxy ->
                             try {
                                 val plane = proxy.planes.firstOrNull()
-                                if (plane != null && !disposed.get()) {
+                                if (plane != null && !disposed.get() && (continuousMode || !deliveredOnce.get())) {
                                     val buf = plane.buffer
                                     val bytes = ByteArray(buf.remaining())
                                     try {
                                         buf.get(bytes)
                                         val decoded = SecureMediaAndNfcManager.decodeQrFromLumaBytes(
-                                            bytes,
-                                            proxy.width,
-                                            proxy.height,
-                                            plane.rowStride,
+                                            yBytes = bytes,
+                                            width = proxy.width,
+                                            height = proxy.height,
+                                            rowStride = plane.rowStride,
+                                            pixelStride = plane.pixelStride,
                                         )
                                         if (!decoded.isNullOrBlank()) {
                                             if (continuousMode) {
                                                 if (lastDeliveredUri.getAndSet(decoded) != decoded) {
-                                                    previewView.post { onQrScanned(decoded) }
+                                                    previewView.post {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onQrScanned(decoded)
+                                                    }
                                                 }
-                                            } else if (decoded.startsWith("shadow-qr-part://")) {
+                                            } else if (decoded.startsWith("shadow-qr-part://") || decoded.startsWith("piristu-qr-part://")) {
                                                 val assembled = multipartAssembler.ingest(decoded)
                                                 val (got, total) = multipartAssembler.progress()
                                                 previewView.post {
                                                     multipartStatus = if (assembled != null) {
                                                         trEnNow("Tamamlandı!", "Complete!")
                                                     } else {
-                                                        trEnNow("PQ-QR taranıyor: $got / $total", "Scanning PQ-QR: $got / $total")
+                                                        trEnNow("Çoklu QR taranıyor: $got / $total", "Scanning multi-part QR: $got / $total")
                                                     }
                                                 }
                                                 if (assembled != null && deliveredOnce.compareAndSet(false, true)) {
-                                                    previewView.post { onQrScanned(assembled) }
+                                                    previewView.post {
+                                                        scanLocked = true
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        onQrScanned(assembled)
+                                                    }
                                                 }
-                                            } else if (deliveredOnce.compareAndSet(false, true)) {
-                                                previewView.post { onQrScanned(decoded) }
+                                            } else {
+                                                val extracted = SecureMediaAndNfcManager.extractPairingUri(decoded)
+                                                if (extracted != null) {
+                                                    if (deliveredOnce.compareAndSet(false, true)) {
+                                                        previewView.post {
+                                                            scanLocked = true
+                                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            onQrScanned(extracted)
+                                                        }
+                                                    }
+                                                } else {
+                                                    previewView.post {
+                                                        feedbackBanner = trEnNow(
+                                                            "Bu QR kod bir Piristu daveti değil — Piristu QR kodunu hizalayın.",
+                                                            "Not a Piristu invite QR — align a Piristu QR code inside the frame."
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     } finally {
@@ -195,17 +385,87 @@ fun QrCodeScannerOverlay(
                         }
                         runCatching {
                             provider.unbindAll()
-                            provider.bindToLifecycle(
+                            val cam = provider.bindToLifecycle(
                                 lifecycleOwner,
                                 CameraSelector.DEFAULT_BACK_CAMERA,
                                 preview,
                                 analysis
                             )
+                            cameraRef.set(cam)
+                            hasFlash = cam.cameraInfo.hasFlashUnit()
                         }
                     }, ContextCompat.getMainExecutor(ctx))
                     previewView
                 },
             )
+
+            // Crisp Dimmed Scrim + Glowing Rounded Viewfinder Brackets + Animated Scan Line
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val boxSide = minOf(size.width, size.height) * 0.68f
+                val left = (size.width - boxSide) / 2f
+                val top = (size.height - boxSide) / 2f
+                val right = left + boxSide
+                val bottom = top + boxSide
+                val scrimColor = Color.Black.copy(alpha = 0.56f)
+
+                // 4-region scrim around the clear square scan window
+                drawRect(scrimColor, Offset.Zero, Size(size.width, top))
+                drawRect(scrimColor, Offset(0f, bottom), Size(size.width, size.height - bottom))
+                drawRect(scrimColor, Offset(0f, top), Size(left, boxSide))
+                drawRect(scrimColor, Offset(right, top), Size(size.width - right, boxSide))
+
+                // Subtle frame border
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.25f),
+                    topLeft = Offset(left, top),
+                    size = Size(boxSide, boxSide),
+                    cornerRadius = CornerRadius(24f, 24f),
+                    style = Stroke(width = 2f),
+                )
+
+                // Bold emerald/cyan corner brackets
+                val bracketColor = if (scanLocked) Color(0xFF10B981) else Color(0xFF38BDF8)
+                val cornerLen = boxSide * 0.14f
+                val sw = 8f
+                // Top-Left
+                drawLine(bracketColor, Offset(left, top + cornerLen), Offset(left, top), strokeWidth = sw, cap = StrokeCap.Round)
+                drawLine(bracketColor, Offset(left, top), Offset(left + cornerLen, top), strokeWidth = sw, cap = StrokeCap.Round)
+                // Top-Right
+                drawLine(bracketColor, Offset(right - cornerLen, top), Offset(right, top), strokeWidth = sw, cap = StrokeCap.Round)
+                drawLine(bracketColor, Offset(right, top), Offset(right, top + cornerLen), strokeWidth = sw, cap = StrokeCap.Round)
+                // Bottom-Left
+                drawLine(bracketColor, Offset(left, bottom - cornerLen), Offset(left, bottom), strokeWidth = sw, cap = StrokeCap.Round)
+                drawLine(bracketColor, Offset(left, bottom), Offset(left + cornerLen, bottom), strokeWidth = sw, cap = StrokeCap.Round)
+                // Bottom-Right
+                drawLine(bracketColor, Offset(right - cornerLen, bottom), Offset(right, bottom), strokeWidth = sw, cap = StrokeCap.Round)
+                drawLine(bracketColor, Offset(right, bottom), Offset(right, bottom - cornerLen), strokeWidth = sw, cap = StrokeCap.Round)
+
+                // Smooth animated laser scan line
+                if (!scanLocked) {
+                    val lineY = top + 16f + (boxSide - 32f) * scanLineProgress
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, Color(0xFF38BDF8), Color(0xFF34D399), Color.Transparent),
+                            startX = left + 12f,
+                            endX = right - 12f,
+                        ),
+                        start = Offset(left + 12f, lineY),
+                        end = Offset(right - 12f, lineY),
+                        strokeWidth = 4.5f,
+                        cap = StrokeCap.Round,
+                    )
+                }
+
+                // Tap-to-focus visual ring
+                focusTapOffset?.let { pt ->
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.85f),
+                        radius = 42f,
+                        center = pt,
+                        style = Stroke(width = 3f),
+                    )
+                }
+            }
         } else {
             Column(
                 modifier = Modifier
@@ -218,27 +478,154 @@ fun QrCodeScannerOverlay(
                 Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
                     Text(trEnNow("Kamera İzni Ver", "Grant Camera Permission"))
                 }
+                if (allowGalleryImport) {
+                    OutlinedButton(onClick = {
+                        VaultSessionManager.markSystemPickerLaunched()
+                        galleryQrPicker.launch("image/*")
+                    }) {
+                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = Color.White)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(trEnNow("Galeriden QR Görseli Seç", "Scan QR from Gallery Image"), color = Color.White)
+                    }
+                }
             }
         }
 
-        // Top Bar Overlay
+        // Top Bar Overlay (Title + Flashlight Toggle + Close)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.55f))
-                .padding(horizontal = 12.dp, vertical = 18.dp),
+                .background(Color.Black.copy(alpha = 0.62f))
+                .padding(horizontal = 12.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, color = Color.White, fontWeight = FontWeight.Bold)
-                val sub = multipartStatus ?: statusSubtitle
-                if (!sub.isNullOrBlank()) {
-                    Text(sub, color = Color(0xFF34D399), style = MaterialTheme.typography.bodySmall)
+                val sub = multipartStatus ?: statusSubtitle ?: trEnNow(
+                    "QR kodu çerçevenin içine hizalayın · Odaklamak için dokunun",
+                    "Align QR code inside frame · Tap anywhere to focus"
+                )
+                Text(sub, color = Color(0xFF34D399), style = MaterialTheme.typography.bodySmall)
+            }
+            if (hasFlash && hasCameraPermission) {
+                IconButton(onClick = {
+                    val next = !torchEnabled
+                    torchEnabled = next
+                    runCatching { cameraRef.get()?.cameraControl?.enableTorch(next) }
+                }) {
+                    Icon(
+                        imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                        contentDescription = trEnNow("Flaş", "Flashlight"),
+                        tint = if (torchEnabled) Color(0xFFFACC15) else Color.White,
+                    )
                 }
             }
             IconButton(onClick = onDismiss) {
                 Icon(Icons.Rounded.Close, contentDescription = trEnNow("Kapat", "Close"), tint = Color.White)
+            }
+        }
+
+        // Bottom Controls (Feedback Toast + Zoom 1x/2x + Gallery QR Picker)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            feedbackBanner?.let { msg ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF1E293B).copy(alpha = 0.92f),
+                ) {
+                    Text(
+                        text = msg,
+                        color = Color(0xFFFDE047),
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    )
+                }
+            }
+            if (hasCameraPermission) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = Color.Black.copy(alpha = 0.65f),
+                        onClick = {
+                            val nextStep = (zoomStep + 1) % 3
+                            zoomStep = nextStep
+                            val target = when (nextStep) {
+                                1 -> 1.6f
+                                2 -> 2.2f
+                                else -> 1.0f
+                            }
+                            runCatching {
+                                val cam = cameraRef.get() ?: return@runCatching
+                                val maxZ = cam.cameraInfo.zoomState.value?.maxZoomRatio ?: 2.2f
+                                cam.cameraControl.setZoomRatio(minOf(target, maxZ))
+                            }
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(Icons.Rounded.ZoomIn, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Text(
+                                when (zoomStep) {
+                                    1 -> "1.6×"
+                                    2 -> "2.2×"
+                                    else -> "1×"
+                                },
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                    if (allowGalleryImport) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = Color.Black.copy(alpha = 0.65f),
+                            onClick = {
+                                VaultSessionManager.markSystemPickerLaunched()
+                                galleryQrPicker.launch("image/*")
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                Text(trEnNow("Galeri", "Gallery"), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                    if (onPasteLinkManually != null) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = Color.Black.copy(alpha = 0.65f),
+                            onClick = onPasteLinkManually,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                Text(trEnNow("Bağlantı", "Paste Link"), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

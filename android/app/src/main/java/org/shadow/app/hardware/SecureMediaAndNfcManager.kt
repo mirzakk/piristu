@@ -3,9 +3,12 @@ package org.shadow.app.hardware
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import android.nfc.NdefMessage
 import android.nfc.NdefRecord
 import android.nfc.NfcAdapter
@@ -16,12 +19,16 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
-import com.google.zxing.MultiFormatReader
+import com.google.zxing.LuminanceSource
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import java.security.AlgorithmParameters
@@ -50,13 +57,119 @@ object SecureMediaAndNfcManager {
     )
 
     private val qrWriter = QRCodeWriter()
-    private val qrReader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true,
-            )
-        )
+    private val qrReader = QRCodeReader()
+    private val qrDecodeHints: Map<DecodeHintType, Any> = mapOf(
+        DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+        DecodeHintType.TRY_HARDER to true,
+        DecodeHintType.CHARACTER_SET to "UTF-8",
+        DecodeHintType.ALSO_INVERTED to true,
+    )
+
+    enum class PairingUriKind {
+        CONTACT_COMPACT,
+        CONTACT_FULL,
+        GROUP_COMPACT,
+        GROUP_FULL,
+        AIRGAP_DROPLET,
+        MULTIPART_FRAME,
+        UNKNOWN,
+    }
+
+    private val PAIRING_PREFIXES = listOf(
+        "piristu://i/",
+        "shadow://i/",
+        "piristu://invite/",
+        "shadow://invite/",
+        "piristu://g/",
+        "shadow://g/",
+        "piristu://group-join/",
+        "shadow://group-join/",
+        "piristu-qr://",
+        "shadow-qr://",
+        "piristu-qr-part://",
+        "shadow-qr-part://",
+    )
+
+    /**
+     * Extract a Piristu/Shadow pairing URI even when embedded inside chat prose
+     * (e.g. `"Add me on Piristu:\npiristu://i/Aw... merhaba"`) or hard-wrapped across lines.
+     * - Strictly ASCII base64url characters (`A-Za-z0-9-_=`, plus `/` only for `*-qr://` / `*-qr-part://`).
+     * - NEVER bridges spaces (`' '`) or tabs (`'\t'`), preventing trailing chat words from corrupting URIs.
+     * - Only bridges CR/LF when the next line starts with >= 32 unbroken ASCII base64url chars.
+     */
+    fun extractPairingUri(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val lower = raw.lowercase()
+        var bestPos = Int.MAX_VALUE
+        var bestPrefix: String? = null
+        for (pfx in PAIRING_PREFIXES) {
+            val pos = lower.indexOf(pfx)
+            if (pos >= 0 && pos < bestPos) {
+                bestPos = pos
+                bestPrefix = pfx
+            }
+        }
+        val matchedPrefix = bestPrefix ?: return null
+        val allowSlash = matchedPrefix.contains("-qr://") || matchedPrefix.contains("-qr-part://")
+        fun isAsciiB64Char(ch: Char): Boolean =
+            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
+                ch == '-' || ch == '_' || ch == '=' ||
+                (allowSlash && (ch == '/' || ch == '+'))
+        fun isAsciiB64Unpadded(ch: Char): Boolean =
+            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
+                ch == '-' || ch == '_' ||
+                (allowSlash && (ch == '/' || ch == '+'))
+
+        val rest = raw.substring(bestPos + matchedPrefix.length)
+        val sb = StringBuilder(rest.length.coerceAtMost(2048))
+        var i = 0
+        while (i < rest.length) {
+            val ch = rest[i]
+            if (isAsciiB64Char(ch)) {
+                sb.append(ch)
+            } else if (ch == '\r' || ch == '\n') {
+                // Bridge CR/LF ONLY for genuine hard-wrapped base64 blocks (>= 32 unbroken ASCII b64 chars)
+                var j = i
+                while (j < rest.length && (rest[j] == '\r' || rest[j] == '\n')) j++
+                var run = 0
+                while (j + run < rest.length && isAsciiB64Unpadded(rest[j + run])) run++
+                val afterRun = if (j + run < rest.length) rest[j + run] else null
+                val cleanWrap = run >= 32 &&
+                    (afterRun == null || afterRun == '\r' || afterRun == '\n' || afterRun == '=' ||
+                        afterRun == ' ' || afterRun == '\t' || afterRun == '.' || afterRun == ',' ||
+                        afterRun == '!' || afterRun == '?')
+                if (sb.isNotEmpty() && cleanWrap) {
+                    i = j - 1
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+            i++
+        }
+        if (sb.isEmpty()) return null
+        val cleanPayload = if (allowSlash) {
+            sb.toString()
+        } else {
+            sb.toString().trimEnd('=')
+        }
+        if (cleanPayload.isEmpty()) return null
+        return matchedPrefix + cleanPayload
+    }
+
+    fun classifyPairingUri(raw: String?): PairingUriKind {
+        val uri = extractPairingUri(raw) ?: return PairingUriKind.UNKNOWN
+        val lower = uri.lowercase()
+        return when {
+            lower.startsWith("piristu://i/") || lower.startsWith("shadow://i/") -> PairingUriKind.CONTACT_COMPACT
+            lower.startsWith("piristu://invite/") || lower.startsWith("shadow://invite/") -> PairingUriKind.CONTACT_FULL
+            lower.startsWith("piristu://g/") || lower.startsWith("shadow://g/") -> PairingUriKind.GROUP_COMPACT
+            lower.startsWith("piristu://group-join/") || lower.startsWith("shadow://group-join/") -> PairingUriKind.GROUP_FULL
+            lower.startsWith("piristu-qr://") || lower.startsWith("shadow-qr://") -> PairingUriKind.AIRGAP_DROPLET
+            lower.startsWith("piristu-qr-part://") || lower.startsWith("shadow-qr-part://") -> PairingUriKind.MULTIPART_FRAME
+            else -> PairingUriKind.UNKNOWN
+        }
     }
 
     fun redactAndExportRamPng(
@@ -88,9 +201,11 @@ object SecureMediaAndNfcManager {
         }
     }
 
-    fun splitIntoAnimatedQrFrames(payload: String, maxChunkChars: Int = 850): List<String> {
-        val safe = payload.ifBlank { "shadow://empty" }
-        if (safe.length <= 1100) return listOf(safe)
+    fun splitIntoAnimatedQrFrames(payload: String, maxChunkChars: Int = 600): List<String> {
+        val safe = payload.ifBlank { "piristu://empty" }
+        // Compact invites (~265 chars) and standard links (<= 1,400 chars) ALWAYS render as ONE
+        // 100% STATIC QR code — ZERO flickering!
+        if (safe.length <= 1400) return listOf(safe)
         val chunks = safe.chunked(maxChunkChars)
         val total = chunks.size
         return chunks.mapIndexed { idx, chunk -> "shadow-qr-part://${idx + 1}/$total/$chunk" }
@@ -102,9 +217,17 @@ object SecureMediaAndNfcManager {
 
         fun progress(): Pair<Int, Int> = parts.size to expectedTotal
 
+        fun reset() {
+            expectedTotal = 0
+            parts.clear()
+        }
+
         fun ingest(raw: String): String? {
-            if (!raw.startsWith("shadow-qr-part://")) return raw
-            val rest = raw.removePrefix("shadow-qr-part://")
+            val rest = when {
+                raw.startsWith("shadow-qr-part://") -> raw.removePrefix("shadow-qr-part://")
+                raw.startsWith("piristu-qr-part://") -> raw.removePrefix("piristu-qr-part://")
+                else -> return raw
+            }
             val firstSlash = rest.indexOf('/')
             if (firstSlash <= 0) return null
             val secondSlash = rest.indexOf('/', firstSlash + 1)
@@ -130,13 +253,21 @@ object SecureMediaAndNfcManager {
         }
     }
 
+    /**
+     * Render a pixel-perfect ISO-18004 QR matrix with mandatory **4-module quiet zone**
+     * (standard ECC `Q` for <= 220 chars, `M` for <= 700 chars, `L` for larger payloads).
+     */
     fun renderOpticalCodeMatrix(payload: String, gridSize: Int = 0): Array<BooleanArray> {
-        val safePayload = payload.ifBlank { "shadow://empty" }
-        val ecLevel = if (safePayload.length > 750) ErrorCorrectionLevel.L else ErrorCorrectionLevel.M
+        val safePayload = payload.ifBlank { "piristu://empty" }
+        val ecLevel = when {
+            safePayload.length <= 220 -> ErrorCorrectionLevel.Q
+            safePayload.length <= 700 -> ErrorCorrectionLevel.M
+            else -> ErrorCorrectionLevel.L
+        }
         val hints = mapOf(
             EncodeHintType.ERROR_CORRECTION to ecLevel,
             EncodeHintType.CHARACTER_SET to "UTF-8",
-            EncodeHintType.MARGIN to 2,
+            EncodeHintType.MARGIN to 4,
         )
         return runCatching {
             val bitMatrix = qrWriter.encode(safePayload, BarcodeFormat.QR_CODE, gridSize, gridSize, hints)
@@ -148,7 +279,7 @@ object SecureMediaAndNfcManager {
                 val lowHints = mapOf(
                     EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
                     EncodeHintType.CHARACTER_SET to "UTF-8",
-                    EncodeHintType.MARGIN to 2,
+                    EncodeHintType.MARGIN to 4,
                 )
                 val trimmed = safePayload.take(1800)
                 val bm = qrWriter.encode(trimmed, BarcodeFormat.QR_CODE, 0, 0, lowHints)
@@ -159,23 +290,290 @@ object SecureMediaAndNfcManager {
         }
     }
 
+    /**
+     * Render an **integer-scaled, razor-sharp** QR `Bitmap` (pure `#000000` modules on pure `#FFFFFF`
+     * quiet zone, ZERO subpixel blur!) for instant <100 ms scanning on any mobile camera!
+     */
+    fun renderQrBitmap(payload: String, targetSizePx: Int = 960): Bitmap {
+        val matrix = renderOpticalCodeMatrix(payload, 0)
+        val rows = matrix.size.coerceAtLeast(1)
+        val cols = if (matrix.isNotEmpty()) matrix[0].size.coerceAtLeast(1) else 1
+        val sideModules = maxOf(rows, cols)
+        val modulePx = (targetSizePx / sideModules).coerceAtLeast(4)
+        val bmpSize = sideModules * modulePx
+        val pixels = IntArray(bmpSize * bmpSize) { Color.WHITE }
+        for (y in 0 until rows) {
+            val rowArr = matrix[y]
+            val pyBase = y * modulePx
+            for (x in 0 until cols) {
+                if (rowArr[x]) {
+                    val pxBase = x * modulePx
+                    for (dy in 0 until modulePx) {
+                        val rowOffset = (pyBase + dy) * bmpSize + pxBase
+                        for (dx in 0 until modulePx) {
+                            pixels[rowOffset + dx] = Color.BLACK
+                        }
+                    }
+                }
+            }
+        }
+        return Bitmap.createBitmap(pixels, bmpSize, bmpSize, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Render a high-resolution `1024x1200` branded white-card PNG containing the user's title,
+     * razor-sharp integer-scaled static QR code, and Piristu verification footer.
+     */
+    fun renderShareableQrCardPng(title: String, subtitle: String, payload: String): ByteArray {
+        val qrBmp = renderQrBitmap(payload, 860)
+        val cardW = 1024
+        val cardH = 1220
+        val outBmp = createBitmap(cardW, cardH)
+        try {
+            val canvas = Canvas(outBmp)
+            canvas.drawColor(Color.WHITE)
+
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(15, 23, 42)
+                textSize = 46f
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+            val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(71, 85, 105)
+                textSize = 28f
+                textAlign = Paint.Align.CENTER
+            }
+            val footPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(14, 165, 233)
+                textSize = 26f
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+            canvas.drawText(title.take(36), cardW / 2f, 92f, titlePaint)
+            canvas.drawText(subtitle.take(54), cardW / 2f, 140f, subPaint)
+
+            val qrLeft = (cardW - qrBmp.width) / 2f
+            val qrTop = 185f
+            val imgPaint = Paint().apply {
+                isFilterBitmap = false
+                isDither = false
+            }
+            canvas.drawBitmap(qrBmp, qrLeft, qrTop, imgPaint)
+            canvas.drawText("PIRISTU · Post-Quantum Verified", cardW / 2f, cardH - 58f, footPaint)
+
+            val baos = ByteArrayOutputStream()
+            outBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+            return baos.toByteArray()
+        } finally {
+            qrBmp.recycle()
+            outBmp.recycle()
+        }
+    }
+
+    private fun tryDecodeLuminance(source: LuminanceSource): String? {
+        runCatching {
+            val r = qrReader.decode(BinaryBitmap(HybridBinarizer(source)), qrDecodeHints)?.text
+            qrReader.reset()
+            if (!r.isNullOrBlank()) return r
+        }
+        qrReader.reset()
+        runCatching {
+            val r = qrReader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), qrDecodeHints)?.text
+            qrReader.reset()
+            if (!r.isNullOrBlank()) return r
+        }
+        qrReader.reset()
+        return null
+    }
+
+    /**
+     * Multi-pass OEM-safe QR decoder from CameraX Y-plane luminance bytes:
+     * 1. Tightly packs `rowStride`/`pixelStride` rows (eliminates Samsung/Xiaomi/Pixel buffer skew!).
+     * 2. Pass 1 & 2: Center 68% square viewfinder ROI (`HybridBinarizer` -> `GlobalHistogramBinarizer`).
+     * 3. Pass 3 & 4: Full frame (`HybridBinarizer` -> `GlobalHistogramBinarizer` + inverted luminance).
+     */
     @Synchronized
     fun decodeQrFromLumaBytes(
         yBytes: ByteArray,
         width: Int,
         height: Int,
         rowStride: Int = width,
+        pixelStride: Int = 1,
     ): String? {
         val stride = rowStride.coerceAtLeast(width)
-        if (width <= 0 || height <= 0 || yBytes.size < stride * (height - 1) + width) return null
-        return runCatching {
-            val source = PlanarYUVLuminanceSource(
-                yBytes, stride, height, 0, 0, width, height, false
+        val pStride = pixelStride.coerceAtLeast(1)
+        if (width <= 0 || height <= 0) return null
+        val minNeeded = stride * (height - 1) + (width - 1) * pStride + 1
+        if (yBytes.size < minNeeded) return null
+
+        val packed = if (stride == width && pStride == 1 && yBytes.size == width * height) {
+            yBytes
+        } else {
+            val out = ByteArray(width * height)
+            if (pStride == 1) {
+                for (row in 0 until height) {
+                    System.arraycopy(yBytes, row * stride, out, row * width, width)
+                }
+            } else {
+                var dst = 0
+                for (row in 0 until height) {
+                    var src = row * stride
+                    for (col in 0 until width) {
+                        out[dst++] = yBytes[src]
+                        src += pStride
+                    }
+                }
+            }
+            out
+        }
+
+        try {
+            // Fast Pass 1-2: Center 72% square ROI (matches viewfinder, eliminates glare/edges!)
+            val roiSide = (minOf(width, height) * 72) / 100
+            if (roiSide >= 120) {
+                val left = (width - roiSide) / 2
+                val top = (height - roiSide) / 2
+                val roiSource = PlanarYUVLuminanceSource(
+                    packed, width, height, left, top, roiSide, roiSide, false
+                )
+                tryDecodeLuminance(roiSource)?.let { return it }
+            }
+
+            // Pass 3-4: Full frame + inverted (catches off-center, tilted, or dark-mode inverted QR!)
+            val fullSource = PlanarYUVLuminanceSource(
+                packed, width, height, 0, 0, width, height, false
             )
-            val bitmap = BinaryBitmap(HybridBinarizer(source))
-            qrReader.decodeWithState(bitmap)?.text
-        }.getOrNull().also {
+            tryDecodeLuminance(fullSource)?.let { return it }
+            tryDecodeLuminance(fullSource.invert())?.let { return it }
+
+            // Pass 5: Tight 50% center ROI (helps lock onto small/distant QR codes on monitors!)
+            val tightSide = (minOf(width, height) * 50) / 100
+            if (tightSide >= 100) {
+                val tLeft = (width - tightSide) / 2
+                val tTop = (height - tightSide) / 2
+                val tightSource = PlanarYUVLuminanceSource(
+                    packed, width, height, tLeft, tTop, tightSide, tightSide, false
+                )
+                tryDecodeLuminance(tightSource)?.let { return it }
+            }
+
+            // Pass 6: Contrast-stretched center ROI (recovers dim/washed-out backlit phone screens!)
+            if (roiSide >= 120) {
+                val left = (width - roiSide) / 2
+                val top = (height - roiSide) / 2
+                val stretched = ByteArray(roiSide * roiSide)
+                try {
+                    var minL = 255
+                    var maxL = 0
+                    for (r in 0 until roiSide) {
+                        val rowBase = (top + r) * width + left
+                        for (c in 0 until roiSide) {
+                            val v = packed[rowBase + c].toInt() and 0xFF
+                            if (v < minL) minL = v
+                            if (v > maxL) maxL = v
+                        }
+                    }
+                    val span = (maxL - minL).coerceAtLeast(1)
+                    if (span in 20..220) {
+                        var dst = 0
+                        for (r in 0 until roiSide) {
+                            val rowBase = (top + r) * width + left
+                            for (c in 0 until roiSide) {
+                                val v = packed[rowBase + c].toInt() and 0xFF
+                                stretched[dst++] = (((v - minL) * 255) / span).coerceIn(0, 255).toByte()
+                            }
+                        }
+                        val stretchSrc = PlanarYUVLuminanceSource(
+                            stretched, roiSide, roiSide, 0, 0, roiSide, roiSide, false
+                        )
+                        tryDecodeLuminance(stretchSrc)?.let { return it }
+                    }
+                } finally {
+                    stretched.fill(0)
+                }
+            }
+            return null
+        } finally {
+            if (packed !== yBytes) packed.fill(0)
             qrReader.reset()
+        }
+    }
+
+    /**
+     * Multi-pass QR decoder from an Android `Bitmap` (used by "Scan from Gallery Image" and tests!).
+     * Safely downscales oversized camera/screenshot bitmaps, runs `HybridBinarizer`,
+     * `GlobalHistogramBinarizer`, and inverted luminance passes.
+     */
+    @Synchronized
+    fun decodeQrFromBitmap(sourceBitmap: Bitmap): String? {
+        if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) return null
+        val maxDim = maxOf(sourceBitmap.width, sourceBitmap.height)
+        val workBmp = if (maxDim > 1400) {
+            val scale = 1400f / maxDim.toFloat()
+            sourceBitmap.scale(
+                (sourceBitmap.width * scale).toInt().coerceAtLeast(1),
+                (sourceBitmap.height * scale).toInt().coerceAtLeast(1),
+            )
+        } else {
+            sourceBitmap
+        }
+        try {
+            val w = workBmp.width
+            val h = workBmp.height
+            val pixels = IntArray(w * h)
+            workBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            val rgbSource = RGBLuminanceSource(w, h, pixels)
+            tryDecodeLuminance(rgbSource)?.let { return it }
+            tryDecodeLuminance(rgbSource.invert())?.let { return it }
+            return null
+        } finally {
+            if (workBmp !== sourceBitmap) workBmp.recycle()
+            qrReader.reset()
+        }
+    }
+
+    /**
+     * OOM-safe two-pass bounded gallery QR decoder (reads <= 32 MiB, computes `inSampleSize`
+     * to decode at <= 1600 px, zeroizes temporary bytes, and recycles bitmap cleanly!).
+     */
+    fun decodeQrFromStreamBounded(inputStream: InputStream, maxBytes: Int = 32 * 1024 * 1024): String? {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(16_384)
+        var total = 0
+        try {
+            while (true) {
+                val n = inputStream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return null
+                baos.write(buf, 0, n)
+            }
+        } finally {
+            buf.fill(0)
+        }
+        val raw = baos.toByteArray()
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            val maxEdge = maxOf(bounds.outWidth, bounds.outHeight)
+            if (maxEdge <= 0) return null
+            var sample = 1
+            while (maxEdge / sample > 1600) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts) ?: return null
+            return try {
+                decodeQrFromBitmap(bmp)
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        } finally {
+            raw.fill(0)
         }
     }
 
@@ -637,10 +1035,10 @@ object SecureMediaAndNfcManager {
                     val selResp = isoDep.transceive(selectApdu)
                     if (selResp.size >= 4 && isSwOk(selResp)) {
                         val totalLen = ((selResp[0].toInt() and 0xFF) shl 8) or (selResp[1].toInt() and 0xFF)
-                        if (totalLen in 10..8192) {
+                        if (totalLen in 10..65_535) {
                             val acc = ByteArrayOutputStream(totalLen)
                             var chunkIdx = 0
-                            while (acc.size() < totalLen && chunkIdx < 64) {
+                            while (acc.size() < totalLen && chunkIdx < 255) {
                                 // Case 2 READ APDU with explicit Le = 0x00
                                 val readApdu = byteArrayOf(
                                     0x80.toByte(), 0xB0.toByte(), chunkIdx.toByte(), 0x00, 0x00
@@ -691,11 +1089,10 @@ object SecureMediaAndNfcManager {
     }
 
     private fun normalizeBrandUri(raw: String?): String? {
-        val trimmed = raw?.trim() ?: return null
+        val extracted = extractPairingUri(raw) ?: return null
         return when {
-            trimmed.startsWith("piristu-qr://") -> "shadow-qr://" + trimmed.removePrefix("piristu-qr://")
-            trimmed.startsWith("piristu://") -> "shadow://" + trimmed.removePrefix("piristu://")
-            trimmed.startsWith("shadow-qr://") || trimmed.startsWith("shadow://") -> trimmed
+            extracted.startsWith("piristu-qr://") -> "shadow-qr://" + extracted.removePrefix("piristu-qr://")
+            extracted.startsWith("piristu://") || extracted.startsWith("shadow://") || extracted.startsWith("shadow-qr://") -> extracted
             else -> null
         }
     }

@@ -4,6 +4,9 @@ import org.shadow.app.ui.trEnNow
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.nfc.NfcAdapter
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -47,6 +50,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -69,12 +73,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.bridge.UiContact
+import org.shadow.app.bridge.UiInviteBundle
+import org.shadow.app.bridge.UiInvitePreview
+import org.shadow.app.hardware.SecureMediaAndNfcManager
+import org.shadow.app.hardware.ShadowHcePairingService
+import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.components.EmptyStateView
 import org.shadow.app.ui.components.QrCodeScannerOverlay
 import org.shadow.app.ui.components.QrProfileCardDialog
 import org.shadow.app.ui.components.ShadowAvatar
+import org.shadow.app.ui.theme.LocalShadowColors
 
 /**
  * Friendly WhatsApp / Signal Contacts Tab (`Kişiler`) with Favorites strip,
@@ -84,8 +95,10 @@ import org.shadow.app.ui.components.ShadowAvatar
 @Composable
 fun ContactsScreen(
     contacts: List<UiContact>,
-    generatedInviteUri: String?,
-    onCreateInvite: () -> Unit,
+    selfDisplayName: String = "",
+    generatedInviteBundle: UiInviteBundle?,
+    pendingCompactInviteCount: Int = 0,
+    onEnsureInvite: (forceNew: Boolean) -> Unit,
     onAcceptInvite: (uri: String, nickname: String, qrVerified: Boolean) -> Unit,
     onOpenChatWithContact: (UiContact) -> Unit,
     onOpenContactInfo: (UiContact) -> Unit,
@@ -95,6 +108,7 @@ fun ContactsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val ext = LocalShadowColors.current
     var searchQuery by remember { mutableStateOf("") }
     var showAddSheet by remember { mutableStateOf(false) }
     var showMyQrCard by remember { mutableStateOf(false) }
@@ -102,7 +116,51 @@ fun ContactsScreen(
     var showAcceptDialog by remember { mutableStateOf(false) }
     var incomingUri by remember { mutableStateOf("") }
     var nicknameInput by remember { mutableStateOf("") }
+    var invitePreview by remember { mutableStateOf<UiInvitePreview?>(null) }
+    var inviteValidationError by remember { mutableStateOf<String?>(null) }
     var nfcInfoVisible by remember { mutableStateOf(false) }
+
+    LaunchedEffect(incomingUri, showAcceptDialog) {
+        if (!showAcceptDialog || incomingUri.isBlank()) {
+            invitePreview = null
+            inviteValidationError = null
+            return@LaunchedEffect
+        }
+        val extracted = SecureMediaAndNfcManager.extractPairingUri(incomingUri)
+        if (extracted == null) {
+            invitePreview = null
+            inviteValidationError = trEnNow(
+                "Geçerli bir Piristu davet bağlantısı bulunamadı (piristu://i/... bekleniyor).",
+                "No valid Piristu invite link detected (expected piristu://i/...)."
+            )
+            return@LaunchedEffect
+        }
+        val preview = withContext(ShadowDispatchers.CryptoIo) {
+            ShadowCoreBridge.inspectInviteUri(extracted)
+        }
+        if (preview == null) {
+            invitePreview = null
+            inviteValidationError = trEnNow(
+                "Davet bağlantısı bozuk, eksik veya imzası geçersiz.",
+                "Invite link is truncated, corrupted, or has an invalid signature."
+            )
+        } else if (preview.isSelf) {
+            invitePreview = preview
+            inviteValidationError = trEnNow(
+                "Kendi davet bağlantınızı kendinize ekleyemezsiniz.",
+                "You cannot add your own invite link."
+            )
+        } else if (preview.isExpired) {
+            invitePreview = preview
+            inviteValidationError = trEnNow(
+                "Bu davet bağlantısının süresi dolmuş. Yeni bir davet isteyin.",
+                "This invite link has expired. Ask your contact for a fresh invite."
+            )
+        } else {
+            invitePreview = preview
+            inviteValidationError = null
+        }
+    }
 
     val inviteCardPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -127,7 +185,9 @@ fun ContactsScreen(
                         }
                     }.getOrNull()
                 }
-                if (!txt.isNullOrBlank()) incomingUri = txt
+                if (!txt.isNullOrBlank()) {
+                    incomingUri = SecureMediaAndNfcManager.extractPairingUri(txt) ?: txt
+                }
             }
         }
     }
@@ -141,17 +201,25 @@ fun ContactsScreen(
 
     if (showQrScanner) {
         QrCodeScannerOverlay(
-            title = trEnNow("Kişi Davet QR Kodunu Tara", "Scan Contact Invite QR Code"),
+            title = trEnNow("Piristu QR Kodunu Tara", "Scan Piristu QR Code"),
+            onPasteLinkManually = {
+                showQrScanner = false
+                showAcceptDialog = true
+            },
             onQrScanned = { rawScanned ->
                 showQrScanner = false
-                val scanned = rawScanned.trim().let {
-                    if (it.startsWith("piristu://")) "shadow://" + it.removePrefix("piristu://") else it
-                }
-                if (scanned.startsWith("shadow://invite/")) {
-                    onAcceptInvite(scanned, "", true)
-                } else {
-                    incomingUri = scanned
-                    showAcceptDialog = true
+                val extracted = SecureMediaAndNfcManager.extractPairingUri(rawScanned) ?: rawScanned.trim()
+                when (SecureMediaAndNfcManager.classifyPairingUri(extracted)) {
+                    SecureMediaAndNfcManager.PairingUriKind.CONTACT_COMPACT,
+                    SecureMediaAndNfcManager.PairingUriKind.CONTACT_FULL,
+                    SecureMediaAndNfcManager.PairingUriKind.GROUP_COMPACT,
+                    SecureMediaAndNfcManager.PairingUriKind.GROUP_FULL -> {
+                        onAcceptInvite(extracted, "", true)
+                    }
+                    else -> {
+                        incomingUri = extracted
+                        showAcceptDialog = true
+                    }
                 }
             },
             onDismiss = { showQrScanner = false },
@@ -177,8 +245,11 @@ fun ContactsScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 title = { Text(trEnNow("Kişiler", "Contacts"), fontWeight = FontWeight.Bold) },
                 actions = {
+                    IconButton(onClick = { showQrScanner = true }) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = trEnNow("QR Tara", "Scan QR"))
+                    }
                     IconButton(onClick = {
-                        onCreateInvite()
+                        onEnsureInvite(false)
                         showMyQrCard = true
                     }) {
                         Icon(Icons.Rounded.QrCode, contentDescription = trEnNow("QR Kodum", "My QR Code"))
@@ -202,6 +273,26 @@ fun ContactsScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            if (pendingCompactInviteCount > 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = trEnNow(
+                            "⏳ $pendingCompactInviteCount davet anonimlik ağı üzerinden otomatik doğrulanıyor...",
+                            "⏳ $pendingCompactInviteCount invite(s) automatically completing over anonymity network..."
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
             if (contacts.isNotEmpty()) {
                 OutlinedTextField(
                     value = searchQuery,
@@ -336,17 +427,17 @@ fun ContactsScreen(
                 )
                 ListItem(
                     headlineContent = { Text(trEnNow("QR Kodumu Göster & Paylaş", "Show & Share My QR Code"), fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text(trEnNow("Arkadaşınız QR kodunuzu tarayarak veya davet bağlantısıyla sizi eklesin", "Let a friend add you by scanning your QR code or opening your invite link")) },
+                    supportingContent = { Text(trEnNow("Sabit yüksek kontrastlı QR kod veya kısa davet bağlantısı paylaşın", "Show your crisp static QR code or share a short invite link")) },
                     leadingContent = { Icon(Icons.Rounded.QrCode, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
-                        onCreateInvite()
+                        onEnsureInvite(false)
                         showMyQrCard = true
                     },
                 )
                 ListItem(
-                    headlineContent = { Text(trEnNow("Kamera ile QR Kod Tara", "Scan QR Code with Camera"), fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text(trEnNow("Arkadaşınızın ekranındaki QR kodu kamerayla tarayarak yüz yüze doğrulayın", "Scan your friend’s QR code in person for verified pairing")) },
+                    headlineContent = { Text(trEnNow("Kamera veya Galeriden QR Tara", "Scan QR from Camera or Gallery"), fontWeight = FontWeight.Medium) },
+                    supportingContent = { Text(trEnNow("Arkadaşınızın ekranındaki veya galerinizdeki QR kodu tarayarak doğrulayın", "Scan your friend’s screen or a saved QR image for verified pairing")) },
                     leadingContent = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
@@ -355,30 +446,26 @@ fun ContactsScreen(
                 )
                 ListItem(
                     headlineContent = { Text(trEnNow("Davet Bağlantısı ile Ekle", "Add via Invite Link"), fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text(trEnNow("Size gönderilen davet bağlantısını panodan tek tıkla kabul edin", "Accept an invite link from your clipboard in one tap")) },
+                    supportingContent = { Text(trEnNow("Size gönderilen kısa piristu://i/... bağlantısını panodan tek tıkla kabul edin", "Accept a short piristu://i/... invite link from clipboard in one tap")) },
                     leadingContent = { Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
-                        // Auto-detect invite from clipboard for 1-tap UX (accepts both piristu:// and shadow://)
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val rawClip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
-                        val clip = if (rawClip.startsWith("piristu://")) {
-                            "shadow://" + rawClip.removePrefix("piristu://")
-                        } else {
-                            rawClip
-                        }
-                        if (clip.startsWith("shadow://invite/")) {
-                            incomingUri = clip
+                        val rawClip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                        val extracted = SecureMediaAndNfcManager.extractPairingUri(rawClip)
+                        if (extracted != null) {
+                            incomingUri = extracted
                         }
                         showAcceptDialog = true
                     },
                 )
                 ListItem(
                     headlineContent = { Text(trEnNow("NFC ile Dokundurarak Eşleş", "Tap-to-Pair via NFC"), fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text(trEnNow("İki telefonu arka arkaya yaklaştırın, yüz yüze doğrulama otomatik yapılsın", "Hold two phones back-to-back for automatic verified pairing")) },
+                    supportingContent = { Text(trEnNow("İki telefonu arka arkaya yaklaştırın (~265 B anlık HCE eşleşme)", "Hold two phones back-to-back (~265 B instant HCE pairing)")) },
                     leadingContent = { Icon(Icons.Rounded.Nfc, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
+                        onEnsureInvite(false)
                         nfcInfoVisible = true
                     },
                 )
@@ -389,29 +476,38 @@ fun ContactsScreen(
     if (showMyQrCard) {
         QrProfileCardDialog(
             title = trEnNow("Kişisel Davet Kartım", "My Personal Invite Card"),
-            subtitle = trEnNow("Bu QR kodu arkadaşınıza okutun veya Paylaş butonuyla güvenli davet bağlantısı gönderin.", "Show this QR code to your contact or tap Share to send an encrypted invite link."),
-            payloadUri = generatedInviteUri ?: "shadow://invite/hazirlaniyor",
-            onRegenerate = onCreateInvite,
+            subtitle = trEnNow("Bu sabit QR kodu arkadaşınıza okutun veya kısa bağlantıyı paylaşın.", "Let your friend scan this static QR code or share the short invite link."),
+            payloadUri = generatedInviteBundle?.uri ?: "shadow://invite/hazirlaniyor",
+            offlineCardUri = generatedInviteBundle?.offlineUri,
+            ownerName = selfDisplayName.ifBlank { generatedInviteBundle?.displayName },
+            onScanCode = {
+                showMyQrCard = false
+                showQrScanner = true
+            },
+            onRegenerate = { onEnsureInvite(true) },
             onDismiss = { showMyQrCard = false },
         )
     }
 
     if (showAcceptDialog) {
+        val canSubmit = incomingUri.isNotBlank() && inviteValidationError == null && invitePreview != null
         AlertDialog(
             onDismissRequest = { showAcceptDialog = false },
-            title = { Text(trEnNow("Davet Kabul Et", "Accept Invite"), fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("Davet Bağlantısı Kabul Et", "Accept Invite Link"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = nicknameInput,
-                        onValueChange = { nicknameInput = it },
-                        label = { Text(trEnNow("Kişi Adı (İsteğe bağlı)", "Contact Name (Optional)")) },
-                        placeholder = { Text(trEnNow("Örn. Ahmet", "e.g., Alex")) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (invitePreview?.kind != "group") {
+                        OutlinedTextField(
+                            value = nicknameInput,
+                            onValueChange = { nicknameInput = it },
+                            label = { Text(trEnNow("Kişi Adı (İsteğe bağlı)", "Contact Name (Optional)")) },
+                            placeholder = { Text(invitePreview?.displayName?.ifBlank { trEnNow("Örn. Ahmet", "e.g., Alex") } ?: trEnNow("Örn. Ahmet", "e.g., Alex")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     if (incomingUri.length > 512) {
-                        androidx.compose.material3.Surface(
+                        Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                             modifier = Modifier.fillMaxWidth(),
@@ -422,7 +518,7 @@ fun ContactsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = trEnNow("✓ Davet Kartı Yüklendi (${(incomingUri.length + 512) / 1024} KB · Quad-PQXDH)", "✓ Invite Card Loaded (${(incomingUri.length + 512) / 1024} KB · Quad-PQXDH)"),
+                                    text = trEnNow("✓ Çevrimdışı PQ Davet Kartı (${(incomingUri.length + 512) / 1024} KB)", "✓ Offline PQ Invite Card (${(incomingUri.length + 512) / 1024} KB)"),
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -437,23 +533,78 @@ fun ContactsScreen(
                         OutlinedTextField(
                             value = incomingUri,
                             onValueChange = { incomingUri = it },
-                            label = { Text(trEnNow("Davet Bağlantısı", "Invite Link")) },
-                            placeholder = { Text(trEnNow("Panodan yapıştırın...", "Paste from clipboard...")) },
+                            label = { Text(trEnNow("Davet Bağlantısı (piristu://i/...)", "Invite Link (piristu://i/...)")) },
+                            placeholder = { Text(trEnNow("Bağlantıyı veya mesajı yapıştırın...", "Paste invite link or message...")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    OutlinedButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
-                            if (clip.isNotBlank()) incomingUri = clip
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(trEnNow("Panodan Yapıştır", "Paste from Clipboard"))
+
+                    // Live cryptographic signature & kind preview badge!
+                    inviteValidationError?.let { err ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "⚠ $err",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    } ?: invitePreview?.let { prev ->
+                        val kindLabel = if (prev.kind == "group") {
+                            trEnNow("Grup Daveti", "Group Invite")
+                        } else {
+                            trEnNow("Kişi Daveti", "Contact Invite")
+                        }
+                        val fmtLabel = if (prev.format == "compact") {
+                            trEnNow("Kısa PQ", "Compact PQ")
+                        } else {
+                            trEnNow("Çevrimdışı Tam PQ", "Offline Full PQ")
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ext.verifiedGreen.copy(alpha = 0.14f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "✓ $kindLabel · ${prev.displayName.ifBlank { trEnNow("Doğrulanmış", "Verified") }} ($fmtLabel)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ext.verifiedGreen,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val rawClip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                val extracted = SecureMediaAndNfcManager.extractPairingUri(rawClip)
+                                incomingUri = extracted ?: rawClip.trim()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(trEnNow("Yapıştır", "Paste"), maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showAcceptDialog = false
+                                showQrScanner = true
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(trEnNow("QR Tara", "Scan QR"), maxLines = 1)
+                        }
                     }
                     OutlinedButton(
                         onClick = {
@@ -462,37 +613,124 @@ fun ContactsScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(trEnNow("Kart Dosyası Seç (.shadowcard)", "Select Card File (.shadowcard)"))
+                        Text(trEnNow("Çevrimdışı Kart Dosyası Seç (.shadowcard)", "Select Offline Card File (.shadowcard)"), fontSize = 12.sp)
                     }
                 }
             },
             confirmButton = {
                 Button(
+                    enabled = canSubmit,
                     onClick = {
-                        if (incomingUri.isNotBlank()) {
-                            onAcceptInvite(incomingUri.trim(), nicknameInput.trim(), false)
+                        val extracted = SecureMediaAndNfcManager.extractPairingUri(incomingUri) ?: incomingUri.trim()
+                        if (extracted.isNotBlank()) {
+                            onAcceptInvite(extracted, nicknameInput.trim(), false)
                             incomingUri = ""
                             nicknameInput = ""
                             showAcceptDialog = false
                         }
                     },
-                ) { Text(trEnNow("Kişiyi Ekle", "Add Contact")) }
+                ) {
+                    Text(
+                        if (invitePreview?.kind == "group") trEnNow("Gruba Katıl", "Join Group")
+                        else trEnNow("Kişiyi Ekle", "Add Contact")
+                    )
+                }
             },
             dismissButton = {
-                TextButton(onClick = { showAcceptDialog = false }) { Text(trEnNow("İptal", "Cancel")) }
+                TextButton(onClick = {
+                    incomingUri = ""
+                    nicknameInput = ""
+                    invitePreview = null
+                    inviteValidationError = null
+                    showAcceptDialog = false
+                }) { Text(trEnNow("İptal", "Cancel")) }
             },
         )
     }
 
     if (nfcInfoVisible) {
+        val nfcAdapter = remember(context) { runCatching { NfcAdapter.getDefaultAdapter(context) }.getOrNull() }
+        val nfcEnabled = nfcAdapter?.isEnabled == true
+        val activeUri = generatedInviteBundle?.uri
+        LaunchedEffect(activeUri, nfcInfoVisible) {
+            if (nfcInfoVisible && !activeUri.isNullOrBlank()) {
+                ShadowHcePairingService.activePairingUri = activeUri
+            }
+        }
         AlertDialog(
             onDismissRequest = { nfcInfoVisible = false },
-            title = { Text(trEnNow("NFC ile Eşleşme", "NFC Tap-to-Pair"), fontWeight = FontWeight.Bold) },
+            title = { Text(trEnNow("NFC ile Anlık Eşleşme", "Instant NFC Tap-to-Pair"), fontWeight = FontWeight.Bold) },
             text = {
-                Text(trEnNow("Telefonunuzun NFC özelliği açıkken arkadaşınızın telefonuyla arka arkaya dokundurun. Kişi otomatik olarak doğrulanmış şekilde eklenecektir.", "With NFC enabled, hold your phone back-to-back with your contact’s device. They will be added automatically as verified."))
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when {
+                        nfcAdapter == null -> {
+                            Text(
+                                trEnNow(
+                                    "Bu cihazda NFC donanımı bulunmuyor. Bunun yerine Sabit QR Kod veya Davet Bağlantısını kullanabilirsiniz.",
+                                    "This device does not have NFC hardware. Use Static QR Code or Invite Link instead."
+                                )
+                            )
+                        }
+                        !nfcEnabled -> {
+                            Text(
+                                trEnNow(
+                                    "NFC şu anda kapalı. Telefonunuzun ayarlarından NFC'yi açtıktan sonra iki cihazı arka arkaya dokundurun.",
+                                    "NFC is currently turned off. Enable NFC in Android Settings, then hold two phones back-to-back."
+                                )
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    VaultSessionManager.markSystemPickerLaunched()
+                                    runCatching { context.startActivity(Intent(Settings.ACTION_NFC_SETTINGS)) }
+                                        .onFailure { VaultSessionManager.markSystemPickerFinished() }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(trEnNow("NFC Ayarlarını Aç", "Open NFC Settings"))
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = ext.verifiedGreen.copy(alpha = 0.14f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = if (!activeUri.isNullOrBlank()) {
+                                        trEnNow(
+                                            "✓ NFC HCE Hazır (${activeUri.length} B · 90 sn pencere)\nİki telefonu arka arkaya yaklaştırın!",
+                                            "✓ NFC HCE Armed (${activeUri.length} B · 90s window)\nHold two phones back-to-back!"
+                                        )
+                                    } else {
+                                        trEnNow("⏳ Davet anahtarı hazırlanıyor...", "⏳ Preparing invite key...")
+                                    },
+                                    color = ext.verifiedGreen,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            }
+                            Text(
+                                trEnNow(
+                                    "Karşı cihaz Piristu açıkken arkaya dokunduğunda Post-Kuantum davet otomatik ve yüz yüze doğrulanmış olarak aktarılır.",
+                                    "When the other device touches back-to-back with Piristu open, your Post-Quantum invite transfers automatically as verified."
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             },
+            dismissButton = if (nfcEnabled) {
+                {
+                    TextButton(onClick = { onEnsureInvite(true) }) {
+                        Text(trEnNow("Pencereyi Yenile", "Refresh Window"))
+                    }
+                }
+            } else null,
             confirmButton = {
-                TextButton(onClick = { nfcInfoVisible = false }) { Text(trEnNow("Anladım", "Got It")) }
+                TextButton(onClick = { nfcInfoVisible = false }) { Text(trEnNow("Kapat", "Close")) }
             },
         )
     }

@@ -4,6 +4,22 @@ All notable changes to **Piristu** (`SHADOW-Ω`) will be documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-27
+
+### Added & Fixed (Pairing, Static PQ-QR, HD Scanner & Live 3-Hop Tor Nostr)
+- **Zero-Flicker Static Compact PQ-QR & Manual Rotation (`shadow-core`, `shadow-ffi`, `ContactsScreen.kt`, `VaultSessionManager.kt`):**
+  - Replaced rapidly mutating QR payloads with compact, static, cache-backed cryptographic invite URIs (`piristu://i/...` ~286 chars for 1:1 contacts, `piristu://g/...` ~342 chars for PQ-MLS groups) using `reuseExisting` and explicit user-triggered key/card rotation.
+  - Switched `fanout` contact cards to non-destructive multi-reader delivery with SHA-256 multi-plane deduplication so multiple peers can scan the same card without consuming it.
+- **Professional 1280×720 HD 6-Pass CameraX QR Scanner (`QrScannerDialog.kt`, `QrCodeUtils.kt`):**
+  - Rebuilt live scanning with 1280×720 CameraX HD pipeline, OEM row-stride packing, 6-pass multi-stage decoding (full-frame, center ROI, inverted luminance, contrast-stretch), tap-to-focus, periodic autofocus, torch toggle, `1× / 1.6× / 2.2×` zoom presets, OOM-safe gallery image QR decoding, and 1-tap switch to Paste Link.
+- **Live 3-Hop Tor (`arti-client`) + Nostr `kind: 30078` + NIP-42 `AUTH` (`shadow-public-net::tor_plane`, `shadow-core`):**
+  - Fixed missing `stream.flush().await` after Tor WebSocket upgrade handshake, added zero-identity ephemeral NIP-42 `AUTH` (`kind: 22242`) signing, made first-byte WebSocket reads cancel-safe, parallelized relay publish/poll via `JoinSet` across 5 Tor-verified relays, and added a `0-hop` republish guard.
+- **Deep-Link & URI Extraction Hardening (`ShadowAppRoot.kt`, `ContactsScreen.kt`, `QrCodeUtils.kt`):**
+  - Fixed Android OS Deep-Link cryptographic preview `LaunchedEffect` cancellation race, fixed `ContactsScreen` cancel state reset, hardened strict ASCII URI extraction inside arbitrary prose, and added 64-column hard-wrapped `.shadowcard` import support.
+- **Exhaustive Test Suites & Live 2-Emulator 3-Hop Tor E2E Verification:**
+  - Added Rust `pairing_exhaustive_e2e.rs` (5/5), `tor_plane` NIP-42 loopback WebSocket relay test, and Android JVM `PairingAndQrExhaustiveTest.kt`.
+  - Verified live end-to-end across 2 AOSP Android 13 emulators over real 3-hop Tor: zero-flicker static contact & group QR, Deep-Link cryptographic preview, live 3-hop Tor pairing, bidirectional PQ-E2EE DMs, PQ-MLS group join + messaging, and zero crashes/ANRs.
+
 ## [1.1.0] - 2026-12-26
 
 ### Fixed & Hardened (Deep Audit Remediation)

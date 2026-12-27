@@ -9,17 +9,19 @@ use crate::nym_plane::NymOrClusterPlane;
 use crate::roaming::{RoamingController, StaggerSchedule};
 use crate::tor_plane::TorNostrDeadDropPlane;
 use crate::veilid_plane::VeilidDhtWssPlane;
+use sha2::{Digest, Sha256};
 use shadow_aont::NetworkShare;
 use shadow_transport::diversity::MixNodeDescriptor;
 use shadow_transport::loopback_mixnet::MixnetFabric;
 use shadow_transport::multipath::{FivePlaneSplitRouter, PlaneShareTransport};
 use shadow_transport::obfuscation::DpiObfuscationMode;
 use shadow_types::{BlindedEpochId, ShadowError, WireEnvelope};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_FANOUT_EPOCHS: usize = 1_024;
+const MAX_SEEN_ENVELOPE_DIGESTS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy)]
 struct EnabledPlanes {
@@ -80,6 +82,8 @@ impl EnabledPlanes {
     }
 }
 
+type SeenEnvelopeCache = (VecDeque<[u8; 32]>, HashSet<[u8; 32]>);
+
 /// Unified Zero-Server Global Multi-Network Fabric usable directly as `Arc<dyn MixnetFabric>`!
 pub struct GlobalZeroServerFabric {
     config: PublicNetConfig,
@@ -87,6 +91,7 @@ pub struct GlobalZeroServerFabric {
     roaming: Arc<RoamingController>,
     watchers_spawned: AtomicBool,
     stagger: StaggerSchedule,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
     tor_plane: Arc<TorNostrDeadDropPlane>,
     i2p_plane: Arc<I2pHiddenPlane>,
     veilid_plane: Arc<VeilidDhtWssPlane>,
@@ -94,6 +99,7 @@ pub struct GlobalZeroServerFabric {
     nym_plane: Arc<NymOrClusterPlane>,
     router: Mutex<FivePlaneSplitRouter>,
     fanout_mirror: Mutex<HashMap<BlindedEpochId, VecDeque<WireEnvelope>>>,
+    seen_envelopes: Mutex<SeenEnvelopeCache>,
     route_descriptors: Vec<MixNodeDescriptor>,
     dpi_mode: Mutex<DpiObfuscationMode>,
     real_emitted: AtomicU64,
@@ -122,6 +128,18 @@ impl GlobalZeroServerFabric {
             StaggerSchedule::sample(config.stagger_min_secs, config.stagger_max_secs)?
         };
 
+        let runtime = if config.local_simulation_only {
+            None
+        } else {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("shadow-pubnet")
+                .enable_all()
+                .build()
+                .map_err(|e| ShadowError::Transport(format!("pubnet tokio runtime: {e}")))?;
+            Some(Arc::new(rt))
+        };
+
         let tor_plane = Arc::new(TorNostrDeadDropPlane::new(
             config.pluggable_transport.clone(),
             config.custom_bridges.clone(),
@@ -131,6 +149,9 @@ impl GlobalZeroServerFabric {
             config.cache_dir.clone(),
             None,
         ));
+        if let Some(ref rt) = runtime {
+            tor_plane.set_runtime_handle(rt.handle().clone());
+        }
         let i2p_plane = Arc::new(I2pHiddenPlane::new(config.local_simulation_only, None)?);
         let veilid_plane = Arc::new(VeilidDhtWssPlane::new(
             config.veilid_wss_bootstraps.clone(),
@@ -225,6 +246,7 @@ impl GlobalZeroServerFabric {
             roaming,
             watchers_spawned: AtomicBool::new(false),
             stagger,
+            runtime,
             tor_plane,
             i2p_plane,
             veilid_plane,
@@ -232,6 +254,7 @@ impl GlobalZeroServerFabric {
             nym_plane,
             router: Mutex::new(router),
             fanout_mirror: Mutex::new(HashMap::new()),
+            seen_envelopes: Mutex::new((VecDeque::new(), HashSet::new())),
             route_descriptors,
             dpi_mode: Mutex::new(DpiObfuscationMode::WebTunnel),
             real_emitted: AtomicU64::new(0),
@@ -239,12 +262,23 @@ impl GlobalZeroServerFabric {
         }))
     }
 
-    /// Spawn staggered multi-network activation tasks (`8..=45s` randomized jitter between enabled
-    /// planes!) and wire every enabled plane to `RoamingController` (exactly once)!
+    /// Spawn staggered multi-network activation tasks (`0s` for Plane 1 Tor; `8..=45s` randomized
+    /// jitter for secondary planes!) and wire every enabled plane to `RoamingController` (once!).
+    /// Safe to invoke from synchronous Android JNI threads via the fabric's dedicated Tokio runtime!
     pub fn spawn_staggered_bootstrap(self: &Arc<Self>) {
         if self.watchers_spawned.swap(true, Ordering::AcqRel) {
             return;
         }
+        let handle = match self
+            .runtime
+            .as_ref()
+            .map(|r| r.handle().clone())
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
+            Some(h) => h,
+            None => return,
+        };
+        let _guard = handle.enter();
         if self.enabled.tor {
             self.tor_plane.spawn_roaming_watcher(&self.roaming);
         }
@@ -382,6 +416,49 @@ impl GlobalZeroServerFabric {
     pub fn profile(&self) -> GlobalNetProfile {
         self.config.profile
     }
+
+    fn record_envelope_if_fresh(&self, epoch_id: &BlindedEpochId, env: &WireEnvelope) -> bool {
+        let mut hasher = Sha256::new();
+        hasher.update(epoch_id.0);
+        hasher.update(env.as_bytes());
+        let digest_bytes = hasher.finalize();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest_bytes);
+        let mut guard = self
+            .seen_envelopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.1.insert(key) {
+            return false;
+        }
+        guard.0.push_back(key);
+        while guard.0.len() > MAX_SEEN_ENVELOPE_DIGESTS {
+            if let Some(old) = guard.0.pop_front() {
+                guard.1.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn push_fanout_mirror_dedup(&self, epoch_id: BlindedEpochId, envelope: WireEnvelope) {
+        let mut fm = self.fanout_mirror.lock().unwrap_or_else(|e| e.into_inner());
+        if fm.len() >= MAX_FANOUT_EPOCHS
+            && !fm.contains_key(&epoch_id)
+            && let Some(evict_k) = fm.keys().next().copied()
+        {
+            fm.remove(&evict_k);
+        }
+        let q = fm.entry(epoch_id).or_default();
+        if q.iter()
+            .any(|existing| existing.as_bytes() == envelope.as_bytes())
+        {
+            return;
+        }
+        if q.len() >= 256 {
+            q.pop_front();
+        }
+        q.push_back(envelope);
+    }
 }
 
 impl MixnetFabric for GlobalZeroServerFabric {
@@ -395,11 +472,15 @@ impl MixnetFabric for GlobalZeroServerFabric {
         envelope: WireEnvelope,
         is_real: bool,
     ) -> Result<(), ShadowError> {
-        if self.enabled.count() >= 3 {
+        // In local simulation with >= 3 enabled planes, exercise full (3, 5) AONT+Shamir splitting.
+        // In live WAN mode, only Plane 1 (Tor Nostr) and Plane 4 (Mainline BEP-44) transmit across
+        // distinct physical devices today; splitting with threshold k=3 across 2 WAN planes would
+        // prevent reconstruction on remote devices, so replicate the outer-AEAD sealed 4096 B cell
+        // across every enabled live WAN plane until 3+ live WAN planes are wired!
+        if self.config.local_simulation_only && self.enabled.count() >= 3 {
             let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
             let _ = r.dispatch_split_3_of_5(epoch_id, &envelope)?;
         } else {
-            // Single- or dual-plane profile: replicate whole encrypted cell directly across enabled planes
             let share = NetworkShare {
                 plane_blinded_tag: epoch_id.0,
                 share_x: 1,
@@ -435,67 +516,56 @@ impl MixnetFabric for GlobalZeroServerFabric {
         epoch_id: BlindedEpochId,
         envelope: WireEnvelope,
     ) -> Result<(), ShadowError> {
-        {
-            let mut fm = self.fanout_mirror.lock().unwrap_or_else(|e| e.into_inner());
-            if fm.len() >= MAX_FANOUT_EPOCHS
-                && !fm.contains_key(&epoch_id)
-                && let Some(evict_k) = fm.keys().next().copied()
-            {
-                fm.remove(&evict_k);
-            }
-            let q = fm.entry(epoch_id).or_default();
-            if q.len() >= 128 {
-                q.pop_front();
-            }
-            q.push_back(envelope.clone());
-        }
+        self.push_fanout_mirror_dedup(epoch_id, envelope.clone());
         self.deposit_through_mixnet(epoch_id, envelope, true)
     }
 
     fn fetch_once(&self, epoch_id: &BlindedEpochId) -> Option<WireEnvelope> {
-        if self.enabled.count() >= 3 {
+        if self.config.local_simulation_only && self.enabled.count() >= 3 {
             let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
             return r.receive_reconstructed(epoch_id).ok().flatten();
         }
-        let candidates = [(
-            self.enabled.tor,
-            &self.tor_plane as &Arc<TorNostrDeadDropPlane>,
-        )];
-        if candidates[0].0
-            && let Ok(Some(sh)) = self.tor_plane.poll_share(epoch_id)
-            && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-        {
-            return Some(env);
-        }
-        if self.enabled.bep44
-            && let Ok(Some(sh)) = self.bep44_plane.poll_share(epoch_id)
-            && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-        {
-            return Some(env);
-        }
-        if self.enabled.nym
-            && let Ok(Some(sh)) = self.nym_plane.poll_share(epoch_id)
-            && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-        {
-            return Some(env);
+        // Loop bounded to skip multi-plane replicated copies of envelopes already delivered!
+        for _ in 0..32 {
+            let candidate = if self.enabled.tor
+                && let Ok(Some(sh)) = self.tor_plane.poll_share(epoch_id)
+                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+            {
+                Some(env)
+            } else if self.enabled.bep44
+                && let Ok(Some(sh)) = self.bep44_plane.poll_share(epoch_id)
+                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+            {
+                Some(env)
+            } else if self.enabled.nym
+                && let Ok(Some(sh)) = self.nym_plane.poll_share(epoch_id)
+                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+            {
+                Some(env)
+            } else {
+                None
+            };
+            let env = candidate?;
+            if self.record_envelope_if_fresh(epoch_id, &env) {
+                return Some(env);
+            }
         }
         None
     }
 
     fn read_all_fanout(&self, epoch_id: &BlindedEpochId) -> Vec<WireEnvelope> {
-        let mut out = Vec::new();
-        {
-            let fm = self.fanout_mirror.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(q) = fm.get(epoch_id) {
-                out.extend(q.iter().cloned());
-            }
+        // Drain all newly arrived cells from live/simulated transport planes and retain them
+        // non-destructively so multi-cell invites, group commits, and multi-reader peers all succeed.
+        for _ in 0..128 {
+            let Some(env) = self.fetch_once(epoch_id) else {
+                break;
+            };
+            self.push_fanout_mirror_dedup(*epoch_id, env);
         }
-        if out.is_empty()
-            && let Some(env) = self.fetch_once(epoch_id)
-        {
-            out.push(env);
-        }
-        out
+        let fm = self.fanout_mirror.lock().unwrap_or_else(|e| e.into_inner());
+        fm.get(epoch_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn telemetry(&self) -> (u64, u64) {

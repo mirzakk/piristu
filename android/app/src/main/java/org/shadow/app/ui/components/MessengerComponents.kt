@@ -2,11 +2,11 @@ package org.shadow.app.ui.components
 
 import org.shadow.app.ui.trEnNow
 
+import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,19 +20,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -40,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,10 +60,9 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -214,13 +219,18 @@ fun DeliveryTickIcon(
 }
 
 /**
- * Visual QR Invite Card dialog (hides raw `shadow://` links behind a clean shareable card!).
+ * Flagship Static QR Invite Card Dialog (ZERO flickering, razor-sharp integer-scaled ISO-18004
+ * QR with 4-module quiet zone, automatic screen brightness boost, Copy/Share Link, Save QR PNG,
+ * Offline `.shadowcard` export, and 1-tap switch to QR Scanner!).
  */
 @Composable
 fun QrProfileCardDialog(
     title: String,
     subtitle: String,
     payloadUri: String,
+    offlineCardUri: String? = null,
+    ownerName: String? = null,
+    onScanCode: (() -> Unit)? = null,
     onRegenerate: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -228,23 +238,92 @@ fun QrProfileCardDialog(
     val scope = rememberCoroutineScope()
     val isReady = payloadUri.isNotBlank() && !payloadUri.endsWith("/hazirlaniyor")
     val frames = remember(payloadUri) {
-        SecureMediaAndNfcManager.splitIntoAnimatedQrFrames(payloadUri)
+        if (isReady) SecureMediaAndNfcManager.splitIntoAnimatedQrFrames(payloadUri) else emptyList()
     }
     var frameIdx by remember(payloadUri) { mutableIntStateOf(0) }
     var actionNote by remember(payloadUri) { mutableStateOf<String?>(null) }
 
+    // Boost screen brightness cleanly while QR code is displayed (restored automatically on dismiss!)
+    DisposableEffect(Unit) {
+        val act = context as? Activity
+        val prevBrightness = act?.window?.attributes?.screenBrightness ?: -1f
+        if (act != null) {
+            runCatching {
+                val lp = act.window.attributes
+                lp.screenBrightness = 0.90f
+                act.window.attributes = lp
+            }
+        }
+        onDispose {
+            if (act != null) {
+                runCatching {
+                    val lp = act.window.attributes
+                    lp.screenBrightness = prevBrightness
+                    act.window.attributes = lp
+                }
+            }
+        }
+    }
+
+    // Compact `piristu://i/...` (~265 chars) and `piristu://g/...` (~280 chars) ALWAYS have
+    // frames.size == 1 (100% STATIC, NEVER FLICKERS!). Slow 1.1s fallback only for legacy >1400B URIs.
     LaunchedEffect(frames) {
         if (frames.size > 1) {
             while (true) {
-                delay(450L)
+                delay(1100L)
                 frameIdx = (frameIdx + 1) % frames.size
             }
         }
     }
 
-    val currentFramePayload = frames.getOrElse(frameIdx) { payloadUri }
-    val matrix = remember(currentFramePayload) {
-        SecureMediaAndNfcManager.renderOpticalCodeMatrix(currentFramePayload)
+    val currentFramePayload = frames.getOrElse(frameIdx) { "" }
+    var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(currentFramePayload, isReady) {
+        val old = qrBitmap
+        if (!isReady || currentFramePayload.isBlank()) {
+            qrBitmap = null
+            if (old != null && !old.isRecycled) old.recycle()
+        } else {
+            val fresh = withContext(Dispatchers.Default) {
+                SecureMediaAndNfcManager.renderQrBitmap(currentFramePayload, 880)
+            }
+            qrBitmap = fresh
+            if (old != null && old !== fresh && !old.isRecycled) old.recycle()
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            val old = qrBitmap
+            qrBitmap = null
+            if (old != null && !old.isRecycled) runCatching { old.recycle() }
+        }
+    }
+
+    val saveQrPngLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("image/png")
+    ) { destUri ->
+        VaultSessionManager.markSystemPickerFinished()
+        if (destUri != null && isReady) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val pngBytes = SecureMediaAndNfcManager.renderShareableQrCardPng(
+                            title = ownerName?.ifBlank { title } ?: title,
+                            subtitle = trEnNow("Piristu Güvenli Davet QR Kodu", "Piristu Secure Invite QR Code"),
+                            payload = payloadUri,
+                        )
+                        context.contentResolver.openOutputStream(destUri)?.use { out ->
+                            out.write(pngBytes)
+                        } != null
+                    }.getOrDefault(false)
+                }
+                actionNote = if (ok) {
+                    trEnNow("✓ QR görseli (PNG) kaydedildi!", "✓ QR image (PNG) saved!")
+                } else {
+                    trEnNow("QR görseli kaydedilemedi.", "Failed to save QR image.")
+                }
+            }
+        }
     }
 
     val saveCardLauncher = rememberLauncherForActivityResult(
@@ -253,15 +332,16 @@ fun QrProfileCardDialog(
         VaultSessionManager.markSystemPickerFinished()
         if (destUri != null && isReady) {
             scope.launch {
+                val exportPayload = offlineCardUri?.takeIf { it.isNotBlank() } ?: payloadUri
                 val ok = withContext(Dispatchers.IO) {
                     runCatching {
                         context.contentResolver.openOutputStream(destUri)?.use { out ->
-                            out.write(payloadUri.toByteArray(Charsets.UTF_8))
+                            out.write(exportPayload.toByteArray(Charsets.UTF_8))
                         } != null
                     }.getOrDefault(false)
                 }
                 actionNote = if (ok) {
-                    trEnNow("Davet kartı kaydedildi!", "Invite card saved!")
+                    trEnNow("✓ Çevrimdışı davet kartı kaydedildi!", "✓ Offline invite card saved!")
                 } else {
                     trEnNow("Kaydetme başarısız.", "Failed to save.")
                 }
@@ -276,10 +356,14 @@ fun QrProfileCardDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                if (!ownerName.isNullOrBlank()) {
+                    ShadowAvatar(name = ownerName, size = 46.dp, isVerified = true)
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
                 Text(title, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    if (isReady) subtitle else trEnNow("Tek kullanımlık davet anahtarı üretiliyor...", "Generating one-time invite key..."),
+                    if (isReady) subtitle else trEnNow("Tek kullanımlık Post-Kuantum davet hazırlanıyor...", "Preparing single-use Post-Quantum invite..."),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -290,45 +374,59 @@ fun QrProfileCardDialog(
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(22.dp),
                     color = Color.White,
-                    shadowElevation = 2.dp,
-                    modifier = Modifier.padding(4.dp),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.padding(2.dp),
                 ) {
-                    Canvas(
+                    Box(
                         modifier = Modifier
-                            .size(210.dp)
-                            .padding(14.dp)
+                            .size(248.dp)
+                            .padding(8.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        val rows = matrix.size
-                        val cols = if (rows > 0) matrix[0].size else 1
-                        val cellPx = size.width / maxOf(rows, cols)
-                        for (y in 0 until rows) {
-                            for (x in 0 until cols) {
-                                if (matrix[y][x]) {
-                                    drawRect(
-                                        color = Color(0xFF0F172A),
-                                        topLeft = Offset(x * cellPx, y * cellPx),
-                                        size = Size(cellPx + 0.5f, cellPx + 0.5f),
-                                    )
-                                }
-                            }
+                        val bmp = qrBitmap
+                        if (isReady && bmp != null && !bmp.isRecycled) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = title,
+                                contentScale = ContentScale.Fit,
+                                filterQuality = FilterQuality.None,
+                                modifier = Modifier.size(232.dp),
+                            )
+                        } else {
+                            CircularProgressIndicator(modifier = Modifier.size(36.dp))
                         }
                     }
                 }
-                if (isReady && frames.size > 1) {
-                    Text(
-                        text = trEnNow(
-                            "Animasyonlu PQ-QR · Kare ${frameIdx + 1} / ${frames.size}",
-                            "Animated PQ-QR · Frame ${frameIdx + 1} / ${frames.size}"
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Medium,
-                    )
+                if (isReady) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                    ) {
+                        Text(
+                            text = if (frames.size <= 1) {
+                                trEnNow(
+                                    "✓ Sabit PQ-QR · ${payloadUri.length} kar. · 24 saat geçerli",
+                                    "✓ Static PQ-QR · ${payloadUri.length} chars · Valid 24h"
+                                )
+                            } else {
+                                trEnNow(
+                                    "Çoklu PQ-QR · Kare ${frameIdx + 1} / ${frames.size}",
+                                    "Multi-Part PQ-QR · Frame ${frameIdx + 1} / ${frames.size}"
+                                )
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
                 }
                 actionNote?.let { note ->
                     Text(
@@ -336,6 +434,7 @@ fun QrProfileCardDialog(
                         style = MaterialTheme.typography.labelSmall,
                         color = LocalShadowColors.current.verifiedGreen,
                         fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
                     )
                 }
                 Row(
@@ -350,13 +449,13 @@ fun QrProfileCardDialog(
                                 label = trEnNow("Piristu Davet", "Piristu Invite"),
                                 secretText = payloadUri,
                             )
-                            actionNote = trEnNow("Panoya kopyalandı (30 sn)", "Copied to clipboard (auto-clears in 30s)")
+                            actionNote = trEnNow("✓ Kısa bağlantı panoya kopyalandı (30 sn)", "✓ Short invite link copied (auto-clears in 30s)")
                         },
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(trEnNow("Kopyala", "Copy"))
+                        Text(trEnNow("Kopyala", "Copy"), maxLines = 1)
                     }
                     Button(
                         enabled = isReady,
@@ -376,14 +475,49 @@ fun QrProfileCardDialog(
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(trEnNow("Paylaş", "Share"))
+                        Text(trEnNow("Paylaş", "Share"), maxLines = 1)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        enabled = isReady,
+                        onClick = {
+                            VaultSessionManager.markSystemPickerLaunched()
+                            val defaultPng = if (payloadUri.contains("://g/") || payloadUri.contains("://group-join/")) {
+                                "piristu_group_qr.png"
+                            } else {
+                                "piristu_contact_qr.png"
+                            }
+                            saveQrPngLauncher.launch(defaultPng)
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(trEnNow("QR PNG", "QR PNG"), fontSize = 12.sp, maxLines = 1)
+                    }
+                    if (onScanCode != null) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onScanCode()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(trEnNow("QR Tara", "Scan QR"), fontSize = 12.sp, maxLines = 1)
+                        }
                     }
                 }
                 OutlinedButton(
                     enabled = isReady,
                     onClick = {
                         VaultSessionManager.markSystemPickerLaunched()
-                        val defaultName = if (payloadUri.startsWith("shadow://group-join/")) {
+                        val defaultName = if (payloadUri.contains("://g/") || payloadUri.contains("://group-join/")) {
                             "group_invite.shadowcard"
                         } else {
                             "contact_invite.shadowcard"
@@ -392,7 +526,7 @@ fun QrProfileCardDialog(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(trEnNow("Kart Dosyası Kaydet (.shadowcard)", "Save Card File (.shadowcard)"), fontSize = 12.sp)
+                    Text(trEnNow("Çevrimdışı Tam PQ Kart Kaydet (.shadowcard)", "Save Offline Full-PQ Card (.shadowcard)"), fontSize = 12.sp)
                 }
             }
         },

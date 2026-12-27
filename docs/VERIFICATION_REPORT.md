@@ -62,5 +62,7 @@ In addition to CI gates, the following end-to-end tests are executed locally on 
    - Verified `adb shell` extraction of `/data/data/org.piristu.app` post-lock and post-wipe yields zero plaintext chat strings, contacts, media files, or key material.
 3. **Android Window & Process Hardening:**
    - Verified `FLAG_SECURE` blocks OS `screencap` (returns 0 bytes on release/default builds), `IsolatedCdrService` executes media scrubbing in `android:isolatedProcess="true"`, and default-locked Zero-Export blocks plaintext `/Downloads` writes.
+4. **Live 3-Hop Tor + Nostr NIP-42 Pairing & Zero-Flicker PQ-QR E2E (`v1.2.0`):**
+   - Verified across 2 live AOSP Android 13 emulators over real 3-hop `arti-client` Tor + Nostr `kind: 30078` + ephemeral NIP-42 `AUTH`: static zero-flicker compact contact (`piristu://i/...`) and group (`piristu://g/...`) QR codes, Android OS Deep-Link cryptographic preview, live 3-hop Tor pairing, bidirectional PQ-E2EE DMs, PQ-MLS group join + messaging, and zero crashes/ANRs.
 
 To reproduce the Android emulator suite locally, boot an API 34/35/36 AVD (`x86_64`), build the 3-ABI JNI libraries (`./scripts/build-android-jni.sh` or `.\android\build-rust-android.ps1`), sign the Release APK with `./scripts/sign-apk.sh` / `.\scripts\sign-apk.ps1`, install it via `adb install -r`, and run the live cluster tests via `cargo test --workspace --test live_network_e2e -- --nocapture`.

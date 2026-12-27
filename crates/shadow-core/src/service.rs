@@ -50,8 +50,9 @@ use shadow_crypto::smp::{SmpFrame, SmpSession, derive_sas};
 use shadow_crypto::triple_aead::{triple_cascade_open, triple_cascade_seal};
 use shadow_directory::{ConsensusDirectory, DirectoryFetchResponse};
 use shadow_mailbox::rendezvous::{
-    ContactInviteCard, GroupJoinInvite, SealedGroupJoinRequest, build_group_join_request,
-    open_group_join_request,
+    CompactContactInvitePointer, CompactGroupJoinPointer, ContactInviteCard, GroupJoinInvite,
+    ParsedContactInviteUri, ParsedGroupJoinUri, SealedGroupJoinRequest, build_group_join_request,
+    compact_card_outer_cell_key, open_group_join_request,
 };
 use shadow_mailbox::{BACAP_SLIDING_WINDOW, MailboxCapability, SurbReplyCarrier};
 use shadow_media::attachment::{
@@ -85,7 +86,8 @@ use shadow_types::model::{
 use shadow_types::{BlindedEpochId, EnvelopeKind, SecretBytes, ShadowError, WireEnvelope};
 use shadow_vault::{
     ContactSessionBundle, ForensicVaultSession, HardwareKeyDestructor, LinkedDeviceRecord,
-    PendingWireOutboxEntry, PersistedPendingContactInvite, PersistedPendingGroupJoinLink,
+    PendingWireOutboxEntry, PersistedPendingCompactContactAccept, PersistedPendingCompactGroupJoin,
+    PersistedPendingContactInvite, PersistedPendingGroupJoinLink,
     PersistedPendingOutboundGroupJoin, PoolConfig, SignedRemoteKillPill, VaultCredentials,
     VaultKdfParams, VaultSlotKind,
 };
@@ -98,9 +100,69 @@ const MAX_UNACKED_OUTBOUND_PER_CONTACT: usize = 32;
 const MAX_INCOMING_CALL_OFFERS: usize = 32;
 const MAX_CONSUMED_CALL_RX_SEQS: usize = 256;
 const MAX_REASSEMBLER_CONTEXTS: usize = 128;
-const MAX_FETCH_CELLS_PER_SLOT: usize = 32;
+const MAX_FETCH_CELLS_PER_SLOT: usize = 48;
 const MAX_WIRE_PAYLOAD_DEPTH: u8 = 2;
 const MAX_ON_DEMAND_PREVIEW_CHUNKS: u32 = 64;
+const CARD_REPUBLISH_INTERVAL_SECS: u64 = 30;
+
+/// Returned by `create_contact_invite_detailed`: compact single-QR/link/NFC URI (~265 chars)
+/// PLUS full self-contained offline `.shadowcard` URI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactInviteBundle {
+    pub uri: String,
+    pub offline_uri: String,
+    pub display_name: String,
+    pub expires_at_unix: u64,
+}
+
+/// Returned by `create_group_join_link_detailed`: compact single-QR/link URI (~280 chars)
+/// PLUS full self-contained offline `.shadowcard` URI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupJoinLinkBundle {
+    pub uri: String,
+    pub offline_uri: String,
+    pub group_title: String,
+    pub expires_at_unix: u64,
+}
+
+/// Result of accepting a compact or full contact invite.
+#[derive(Debug, Clone)]
+pub enum ContactAcceptOutcome {
+    Paired {
+        contact_id: ContactId,
+        conversation_id: ConversationId,
+        display_name: String,
+    },
+    PendingNetwork {
+        display_name: String,
+        expires_at_unix: u64,
+    },
+}
+
+/// Result of requesting to join a group via a compact or full join link.
+#[derive(Debug, Clone)]
+pub enum GroupJoinOutcome {
+    Requested {
+        group_id: GroupId,
+        group_title: String,
+    },
+    PendingNetwork {
+        group_id: GroupId,
+        group_title: String,
+        expires_at_unix: u64,
+    },
+}
+
+/// Cryptographically inspected preview of any pasted/scanned Piristu invite URI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteUriPreview {
+    pub kind: String,
+    pub format: String,
+    pub display_name: String,
+    pub expires_at_unix: u64,
+    pub is_expired: bool,
+    pub is_self: bool,
+}
 
 /// Decoded Group CBR PTT frame `(speaker_ed25519_vk, pcm_16khz_samples)`.
 pub type DecodedGroupPttFrame = ([u8; 32], Vec<i16>);
@@ -518,6 +580,7 @@ impl ShadowMessengerService {
                     ..Default::default()
                 };
                 if let Ok(global_fab) = GlobalZeroServerFabric::new(cfg) {
+                    global_fab.spawn_staggered_bootstrap();
                     fabric = Arc::clone(&global_fab) as Arc<dyn MixnetFabric>;
                     public_net_ref = Some(global_fab);
                 }
@@ -654,6 +717,7 @@ impl ShadowMessengerService {
             ..Default::default()
         };
         let global_fab = GlobalZeroServerFabric::new(cfg)?;
+        global_fab.spawn_staggered_bootstrap();
         let reports = global_fab.plane_reports();
         self.fabric = Arc::clone(&global_fab) as Arc<dyn MixnetFabric>;
         self.public_net_ref = Some(global_fab);
@@ -1874,24 +1938,66 @@ impl ShadowMessengerService {
     }
 
     // =========================================================================
-    // 1. SIGNED CONTACT PAIRING (`shadow://invite/...`) + 4-STEP RISTRETTO255 ZK-SMP
+    // 1. SIGNED CONTACT PAIRING (`piristu://i/...` + `shadow://invite/...`) + 4-STEP ZK-SMP
     // =========================================================================
 
-    /// Generate a SIGNED single-use `shadow://invite/...` URI persisted in `vault.store.runtime` (`VLN-68`)!
-    pub fn create_contact_invite(&mut self) -> Result<String, ShadowError> {
+    /// Generate a SIGNED single-use compact `piristu://i/...` (~265 chars, SINGLE STATIC QR, Link,
+    /// and 25ms NFC) committing cryptographically to the full ~63 KiB Quad-Hybrid PQ `ContactInviteCard`
+    /// sealed into uniform `4096 B` cells at `card_epoch_id`, plus the full offline `.shadowcard` URI.
+    pub fn create_contact_invite_detailed(&mut self) -> Result<ContactInviteBundle, ShadowError> {
         self.omega.airgap_guard.require_private_key_custody()?;
         let now = now_unix();
-        let responder_state = ResponderPrekeyState::generate_with_expiry(true, now + 86_400, true)?;
+        let expires_at_unix = now + 86_400;
+        let responder_state =
+            ResponderPrekeyState::generate_with_expiry(true, expires_at_unix, true)?;
         let rendezvous_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
+        let display_name = self.vault.store.settings.self_display_name.clone();
 
         let card = ContactInviteCard::new_signed(
             &responder_state.identity,
-            self.vault.store.settings.self_display_name.clone(),
+            display_name.clone(),
             rendezvous_epoch_id,
             responder_state.bundle.clone(),
-            now + 86_400,
+            expires_at_unix,
         )?;
-        let uri = card.to_uri()?;
+        let offline_uri = card.to_uri()?;
+
+        // Seal full Quad-Hybrid card into uniform 4096 B AEAD cells at a fresh blinded `card_epoch_id`
+        // and produce a ~265-char signed `CompactContactInvitePointer` (`piristu://i/...`)!
+        let card_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
+        let card_seal_key = hybrid_random_array::<32>()?;
+        let (pointer, card_bytes) = CompactContactInvitePointer::new_signed(
+            &responder_state.identity,
+            &card,
+            card_epoch_id,
+            card_seal_key,
+        )?;
+        let compact_uri = pointer.to_uri()?;
+
+        let card_outer_key = compact_card_outer_cell_key(&card_seal_key, &card_epoch_id);
+        let cells = seal_into_uniform_4096_cells(
+            &card_outer_key,
+            &card_epoch_id,
+            EnvelopeKind::ContactInviteCard,
+            &card_bytes,
+        )?;
+        let sealed_card_cells: Vec<Vec<u8>> = cells.iter().map(|c| c.as_bytes().to_vec()).collect();
+        // Best-effort immediate non-destructive fanout publish (if offline/bootstrapping,
+        // `poll_pending_contact_invites` automatically republishes `sealed_card_cells`!).
+        let published_ok = self
+            .emit_fanout_cells_through_mixnet_with_cover(card_epoch_id, cells)
+            .is_ok()
+            && (!self.fabric.is_live_network() || self.fabric.real_mixnet_hops() > 0);
+
+        // Keep pending invite list bounded to 16 active unexpired invites
+        self.vault
+            .store
+            .runtime
+            .pending_contact_invites
+            .retain(|p| p.responder_state.bundle.expires_at_unix > now);
+        if self.vault.store.runtime.pending_contact_invites.len() >= 16 {
+            self.vault.store.runtime.pending_contact_invites.remove(0);
+        }
         self.vault
             .store
             .runtime
@@ -1899,22 +2005,249 @@ impl ShadowMessengerService {
             .push(PersistedPendingContactInvite {
                 rendezvous_epoch_id,
                 responder_state: responder_state.export_for_vault(),
+                card_epoch_id: Some(card_epoch_id),
+                card_seal_key: Some(card_seal_key),
+                compact_uri: Some(compact_uri.clone()),
+                offline_full_uri: Some(offline_uri.clone()),
+                sealed_card_cells,
+                last_card_publish_unix: if published_ok { now } else { 0 },
             });
         self.vault.commit()?;
-        Ok(uri)
+        Ok(ContactInviteBundle {
+            uri: compact_uri,
+            offline_uri,
+            display_name,
+            expires_at_unix,
+        })
     }
 
-    /// Accept & verify a SIGNED peer `shadow://invite/...` URI (`VLN-68`), pin PQ identity (`PRT-36`),
-    /// and outer-seal the Quad-Hybrid PQXDH handshake cell (`VLN-02`)!
-    pub fn accept_contact_invite(
+    /// Return the latest unexpired compact contact invite when `reuse_existing == true` (instant
+    /// static QR across screen locks/restarts, zero Tor republish spam!) or mint a fresh single-use
+    /// invite when `reuse_existing == false` or no unexpired invite exists.
+    pub fn get_or_create_contact_invite_detailed(
         &mut self,
-        invite_uri: &str,
+        reuse_existing: bool,
+    ) -> Result<ContactInviteBundle, ShadowError> {
+        self.omega.airgap_guard.require_private_key_custody()?;
+        if reuse_existing {
+            let now = now_unix();
+            let current_name = self.vault.store.settings.self_display_name.clone();
+            let candidate_idx = self
+                .vault
+                .store
+                .runtime
+                .pending_contact_invites
+                .iter()
+                .rposition(|p| {
+                    p.responder_state.bundle.expires_at_unix > now.saturating_add(300)
+                        && p.compact_uri.is_some()
+                        && p.offline_full_uri.is_some()
+                        && p.compact_uri
+                            .as_deref()
+                            .and_then(|u| CompactContactInvitePointer::from_uri(u).ok())
+                            .is_some_and(|ptr| {
+                                let trimmed = current_name.trim();
+                                ptr.display_name_hint == trimmed
+                                    || (trimmed.len() > 32
+                                        && trimmed.starts_with(&ptr.display_name_hint))
+                            })
+                });
+            if let Some(idx) = candidate_idx {
+                let (uri, offline_uri, expires_at_unix, republish_payload) = {
+                    let p = &self.vault.store.runtime.pending_contact_invites[idx];
+                    let maybe_repub = if self.fabric.is_live_network()
+                        && p.last_card_publish_unix == 0
+                        && !p.sealed_card_cells.is_empty()
+                    {
+                        p.card_epoch_id.map(|ep| (ep, p.sealed_card_cells.clone()))
+                    } else {
+                        None
+                    };
+                    (
+                        p.compact_uri.clone().unwrap_or_default(),
+                        p.offline_full_uri.clone().unwrap_or_default(),
+                        p.responder_state.bundle.expires_at_unix,
+                        maybe_repub,
+                    )
+                };
+                if let Some((card_ep, raw_cells)) = republish_payload {
+                    let cells: Vec<WireEnvelope> = raw_cells
+                        .into_iter()
+                        .filter_map(|b| WireEnvelope::new_checked(b).ok())
+                        .collect();
+                    if !cells.is_empty()
+                        && self
+                            .emit_fanout_cells_through_mixnet_with_cover(card_ep, cells)
+                            .is_ok()
+                        && (!self.fabric.is_live_network() || self.fabric.real_mixnet_hops() > 0)
+                    {
+                        self.vault.store.runtime.pending_contact_invites[idx]
+                            .last_card_publish_unix = now;
+                        let _ = self.vault.commit();
+                    }
+                }
+                return Ok(ContactInviteBundle {
+                    uri,
+                    offline_uri,
+                    display_name: current_name,
+                    expires_at_unix,
+                });
+            }
+        }
+        self.create_contact_invite_detailed()
+    }
+
+    /// Generate a SIGNED single-use compact `piristu://i/...` URI (~265 chars — single static QR!).
+    pub fn create_contact_invite(&mut self) -> Result<String, ShadowError> {
+        Ok(self.create_contact_invite_detailed()?.uri)
+    }
+
+    /// Cryptographically inspect any pasted/scanned Piristu contact or group invite URI WITHOUT
+    /// touching the network (for instant UI validation badges and self/expiry warnings).
+    pub fn inspect_invite_uri(&self, raw_uri: &str) -> Result<InviteUriPreview, ShadowError> {
+        let now = now_unix();
+        if let Ok(parsed) = ParsedContactInviteUri::parse(raw_uri) {
+            return match parsed {
+                ParsedContactInviteUri::Compact(ptr) => {
+                    let is_expired =
+                        now == 0 || ptr.expires_at_unix == 0 || now > ptr.expires_at_unix;
+                    if !is_expired {
+                        ptr.verify_at(now)?;
+                    }
+                    let is_self = self.is_own_contact_invite_vk(&ptr.identity_verifying_key);
+                    Ok(InviteUriPreview {
+                        kind: "contact".into(),
+                        format: "compact".into(),
+                        display_name: ptr.display_name_hint,
+                        expires_at_unix: ptr.expires_at_unix,
+                        is_expired,
+                        is_self,
+                    })
+                }
+                ParsedContactInviteUri::Full(card) => {
+                    let is_expired =
+                        now == 0 || card.expires_at_unix == 0 || now > card.expires_at_unix;
+                    if !is_expired {
+                        card.verify_at(now)?;
+                    }
+                    let is_self =
+                        self.is_own_contact_invite_vk(&card.prekey_bundle.identity_verifying_key);
+                    Ok(InviteUriPreview {
+                        kind: "contact".into(),
+                        format: "full".into(),
+                        display_name: card.display_name_hint,
+                        expires_at_unix: card.expires_at_unix,
+                        is_expired,
+                        is_self,
+                    })
+                }
+            };
+        }
+        if let Ok(parsed_g) = ParsedGroupJoinUri::parse(raw_uri) {
+            return match parsed_g {
+                ParsedGroupJoinUri::Compact(ptr) => {
+                    let is_expired =
+                        now == 0 || ptr.expires_at_unix == 0 || now > ptr.expires_at_unix;
+                    if !is_expired {
+                        ptr.verify_at(now)?;
+                    }
+                    Ok(InviteUriPreview {
+                        kind: "group".into(),
+                        format: "compact".into(),
+                        display_name: ptr.group_title_hint,
+                        expires_at_unix: ptr.expires_at_unix,
+                        is_expired,
+                        is_self: false,
+                    })
+                }
+                ParsedGroupJoinUri::Full(inv) => {
+                    let is_expired =
+                        now == 0 || inv.expires_at_unix == 0 || now > inv.expires_at_unix;
+                    if !is_expired {
+                        inv.verify_at(now)?;
+                    }
+                    Ok(InviteUriPreview {
+                        kind: "group".into(),
+                        format: "full".into(),
+                        display_name: inv.group_title_preview,
+                        expires_at_unix: inv.expires_at_unix,
+                        is_expired,
+                        is_self: false,
+                    })
+                }
+            };
+        }
+        Err(ShadowError::Mailbox(
+            "invalid Piristu contact or group invite link".into(),
+        ))
+    }
+
+    fn is_own_contact_invite_vk(&self, vk: &[u8; 32]) -> bool {
+        self.vault
+            .store
+            .runtime
+            .pending_contact_invites
+            .iter()
+            .any(|p| &p.responder_state.bundle.identity_verifying_key == vk)
+    }
+
+    fn try_fetch_compact_contact_card(
+        &mut self,
+        pointer: &CompactContactInvitePointer,
+        now: u64,
+        max_attempts: usize,
+    ) -> Result<Option<ContactInviteCard>, ShadowError> {
+        let card_outer_key =
+            compact_card_outer_cell_key(&pointer.card_seal_key, &pointer.card_epoch_id);
+        for attempt in 0..max_attempts.max(1) {
+            let envelopes = self.fabric.read_all_fanout(&pointer.card_epoch_id);
+            for env in envelopes.into_iter().take(MAX_FETCH_CELLS_PER_SLOT * 2) {
+                let reasm = self.reassembler_for(pointer.card_epoch_id.0);
+                if let Ok(Some((EnvelopeKind::ContactInviteCard, raw))) =
+                    reasm.ingest_sealed_envelope(&card_outer_key, &pointer.card_epoch_id, &env)
+                {
+                    let card = pointer.open_and_verify_card(&raw, now)?;
+                    return Ok(Some(card));
+                }
+            }
+            if attempt + 1 < max_attempts && self.fabric.is_live_network() {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            } else {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    fn finalize_verified_contact_card_accept(
+        &mut self,
+        card: ContactInviteCard,
         local_nickname: Option<String>,
         verified_in_person_qr: bool,
-    ) -> Result<(ContactId, ConversationId), ShadowError> {
-        self.omega.airgap_guard.require_private_key_custody()?;
-        let card = ContactInviteCard::from_uri(invite_uri)?;
-        let now = now_unix();
+        now: u64,
+    ) -> Result<(ContactId, ConversationId, String), ShadowError> {
+        if self.is_own_contact_invite_vk(&card.prekey_bundle.identity_verifying_key) {
+            return Err(ShadowError::Mailbox(
+                "cannot add your own invite link".into(),
+            ));
+        }
+        // Idempotent duplicate protection: if already paired with this exact identity key, return existing DM!
+        if let Some(existing) = self
+            .vault
+            .store
+            .contacts
+            .values()
+            .find(|c| c.identity_verifying_key == card.prekey_bundle.identity_verifying_key)
+        {
+            let cid = existing.id;
+            let name = existing.display_name.clone();
+            if let Some(conv) = self.vault.store.conversations.values().find(|cv| {
+                matches!(cv.kind, ConversationKind::DirectMessage { contact_id } if contact_id == cid)
+            }) {
+                return Ok((cid, conv.id, name));
+            }
+        }
+
         card.verify_at(now)?;
 
         let my_id = ConversationIdentityKeypair::generate()?;
@@ -1943,8 +2276,24 @@ impl ShadowMessengerService {
             EnvelopeKind::ContactHandshake,
             &raw,
         )?;
+        // Queue into atomic `pending_network_outbox` if transient network emit fails (zero lost handshakes!).
         for env in cells {
-            self.emit_through_mixnet_with_cover(card.rendezvous_epoch_id, env)?;
+            let env_bytes = env.as_bytes().to_vec();
+            if self
+                .emit_through_mixnet_with_cover(card.rendezvous_epoch_id, env)
+                .is_err()
+            {
+                self.vault
+                    .store
+                    .runtime
+                    .pending_network_outbox
+                    .push(PendingWireOutboxEntry {
+                        epoch_id: card.rendezvous_epoch_id,
+                        envelope_bytes: env_bytes,
+                        fanout: false,
+                        queued_at_unix: now,
+                    });
+            }
         }
 
         let (pq_slh_dsa_pk, pq_dual_verifying_key_digest) =
@@ -1957,6 +2306,7 @@ impl ShadowMessengerService {
 
         let contact_id = ContactId::random()?;
         let sas = derive_sas(&secrets.transcript_hash, "SHADOW-CONTACT-SAS-v1");
+        let display_name = card.display_name_hint.clone();
         let record = ContactRecord {
             id: contact_id,
             display_name: card.display_name_hint,
@@ -2000,7 +2350,151 @@ impl ShadowMessengerService {
             .store
             .upsert_contact_and_dm(record, Some(bundle))?;
         self.vault.commit()?;
-        Ok((contact_id, conv_id))
+        Ok((contact_id, conv_id, display_name))
+    }
+
+    /// Accept & verify EITHER a compact `piristu://i/...` (~265-char QR/Link/NFC) OR full offline
+    /// `shadow://invite/...` / `piristu://invite/...` URI! If the anonymity network is still
+    /// bootstrapping when a compact pointer is scanned, persists it for automatic completion without
+    /// making the user re-scan!
+    pub fn accept_contact_invite_detailed(
+        &mut self,
+        invite_uri: &str,
+        local_nickname: Option<String>,
+        verified_in_person_qr: bool,
+    ) -> Result<ContactAcceptOutcome, ShadowError> {
+        self.omega.airgap_guard.require_private_key_custody()?;
+        let now = now_unix();
+        match ParsedContactInviteUri::parse(invite_uri)? {
+            ParsedContactInviteUri::Full(card) => {
+                let (contact_id, conversation_id, display_name) = self
+                    .finalize_verified_contact_card_accept(
+                        *card,
+                        local_nickname,
+                        verified_in_person_qr,
+                        now,
+                    )?;
+                Ok(ContactAcceptOutcome::Paired {
+                    contact_id,
+                    conversation_id,
+                    display_name,
+                })
+            }
+            ParsedContactInviteUri::Compact(pointer) => {
+                pointer.verify_at(now)?;
+                if self.is_own_contact_invite_vk(&pointer.identity_verifying_key) {
+                    return Err(ShadowError::Mailbox(
+                        "cannot add your own invite link".into(),
+                    ));
+                }
+                // Idempotent duplicate protection before hitting the network!
+                if let Some(existing) = self
+                    .vault
+                    .store
+                    .contacts
+                    .values()
+                    .find(|c| c.identity_verifying_key == pointer.identity_verifying_key)
+                {
+                    let cid = existing.id;
+                    let name = existing.display_name.clone();
+                    if let Some(conv) = self.vault.store.conversations.values().find(|cv| {
+                        matches!(cv.kind, ConversationKind::DirectMessage { contact_id } if contact_id == cid)
+                    }) {
+                        return Ok(ContactAcceptOutcome::Paired {
+                            contact_id: cid,
+                            conversation_id: conv.id,
+                            display_name: name,
+                        });
+                    }
+                }
+                let max_attempts = if self.fabric.is_live_network() { 10 } else { 1 };
+                if let Some(card) =
+                    self.try_fetch_compact_contact_card(&pointer, now, max_attempts)?
+                {
+                    let (contact_id, conversation_id, display_name) = self
+                        .finalize_verified_contact_card_accept(
+                            card,
+                            local_nickname,
+                            verified_in_person_qr,
+                            now,
+                        )?;
+                    return Ok(ContactAcceptOutcome::Paired {
+                        contact_id,
+                        conversation_id,
+                        display_name,
+                    });
+                }
+                // Network still bootstrapping or card cells still propagating: queue for automatic resolution!
+                let canonical_uri = pointer.to_uri()?;
+                let display_name = pointer.display_name_hint.clone();
+                let expires_at_unix = pointer.expires_at_unix;
+                if !self
+                    .vault
+                    .store
+                    .runtime
+                    .pending_compact_contact_accepts
+                    .iter()
+                    .any(|p| p.card_epoch_id == pointer.card_epoch_id)
+                {
+                    if self
+                        .vault
+                        .store
+                        .runtime
+                        .pending_compact_contact_accepts
+                        .len()
+                        >= 16
+                    {
+                        self.vault
+                            .store
+                            .runtime
+                            .pending_compact_contact_accepts
+                            .remove(0);
+                    }
+                    self.vault
+                        .store
+                        .runtime
+                        .pending_compact_contact_accepts
+                        .push(PersistedPendingCompactContactAccept {
+                            pointer_uri: canonical_uri,
+                            display_name_hint: display_name.clone(),
+                            local_nickname,
+                            verified_in_person_qr,
+                            card_epoch_id: pointer.card_epoch_id,
+                            card_seal_key: pointer.card_seal_key,
+                            expires_at_unix,
+                        });
+                    self.vault.commit()?;
+                }
+                Ok(ContactAcceptOutcome::PendingNetwork {
+                    display_name,
+                    expires_at_unix,
+                })
+            }
+        }
+    }
+
+    /// Backwards-compatible synchronous accept helper (returns `(ContactId, ConversationId)` when paired).
+    pub fn accept_contact_invite(
+        &mut self,
+        invite_uri: &str,
+        local_nickname: Option<String>,
+        verified_in_person_qr: bool,
+    ) -> Result<(ContactId, ConversationId), ShadowError> {
+        match self.accept_contact_invite_detailed(
+            invite_uri,
+            local_nickname,
+            verified_in_person_qr,
+        )? {
+            ContactAcceptOutcome::Paired {
+                contact_id,
+                conversation_id,
+                ..
+            } => Ok((contact_id, conversation_id)),
+            ContactAcceptOutcome::PendingNetwork { .. } => Err(ShadowError::Transport(
+                "compact invite card not yet available on network (queued for automatic retry)"
+                    .into(),
+            )),
+        }
     }
 
     pub fn poll_pending_contact_invites(
@@ -2009,10 +2503,68 @@ impl ShadowMessengerService {
         self.omega.airgap_guard.require_network_radio_allowed()?;
         let mut accepted = Vec::new();
         let mut remaining = Vec::new();
+        let mut dirty = false;
         let now = now_unix();
 
+        // 1. Resolve any compact `piristu://i/...` contact invites queued while Tor/network connected!
+        let pending_compact =
+            core::mem::take(&mut self.vault.store.runtime.pending_compact_contact_accepts);
+        let mut remaining_compact = Vec::new();
+        for item in pending_compact {
+            if now > item.expires_at_unix {
+                dirty = true;
+                continue;
+            }
+            if let Ok(pointer) = CompactContactInvitePointer::from_uri(&item.pointer_uri)
+                && let Ok(Some(card)) = self.try_fetch_compact_contact_card(&pointer, now, 1)
+                && let Ok((cid, conv_id, _)) = self.finalize_verified_contact_card_accept(
+                    card,
+                    item.local_nickname.clone(),
+                    item.verified_in_person_qr,
+                    now,
+                )
+            {
+                accepted.push((cid, conv_id));
+                dirty = true;
+                continue;
+            }
+            remaining_compact.push(item);
+        }
+        self.vault.store.runtime.pending_compact_contact_accepts = remaining_compact;
+
+        // 2. Periodically re-publish unexpired compact invite card cells on live networks AND
+        //    poll `rendezvous_epoch_id` for inbound peer PQXDH handshakes!
         let pending_list = core::mem::take(&mut self.vault.store.runtime.pending_contact_invites);
-        for pending in pending_list {
+        for mut pending in pending_list {
+            if pending.responder_state.bundle.expires_at_unix > 0
+                && now > pending.responder_state.bundle.expires_at_unix
+            {
+                dirty = true;
+                continue;
+            }
+            if self.fabric.is_live_network()
+                && let Some(card_ep) = pending.card_epoch_id
+                && !pending.sealed_card_cells.is_empty()
+                && now.saturating_sub(pending.last_card_publish_unix)
+                    >= CARD_REPUBLISH_INTERVAL_SECS
+            {
+                let mut cells = Vec::with_capacity(pending.sealed_card_cells.len());
+                for raw_cell in &pending.sealed_card_cells {
+                    if let Ok(env) = WireEnvelope::new_checked(raw_cell.clone()) {
+                        cells.push(env);
+                    }
+                }
+                if !cells.is_empty()
+                    && self
+                        .emit_fanout_cells_through_mixnet_with_cover(card_ep, cells)
+                        .is_ok()
+                    && (!self.fabric.is_live_network() || self.fabric.real_mixnet_hops() > 0)
+                {
+                    pending.last_card_publish_unix = now;
+                    dirty = true;
+                }
+            }
+
             let hs_outer_key = handshake_outer_cell_key(
                 &pending.responder_state.bundle.identity_verifying_key,
                 &pending.rendezvous_epoch_id,
@@ -2036,13 +2588,14 @@ impl ShadowMessengerService {
                 && let Ok(pair) = self.complete_inbound_contact_handshake(&pending, &raw, now)
             {
                 accepted.push(pair);
+                dirty = true;
                 continue;
             }
             remaining.push(pending);
         }
 
         self.vault.store.runtime.pending_contact_invites = remaining;
-        if !accepted.is_empty() {
+        if dirty || !accepted.is_empty() {
             self.vault.commit()?;
         }
         Ok(accepted)
@@ -2839,13 +3392,14 @@ impl ShadowMessengerService {
         Ok((group_id, conv_id))
     }
 
-    /// Create a SIGNED revocable blinded group join link (`VLN-68`)!
-    pub fn create_group_join_link(
+    /// Create a SIGNED revocable compact group join link (`piristu://g/...`, ~280 chars — SINGLE
+    /// STATIC QR + Link!) PLUS full offline `.shadowcard` URI (`shadow://group-join/...`)!
+    pub fn create_group_join_link_detailed(
         &mut self,
         group_id: GroupId,
         ttl_secs: u64,
         max_uses: u32,
-    ) -> Result<String, ShadowError> {
+    ) -> Result<GroupJoinLinkBundle, ShadowError> {
         let title = self
             .vault
             .store
@@ -2859,25 +3413,50 @@ impl ShadowMessengerService {
         let token_id = hybrid_random_array::<16>()?;
         let mac = hybrid_random_array::<32>()?;
         let join_mailbox_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
-        let expires_at_unix = now_unix().saturating_add(ttl_secs.max(60));
+        let now = now_unix();
+        let expires_at_unix = now.saturating_add(ttl_secs.max(60));
 
         let invite = GroupJoinInvite::new_signed(
             &admin_id,
             group_id,
             token_id,
-            title,
+            title.clone(),
             join_mailbox_epoch_id,
             admin_join_keypair.public_key().clone(),
             mac,
             expires_at_unix,
             max_uses.max(1),
         )?;
-        let uri = invite.to_uri()?;
+        let offline_uri = invite.to_uri()?;
+
+        let invite_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
+        let invite_seal_key = hybrid_random_array::<32>()?;
+        let (pointer, invite_bytes) = CompactGroupJoinPointer::new_signed(
+            &admin_id,
+            &invite,
+            invite_epoch_id,
+            invite_seal_key,
+        )?;
+        let compact_uri = pointer.to_uri()?;
+
+        let inv_outer_key = compact_card_outer_cell_key(&invite_seal_key, &invite_epoch_id);
+        let cells = seal_into_uniform_4096_cells(
+            &inv_outer_key,
+            &invite_epoch_id,
+            EnvelopeKind::GroupInviteCard,
+            &invite_bytes,
+        )?;
+        let sealed_invite_cells: Vec<Vec<u8>> =
+            cells.iter().map(|c| c.as_bytes().to_vec()).collect();
+        let published_ok = self
+            .emit_fanout_cells_through_mixnet_with_cover(invite_epoch_id, cells)
+            .is_ok()
+            && (!self.fabric.is_live_network() || self.fabric.real_mixnet_hops() > 0);
 
         if let Some(meta) = self.vault.store.groups.get_mut(&group_id) {
             meta.join_links.push(GroupJoinLinkRecord {
                 token_id,
-                join_uri: uri.clone(),
+                join_uri: compact_uri.clone(),
                 expires_at_unix,
                 max_uses: max_uses.max(1),
                 current_uses: 0,
@@ -2898,9 +3477,31 @@ impl ShadowMessengerService {
                 max_uses: max_uses.max(1),
                 used_count: 0,
                 revoked: false,
+                invite_epoch_id: Some(invite_epoch_id),
+                compact_uri: Some(compact_uri.clone()),
+                offline_full_uri: Some(offline_uri.clone()),
+                sealed_invite_cells,
+                last_invite_publish_unix: if published_ok { now } else { 0 },
             });
         self.vault.commit()?;
-        Ok(uri)
+        Ok(GroupJoinLinkBundle {
+            uri: compact_uri,
+            offline_uri,
+            group_title: title,
+            expires_at_unix,
+        })
+    }
+
+    /// Create a SIGNED revocable compact group join link (`piristu://g/...`, ~280 chars).
+    pub fn create_group_join_link(
+        &mut self,
+        group_id: GroupId,
+        ttl_secs: u64,
+        max_uses: u32,
+    ) -> Result<String, ShadowError> {
+        Ok(self
+            .create_group_join_link_detailed(group_id, ttl_secs, max_uses)?
+            .uri)
     }
 
     pub fn revoke_group_join_link(
@@ -2921,12 +3522,40 @@ impl ShadowMessengerService {
         self.vault.commit()
     }
 
-    /// Verify SIGNED `GroupJoinInvite` (`VLN-68`), build SURB (`THT-12`), and outer-seal join request (`VLN-02`)!
-    pub fn request_join_group_via_link(&mut self, join_uri: &str) -> Result<GroupId, ShadowError> {
-        self.omega.airgap_guard.require_private_key_custody()?;
-        let invite = GroupJoinInvite::from_uri(join_uri)?;
-        invite.verify_at(now_unix())?;
+    fn try_fetch_compact_group_invite(
+        &mut self,
+        pointer: &CompactGroupJoinPointer,
+        now: u64,
+        max_attempts: usize,
+    ) -> Result<Option<GroupJoinInvite>, ShadowError> {
+        let inv_outer_key =
+            compact_card_outer_cell_key(&pointer.invite_seal_key, &pointer.invite_epoch_id);
+        for attempt in 0..max_attempts.max(1) {
+            let envelopes = self.fabric.read_all_fanout(&pointer.invite_epoch_id);
+            for env in envelopes.into_iter().take(MAX_FETCH_CELLS_PER_SLOT * 2) {
+                let reasm = self.reassembler_for(pointer.invite_epoch_id.0);
+                if let Ok(Some((EnvelopeKind::GroupInviteCard, raw))) =
+                    reasm.ingest_sealed_envelope(&inv_outer_key, &pointer.invite_epoch_id, &env)
+                {
+                    let inv = pointer.open_and_verify_invite(&raw, now)?;
+                    return Ok(Some(inv));
+                }
+            }
+            if attempt + 1 < max_attempts && self.fabric.is_live_network() {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            } else {
+                break;
+            }
+        }
+        Ok(None)
+    }
 
+    fn finalize_verified_group_join_request(
+        &mut self,
+        invite: GroupJoinInvite,
+        now: u64,
+    ) -> Result<(GroupId, String), ShadowError> {
+        invite.verify_at(now)?;
         let my_id = ConversationIdentityKeypair::generate()?;
         let leaf_kp = HybridKemKeypair::generate()?;
         let reply_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
@@ -2958,7 +3587,24 @@ impl ShadowMessengerService {
             EnvelopeKind::GroupJoinRequest,
             &raw,
         )?;
-        self.emit_one_shot_cells_through_mixnet_with_cover(invite.join_mailbox_epoch_id, cells)?;
+        let raw_cells: Vec<Vec<u8>> = cells.iter().map(|c| c.as_bytes().to_vec()).collect();
+        if self
+            .emit_one_shot_cells_through_mixnet_with_cover(invite.join_mailbox_epoch_id, cells)
+            .is_err()
+        {
+            for cell_bytes in raw_cells {
+                self.vault
+                    .store
+                    .runtime
+                    .pending_network_outbox
+                    .push(PendingWireOutboxEntry {
+                        epoch_id: invite.join_mailbox_epoch_id,
+                        envelope_bytes: cell_bytes,
+                        fanout: false,
+                        queued_at_unix: now,
+                    });
+            }
+        }
         let expected_self_vk = my_id.verifying_key;
         self.vault
             .store
@@ -2977,7 +3623,83 @@ impl ShadowMessengerService {
                 surb_reply_key: Some(*reply_key.as_bytes()),
             });
         self.vault.commit()?;
-        Ok(invite.group_id)
+        Ok((invite.group_id, invite.group_title_preview))
+    }
+
+    /// Verify SIGNED compact `piristu://g/...` OR full `shadow://group-join/...` invite!
+    pub fn request_join_group_via_link_detailed(
+        &mut self,
+        join_uri: &str,
+    ) -> Result<GroupJoinOutcome, ShadowError> {
+        self.omega.airgap_guard.require_private_key_custody()?;
+        let now = now_unix();
+        match ParsedGroupJoinUri::parse(join_uri)? {
+            ParsedGroupJoinUri::Full(invite) => {
+                if self.vault.store.groups.contains_key(&invite.group_id) {
+                    return Err(ShadowError::Group("already a member of this group".into()));
+                }
+                let (group_id, group_title) =
+                    self.finalize_verified_group_join_request(*invite, now)?;
+                Ok(GroupJoinOutcome::Requested {
+                    group_id,
+                    group_title,
+                })
+            }
+            ParsedGroupJoinUri::Compact(pointer) => {
+                pointer.verify_at(now)?;
+                if self.vault.store.groups.contains_key(&pointer.group_id) {
+                    return Err(ShadowError::Group("already a member of this group".into()));
+                }
+                let max_attempts = if self.fabric.is_live_network() { 10 } else { 1 };
+                if let Some(invite) =
+                    self.try_fetch_compact_group_invite(&pointer, now, max_attempts)?
+                {
+                    let (group_id, group_title) =
+                        self.finalize_verified_group_join_request(invite, now)?;
+                    return Ok(GroupJoinOutcome::Requested {
+                        group_id,
+                        group_title,
+                    });
+                }
+                let canonical_uri = pointer.to_uri()?;
+                let group_id = pointer.group_id;
+                let group_title = pointer.group_title_hint.clone();
+                let expires_at_unix = pointer.expires_at_unix;
+                if !self
+                    .vault
+                    .store
+                    .runtime
+                    .pending_compact_group_joins
+                    .iter()
+                    .any(|p| p.invite_epoch_id == pointer.invite_epoch_id)
+                {
+                    self.vault.store.runtime.pending_compact_group_joins.push(
+                        PersistedPendingCompactGroupJoin {
+                            pointer_uri: canonical_uri,
+                            group_id,
+                            group_title_hint: group_title.clone(),
+                            invite_epoch_id: pointer.invite_epoch_id,
+                            invite_seal_key: pointer.invite_seal_key,
+                            expires_at_unix,
+                        },
+                    );
+                    self.vault.commit()?;
+                }
+                Ok(GroupJoinOutcome::PendingNetwork {
+                    group_id,
+                    group_title,
+                    expires_at_unix,
+                })
+            }
+        }
+    }
+
+    /// Backwards-compatible synchronous group join request helper.
+    pub fn request_join_group_via_link(&mut self, join_uri: &str) -> Result<GroupId, ShadowError> {
+        match self.request_join_group_via_link_detailed(join_uri)? {
+            GroupJoinOutcome::Requested { group_id, .. }
+            | GroupJoinOutcome::PendingNetwork { group_id, .. } => Ok(group_id),
+        }
     }
 
     /// Process pending blinded group join requests with IN-LOOP `used_count >= max_uses` enforcement (`VLN-54`)!
@@ -2985,9 +3707,44 @@ impl ShadowMessengerService {
         self.omega.airgap_guard.require_network_radio_allowed()?;
         let now = now_unix();
         let mut admitted = 0usize;
+        let mut dirty = false;
         let link_count = self.vault.store.runtime.pending_group_join_links.len();
 
         for idx in 0..link_count {
+            // Re-publish compact group invite cells periodically on live networks while active!
+            if self.fabric.is_live_network() {
+                let maybe_repub = {
+                    let p = &self.vault.store.runtime.pending_group_join_links[idx];
+                    if !p.revoked
+                        && now <= p.expires_at_unix
+                        && p.used_count < p.max_uses
+                        && now.saturating_sub(p.last_invite_publish_unix)
+                            >= CARD_REPUBLISH_INTERVAL_SECS
+                        && !p.sealed_invite_cells.is_empty()
+                    {
+                        p.invite_epoch_id
+                            .map(|ep| (ep, p.sealed_invite_cells.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((inv_ep, raw_cells)) = maybe_repub {
+                    let cells: Vec<WireEnvelope> = raw_cells
+                        .into_iter()
+                        .filter_map(|b| WireEnvelope::new_checked(b).ok())
+                        .collect();
+                    if !cells.is_empty()
+                        && self
+                            .emit_fanout_cells_through_mixnet_with_cover(inv_ep, cells)
+                            .is_ok()
+                        && (!self.fabric.is_live_network() || self.fabric.real_mixnet_hops() > 0)
+                    {
+                        self.vault.store.runtime.pending_group_join_links[idx]
+                            .last_invite_publish_unix = now;
+                        dirty = true;
+                    }
+                }
+            }
             let (revoked, exp, max_uses, mbox, group_id, token_id, expected_mac, admin_kp_exp) = {
                 let p = &self.vault.store.runtime.pending_group_join_links[idx];
                 (
@@ -3041,10 +3798,14 @@ impl ShadowMessengerService {
                 ) else {
                     continue;
                 };
-                // Reject banned users trying to re-join via an existing link!
+                // Reject banned users trying to re-join via an existing link, and ignore duplicate
+                // multi-plane / retransmitted join requests for members already admitted!
                 if self.vault.store.groups.get(&group_id).is_some_and(|g| {
                     g.banned_verifying_keys
                         .contains(&inner.joiner_key_package.verifying_key)
+                        || g.members
+                            .iter()
+                            .any(|m| m.verifying_key == inner.joiner_key_package.verifying_key)
                 }) {
                     continue;
                 }
@@ -3100,7 +3861,7 @@ impl ShadowMessengerService {
                 admitted += 1;
             }
         }
-        if admitted > 0 {
+        if admitted > 0 || dirty {
             self.vault.commit()?;
         }
         Ok(admitted)
@@ -3108,10 +3869,34 @@ impl ShadowMessengerService {
 
     pub fn poll_group_welcomes(&mut self) -> Result<Vec<(GroupId, ConversationId)>, ShadowError> {
         self.omega.airgap_guard.require_network_radio_allowed()?;
+        let now_raw = now_unix();
+        // First resolve any queued compact `piristu://g/...` group join pointers!
+        let pending_compact_g =
+            core::mem::take(&mut self.vault.store.runtime.pending_compact_group_joins);
+        let mut rem_compact_g = Vec::new();
+        let mut resolved_compact = false;
+        for item in pending_compact_g {
+            if now_raw > item.expires_at_unix {
+                resolved_compact = true;
+                continue;
+            }
+            if let Ok(pointer) = CompactGroupJoinPointer::from_uri(&item.pointer_uri)
+                && let Ok(Some(invite)) = self.try_fetch_compact_group_invite(&pointer, now_raw, 1)
+                && self
+                    .finalize_verified_group_join_request(invite, now_raw)
+                    .is_ok()
+            {
+                resolved_compact = true;
+                continue;
+            }
+            rem_compact_g.push(item);
+        }
+        self.vault.store.runtime.pending_compact_group_joins = rem_compact_g;
+
         let mut joined = Vec::new();
         let mut remaining = Vec::new();
         let pending_list = core::mem::take(&mut self.vault.store.runtime.pending_outbound_joins);
-        let now = quantize_timestamp_5min(now_unix());
+        let now = quantize_timestamp_5min(now_raw);
 
         for pending in pending_list {
             let w_outer_key = welcome_outer_cell_key(
@@ -3142,10 +3927,20 @@ impl ShadowMessengerService {
             remaining.push(pending);
         }
         self.vault.store.runtime.pending_outbound_joins = remaining;
-        if !joined.is_empty() {
+        if !joined.is_empty() || resolved_compact {
             self.vault.commit()?;
         }
         Ok(joined)
+    }
+
+    /// Number of compact contact/group invites currently awaiting anonymity network card resolution.
+    pub fn pending_compact_invite_count(&self) -> usize {
+        self.vault
+            .store
+            .runtime
+            .pending_compact_contact_accepts
+            .len()
+            + self.vault.store.runtime.pending_compact_group_joins.len()
     }
 
     fn complete_inbound_group_welcome(
@@ -6168,6 +6963,20 @@ impl ShadowMessengerService {
             batch.push((epoch_id, real_envelope, true, true));
         }
         self.fabric.deposit_batch_through_mixnet(batch)
+    }
+
+    /// Pipelined multi-cell non-destructive `fanout` emitter for multi-reader compact invite cards.
+    fn emit_fanout_cells_through_mixnet_with_cover(
+        &mut self,
+        epoch_id: BlindedEpochId,
+        cells: Vec<WireEnvelope>,
+    ) -> Result<(), ShadowError> {
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let pairs: Vec<(BlindedEpochId, WireEnvelope)> =
+            cells.into_iter().map(|c| (epoch_id, c)).collect();
+        self.emit_fanout_batch_through_mixnet_with_cover(pairs)
     }
 
     /// Pipelined multi-cell `one_shot` emitter with interleaved cover (`LIVE-BUG-28` — 4x faster Welcomes/Joins!).

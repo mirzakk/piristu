@@ -62,23 +62,94 @@ impl core::fmt::Debug for ContactSessionBundle {
     }
 }
 
-/// Persisted pending single-use contact invite (`shadow://invite/...`) surviving screen-off lock!
+/// Persisted pending single-use contact invite (`piristu://i/...` + offline `piristu://invite/...`) surviving lock!
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PersistedPendingContactInvite {
     #[zeroize(skip)]
     pub rendezvous_epoch_id: BlindedEpochId,
     pub responder_state: ResponderPrekeyExport,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub card_epoch_id: Option<BlindedEpochId>,
+    #[serde(default)]
+    pub card_seal_key: Option<[u8; 32]>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub compact_uri: Option<String>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub offline_full_uri: Option<String>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub sealed_card_cells: Vec<Vec<u8>>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub last_card_publish_unix: u64,
 }
 
 impl core::fmt::Debug for PersistedPendingContactInvite {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PersistedPendingContactInvite")
             .field("rendezvous_epoch_id", &self.rendezvous_epoch_id)
+            .field("has_compact_card", &self.card_epoch_id.is_some())
             .finish()
     }
 }
 
-/// Persisted revocable group join link (`shadow://group-join/...`) surviving screen-off lock!
+/// Persisted compact contact invite scanned/pasted while anonymity network was still bootstrapping.
+/// Automatically resolves to a full Quad-Hybrid PQXDH contact as soon as the card cells arrive!
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PersistedPendingCompactContactAccept {
+    #[zeroize(skip)]
+    pub pointer_uri: String,
+    #[zeroize(skip)]
+    pub display_name_hint: String,
+    #[zeroize(skip)]
+    pub local_nickname: Option<String>,
+    #[zeroize(skip)]
+    pub verified_in_person_qr: bool,
+    #[zeroize(skip)]
+    pub card_epoch_id: BlindedEpochId,
+    pub card_seal_key: [u8; 32],
+    #[zeroize(skip)]
+    pub expires_at_unix: u64,
+}
+
+impl core::fmt::Debug for PersistedPendingCompactContactAccept {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PersistedPendingCompactContactAccept")
+            .field("display_name_hint", &self.display_name_hint)
+            .field("card_epoch_id", &self.card_epoch_id)
+            .finish()
+    }
+}
+
+/// Persisted compact group join link scanned/pasted while anonymity network was still bootstrapping.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PersistedPendingCompactGroupJoin {
+    #[zeroize(skip)]
+    pub pointer_uri: String,
+    #[zeroize(skip)]
+    pub group_id: GroupId,
+    #[zeroize(skip)]
+    pub group_title_hint: String,
+    #[zeroize(skip)]
+    pub invite_epoch_id: BlindedEpochId,
+    pub invite_seal_key: [u8; 32],
+    #[zeroize(skip)]
+    pub expires_at_unix: u64,
+}
+
+impl core::fmt::Debug for PersistedPendingCompactGroupJoin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PersistedPendingCompactGroupJoin")
+            .field("group_id", &self.group_id)
+            .field("group_title_hint", &self.group_title_hint)
+            .finish()
+    }
+}
+
+/// Persisted revocable group join link (`piristu://g/...` + offline `piristu://group-join/...`) surviving lock!
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PersistedPendingGroupJoinLink {
     #[zeroize(skip)]
@@ -97,6 +168,21 @@ pub struct PersistedPendingGroupJoinLink {
     pub used_count: u32,
     #[zeroize(skip)]
     pub revoked: bool,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub invite_epoch_id: Option<BlindedEpochId>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub compact_uri: Option<String>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub offline_full_uri: Option<String>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub sealed_invite_cells: Vec<Vec<u8>>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub last_invite_publish_unix: u64,
 }
 
 impl core::fmt::Debug for PersistedPendingGroupJoinLink {
@@ -200,6 +286,12 @@ pub struct PersistedRuntimeState {
     /// Persisted sealed envelopes queued atomically before network transmission (zero RAM/disk crypto drift!).
     #[serde(default)]
     pub pending_network_outbox: Vec<PendingWireOutboxEntry>,
+    /// Compact `piristu://i/...` contact invites awaiting anonymity-network card delivery.
+    #[serde(default)]
+    pub pending_compact_contact_accepts: Vec<PersistedPendingCompactContactAccept>,
+    /// Compact `piristu://g/...` group invites awaiting anonymity-network invite delivery.
+    #[serde(default)]
+    pub pending_compact_group_joins: Vec<PersistedPendingCompactGroupJoin>,
 }
 
 /// Atomically persisted sealed wire cell awaiting mixnet/multi-plane emission (`service.rs` zero-drift outbox!).

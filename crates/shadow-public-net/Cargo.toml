@@ -21,12 +21,14 @@ base64.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 emissary-core = { workspace = true, optional = true }
+k256.workspace = true
 mainline = { workspace = true, optional = true }
 postcard.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 shadow-aont.workspace = true
 shadow-crypto.workspace = true
 shadow-transport.workspace = true

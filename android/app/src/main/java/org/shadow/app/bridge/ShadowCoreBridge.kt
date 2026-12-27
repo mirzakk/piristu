@@ -58,6 +58,22 @@ data class UiMessage(
     val timestampLabel: String = "",
 )
 
+data class UiInviteBundle(
+    val uri: String,
+    val offlineUri: String,
+    val displayName: String,
+    val expiresAtUnix: Long,
+)
+
+data class UiInvitePreview(
+    val kind: String, // "contact" | "group"
+    val format: String, // "compact" | "full"
+    val displayName: String,
+    val expiresAtUnix: Long,
+    val isExpired: Boolean,
+    val isSelf: Boolean,
+)
+
 data class UiContact(
     val idHex: String,
     val displayName: String,
@@ -966,8 +982,44 @@ object ShadowCoreBridge {
                 .put("verifying_key_hex", verifyingKeyHex)
         )
 
-    fun createContactInvite(): JSONObject =
-        dispatchRaw(JSONObject().put("cmd", "create_contact_invite"))
+    fun createContactInvite(reuseExisting: Boolean = false): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "create_contact_invite")
+                .put("reuse_existing", reuseExisting)
+        )
+
+    fun createContactInviteBundle(reuseExisting: Boolean = true): UiInviteBundle? {
+        val resp = createContactInvite(reuseExisting = reuseExisting)
+        if (resp.optString("status") != "ok") return null
+        val d = resp.optJSONObject("data") ?: return null
+        val uri = d.optString("uri", "")
+        if (uri.isBlank()) return null
+        return UiInviteBundle(
+            uri = uri,
+            offlineUri = d.optString("offline_uri", uri).ifBlank { uri },
+            displayName = d.optString("display_name", ""),
+            expiresAtUnix = d.optLong("expires_at_unix", 0L),
+        )
+    }
+
+    fun inspectInviteUri(uri: String): UiInvitePreview? {
+        val resp = dispatchRaw(
+            JSONObject()
+                .put("cmd", "inspect_invite_uri")
+                .put("uri", uri)
+        )
+        if (resp.optString("status") != "ok") return null
+        val d = resp.optJSONObject("data") ?: return null
+        return UiInvitePreview(
+            kind = d.optString("kind", ""),
+            format = d.optString("format", ""),
+            displayName = d.optString("display_name", ""),
+            expiresAtUnix = d.optLong("expires_at_unix", 0L),
+            isExpired = d.optBoolean("is_expired", false),
+            isSelf = d.optBoolean("is_self", false),
+        )
+    }
 
     fun acceptContactInvite(uri: String, nickname: String?, qrVerified: Boolean): JSONObject =
         dispatchRaw(
@@ -1101,6 +1153,20 @@ object ShadowCoreBridge {
                 .put("ttl_secs", ttlSecs)
                 .put("max_uses", maxUses)
         )
+
+    fun createGroupJoinLinkBundle(groupIdHex: String, ttlSecs: Long, maxUses: Int): UiInviteBundle? {
+        val resp = createGroupJoinLink(groupIdHex, ttlSecs, maxUses)
+        if (resp.optString("status") != "ok") return null
+        val d = resp.optJSONObject("data") ?: return null
+        val uri = d.optString("uri", "")
+        if (uri.isBlank()) return null
+        return UiInviteBundle(
+            uri = uri,
+            offlineUri = d.optString("offline_uri", uri).ifBlank { uri },
+            displayName = d.optString("group_title", ""),
+            expiresAtUnix = d.optLong("expires_at_unix", 0L),
+        )
+    }
 
     fun joinGroupViaLink(uri: String): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "join_group_via_link").put("uri", uri))

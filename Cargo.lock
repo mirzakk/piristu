@@ -1214,7 +1214,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "strum",
  "syn 3.0.10",
  "unicode-ident",
@@ -2684,6 +2684,19 @@ dependencies = [
  "futures-util",
  "tokio",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "k256"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
+dependencies = [
+ "cfg-if",
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
+ "sha2 0.10.9",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -4499,7 +4512,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-airgap"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4513,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-aont"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4527,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-box"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "postcard",
@@ -4545,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-cdr"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4560,7 +4573,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4593,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-crypto"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4622,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-dcnet"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4637,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-delegate"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4655,7 +4668,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-directory"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4669,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-ffi"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.23.1",
  "jni",
@@ -4696,7 +4709,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-mailbox"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4711,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-media"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4726,7 +4739,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-memlock"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "libc",
  "zeroize",
@@ -4734,7 +4747,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-mixnode"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "postcard",
@@ -4752,7 +4765,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-omr"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4766,19 +4779,21 @@ dependencies = [
 
 [[package]]
 name = "shadow-public-net"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arti-client",
  "base64 0.23.1",
  "blake3",
  "ed25519-dalek",
  "emissary-core",
+ "k256",
  "mainline",
  "postcard",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "shadow-aont",
  "shadow-crypto",
  "shadow-transport",
@@ -4792,7 +4807,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-stego"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4807,7 +4822,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-transport"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4835,7 +4850,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-tuf"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "postcard",
@@ -4847,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-types"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
@@ -4858,7 +4873,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-vault"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "argon2",
  "blake3",

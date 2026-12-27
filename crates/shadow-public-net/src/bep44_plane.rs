@@ -148,6 +148,18 @@ pub fn reassemble_bep44_chunks(chunks: &[Vec<u8>]) -> Result<NetworkShare, Shado
 type LocalBep44Dht = HashMap<([u8; 32], [u8; 8]), Vec<u8>>;
 
 const MAX_LOCAL_DHT_ENTRIES: usize = 8_192;
+const MAX_MULTI_CELLS_PER_EPOCH: u8 = 32;
+
+fn bep44_cell_epoch(epoch_id: &BlindedEpochId, cell_idx: u8) -> BlindedEpochId {
+    if cell_idx == 0 {
+        *epoch_id
+    } else {
+        BlindedEpochId(
+            *dual_prf_combine_parts("SHADOW-BEP44-CELL-IDX-V1", &[&epoch_id.0, &[cell_idx]])
+                .as_bytes(),
+        )
+    }
+}
 
 /// Plane 4: BitTorrent Mainline DHT BEP-44 Decentralized Zero-Server Plane (`mainline` crate).
 pub struct Bep44MainlinePlane {
@@ -155,6 +167,8 @@ pub struct Bep44MainlinePlane {
     local_simulation_only: bool,
     state: Mutex<PlaneBootstrapState>,
     local_dht: Arc<Mutex<LocalBep44Dht>>,
+    send_cell_cursors: Mutex<HashMap<BlindedEpochId, u8>>,
+    poll_cell_cursors: Mutex<HashMap<BlindedEpochId, u8>>,
     #[cfg(feature = "embedded-bep44")]
     live_dht: Mutex<Option<Arc<mainline::Dht>>>,
     seq_counter: AtomicU64,
@@ -194,6 +208,8 @@ impl Bep44MainlinePlane {
             local_simulation_only,
             state: Mutex::new(state),
             local_dht: shared_local_dht.unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
+            send_cell_cursors: Mutex::new(HashMap::new()),
+            poll_cell_cursors: Mutex::new(HashMap::new()),
             #[cfg(feature = "embedded-bep44")]
             live_dht: Mutex::new(None),
             seq_counter: AtomicU64::new(1),
@@ -294,8 +310,22 @@ impl PlaneShareTransport for Bep44MainlinePlane {
         target_epoch: BlindedEpochId,
         share: NetworkShare,
     ) -> Result<(), ShadowError> {
+        let cell_idx = {
+            let mut cursors = self
+                .send_cell_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cursors.len() >= 1024 && !cursors.contains_key(&target_epoch) {
+                cursors.clear();
+            }
+            let entry = cursors.entry(target_epoch).or_insert(0);
+            let cur = *entry;
+            *entry = cur.wrapping_add(1) % MAX_MULTI_CELLS_PER_EPOCH;
+            cur
+        };
+        let cell_epoch = bep44_cell_epoch(&target_epoch, cell_idx);
         let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) as i64;
-        let chunks = split_share_to_bep44_chunks(&target_epoch, &share, seq)?;
+        let chunks = split_share_to_bep44_chunks(&cell_epoch, &share, seq)?;
 
         // Write to live Mainline DHT OUTSIDE the mutex so concurrent callers never stall on UDP I/O!
         #[cfg(feature = "embedded-bep44")]
@@ -308,14 +338,14 @@ impl PlaneShareTransport for Bep44MainlinePlane {
                 .clone();
             if let Some(dht) = dht_opt {
                 for (idx, chunk) in chunks.iter().enumerate() {
-                    let (sk, salt) = derive_bep44_slot_keypair(&target_epoch, idx as u8);
+                    let (sk, salt) = derive_bep44_slot_keypair(&cell_epoch, idx as u8);
                     let item = mainline::MutableItem::new(sk, &chunk.value, chunk.seq, Some(&salt));
                     let _ = dht.put_mutable(item, None);
                 }
             }
         }
 
-        {
+        if self.local_simulation_only {
             let mut dht = self.local_dht.lock().unwrap_or_else(|e| e.into_inner());
             for chunk in chunks {
                 if dht.len() >= MAX_LOCAL_DHT_ENTRIES
@@ -335,11 +365,19 @@ impl PlaneShareTransport for Bep44MainlinePlane {
         &self,
         target_epoch: &BlindedEpochId,
     ) -> Result<Option<NetworkShare>, ShadowError> {
+        let cell_idx = {
+            let cursors = self
+                .poll_cell_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cursors.get(target_epoch).copied().unwrap_or(0)
+        };
+        let cell_epoch = bep44_cell_epoch(target_epoch, cell_idx);
         let mut found_chunks = Vec::new();
         {
             let dht = self.local_dht.lock().unwrap_or_else(|e| e.into_inner());
             for idx in 0..BEP44_SLOTS_PER_SHARE {
-                let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
+                let (sk, salt) = derive_bep44_slot_keypair(&cell_epoch, idx);
                 let key = (sk.verifying_key().to_bytes(), salt);
                 if let Some(val) = dht.get(&key) {
                     found_chunks.push(val.clone());
@@ -360,7 +398,7 @@ impl PlaneShareTransport for Bep44MainlinePlane {
                 .clone();
             if let Some(dht) = dht_opt {
                 for idx in 0..BEP44_SLOTS_PER_SHARE {
-                    let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
+                    let (sk, salt) = derive_bep44_slot_keypair(&cell_epoch, idx);
                     let pk = sk.verifying_key().to_bytes();
                     if let Some(item) = dht.get_mutable_most_recent(&pk, Some(&salt)) {
                         found_chunks.push(item.value().to_vec());
@@ -375,13 +413,26 @@ impl PlaneShareTransport for Bep44MainlinePlane {
             return Ok(None);
         }
         let share = reassemble_bep44_chunks(&found_chunks)?;
-        // Remove consumed local entries so subsequent polls don't re-deliver the same share
+        // Remove consumed local entries and advance cursor to next multi-cell slot
         {
             let mut dht = self.local_dht.lock().unwrap_or_else(|e| e.into_inner());
             for idx in 0..BEP44_SLOTS_PER_SHARE {
-                let (sk, salt) = derive_bep44_slot_keypair(target_epoch, idx);
+                let (sk, salt) = derive_bep44_slot_keypair(&cell_epoch, idx);
                 dht.remove(&(sk.verifying_key().to_bytes(), salt));
             }
+        }
+        {
+            let mut cursors = self
+                .poll_cell_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cursors.len() >= 1024 && !cursors.contains_key(target_epoch) {
+                cursors.clear();
+            }
+            cursors.insert(
+                *target_epoch,
+                cell_idx.wrapping_add(1) % MAX_MULTI_CELLS_PER_EPOCH,
+            );
         }
         self.shares_received.fetch_add(1, Ordering::Relaxed);
         Ok(Some(share))

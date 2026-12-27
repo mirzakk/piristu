@@ -2,8 +2,11 @@ package org.shadow.app.ui.omega
 
 import org.shadow.app.ui.trEnNow
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,17 +28,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -65,6 +68,8 @@ fun OmegaDefenseScreen(
     var canaryProbeSeq by remember { mutableIntStateOf(1) }
     var fountainFrames by remember { mutableStateOf<List<String>>(emptyList()) }
     var animIndex by remember { mutableIntStateOf(0) }
+    var fountainPaused by remember { mutableStateOf(false) }
+    var fountainDelayMs by remember { mutableLongStateOf(450L) }
     var tzFlatteningEnabled by remember { mutableStateOf(false) }
     var fivePlaneEnabled by remember(status.fivePlaneAontEnabled) { mutableStateOf(status.fivePlaneAontEnabled) }
     var showAirGapScanner by remember { mutableStateOf(false) }
@@ -72,7 +77,7 @@ fun OmegaDefenseScreen(
     var liveActionResult by remember { mutableStateOf<String?>(null) }
 
     // Serverless Global Multi-Network Hub state (FAZ 2 + FAZ 6!)
-    var globalNetProfile by remember { mutableStateOf("balanced") }
+    var globalNetProfile by remember { mutableStateOf("tor_only") }
     var globalPtMode by remember { mutableStateOf("direct") }
     var bridgeLineInput by remember { mutableStateOf("") }
     var globalNetStatusText by remember { mutableStateOf<String?>(null) }
@@ -82,10 +87,10 @@ fun OmegaDefenseScreen(
     var killPillGuardianInput by remember { mutableStateOf("") }
     var killPillThresholdInput by remember { mutableStateOf("2") }
 
-    // Animate optical QR fountain stream automatically at 5 FPS for camera scanning!
-    LaunchedEffect(fountainFrames) {
-        while (fountainFrames.isNotEmpty()) {
-            delay(200L)
+    // Smooth camera-friendly Air-Gap QR fountain cadence (default 2.2 FPS = 450ms, pauseable!)
+    LaunchedEffect(fountainFrames, fountainPaused, fountainDelayMs) {
+        while (fountainFrames.isNotEmpty() && !fountainPaused) {
+            delay(fountainDelayMs)
             animIndex = (animIndex + 1) % fountainFrames.size
         }
     }
@@ -164,9 +169,9 @@ fun OmegaDefenseScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     listOf(
-                        "stealth_max" to trEnNow("Max Gizlilik (3/5)", "Max Stealth (3/5)"),
-                        "balanced" to trEnNow("Dengeli (2/3)", "Balanced (2/3)"),
-                        "censor_escape" to trEnNow("Sansür Aşma", "Censorship Bypass"),
+                        "tor_only" to trEnNow("Tor 3-Hop (0 IP Sızıntısı)", "Tor 3-Hop (Zero IP Leak)"),
+                        "balanced" to trEnNow("Tor + BEP-44 DHT", "Tor + BEP-44 DHT"),
+                        "max_paranoia" to trEnNow("Çoklu-Ağ (Max)", "Multi-Plane (Max)"),
                     ).forEach { (id, lbl) ->
                         FilterChip(
                             selected = globalNetProfile == id,
@@ -329,22 +334,36 @@ fun OmegaDefenseScreen(
 
                 if (fountainFrames.isNotEmpty()) {
                     val activeUri = fountainFrames[animIndex % fountainFrames.size]
-                    val matrix = remember(activeUri) {
-                        SecureMediaAndNfcManager.renderOpticalCodeMatrix(activeUri)
+                    val qrBmp = remember(activeUri) {
+                        SecureMediaAndNfcManager.renderQrBitmap(activeUri, 640)
                     }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                        Canvas(modifier = Modifier.size(196.dp)) {
-                            val rows = matrix.size
-                            val cols = if (rows > 0) matrix[0].size else 1
-                            val cell = size.width / maxOf(rows, cols)
-                            drawRect(Color.White, Offset.Zero, size)
-                            for (y in 0 until rows) {
-                                for (x in 0 until cols) {
-                                    if (matrix[y][x]) {
-                                        drawRect(Color.Black, Offset(x * cell, y * cell), Size(cell + 0.5f, cell + 0.5f))
-                                    }
-                                }
-                            }
+                    DisposableEffect(qrBmp) {
+                        onDispose { runCatching { if (!qrBmp.isRecycled) qrBmp.recycle() } }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Image(
+                            bitmap = qrBmp.asImageBitmap(),
+                            contentDescription = trEnNow("Air-Gap QR Damlacığı", "Air-Gap QR Droplet"),
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.None,
+                            modifier = Modifier.size(220.dp),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = fountainPaused,
+                                onClick = { fountainPaused = !fountainPaused },
+                                label = { Text(if (fountainPaused) trEnNow("Devam", "Resume") else trEnNow("Duraklat", "Pause"), style = MaterialTheme.typography.labelSmall) },
+                            )
+                            FilterChip(
+                                selected = fountainDelayMs == 700L,
+                                onClick = { fountainDelayMs = 700L },
+                                label = { Text(trEnNow("Yavaş", "Slow"), style = MaterialTheme.typography.labelSmall) },
+                            )
+                            FilterChip(
+                                selected = fountainDelayMs == 450L,
+                                onClick = { fountainDelayMs = 450L },
+                                label = { Text(trEnNow("Normal", "Normal"), style = MaterialTheme.typography.labelSmall) },
+                            )
                         }
                         Text(
                             text = trEnNow(

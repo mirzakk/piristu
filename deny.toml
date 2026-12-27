@@ -9,7 +9,7 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "Transitive only via arti-client 0.49.0 -> tor-key-forge -> ssh-key-fork-arti -> rsa 0.9.10; Piristu never uses RSA and no upstream rsa 0.9 fix exists yet." },
-    { id = "RUSTSEC-2026-0387", reason = "Transitive only via emissary-core 0.4.0 -> p256 0.13.2 -> elliptic-curve 0.13.8 -> crypto-bigint 0.5.5; Piristu never uses P-256 or crypto-bigint in its own cryptography and elliptic-curve 0.13 pins ^0.5." },
+    { id = "RUSTSEC-2026-0387", reason = "Transitive via elliptic-curve 0.13.8 -> crypto-bigint 0.5.5 (from emissary-core -> p256 and shadow-public-net -> k256 for throwaway ephemeral BIP-340 Nostr dead-drop relay envelopes carrying outer-AEAD post-quantum cells); never used for user identity keys or message encryption." },
 ]
 
 [licenses]

@@ -27,6 +27,7 @@ pub use search::EncryptedSearchIndex;
 pub use store::{
     ContactSessionBundle, CoreMetadataSnapshot, LinkedDeviceRecord, LocalMessengerStore,
     LocalProfileSettings, MESSAGES_PER_SHARD_PAGE, OutboxItem, PendingWireOutboxEntry,
+    PersistedPendingCompactContactAccept, PersistedPendingCompactGroupJoin,
     PersistedPendingContactInvite, PersistedPendingGroupJoinLink,
     PersistedPendingOutboundGroupJoin, PersistedRuntimeState, VaultStateRoot,
 };

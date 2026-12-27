@@ -398,6 +398,8 @@ pub enum EnvelopeKind {
     VoiceCallCbrFrame = 12,
     GroupMlsProposal = 13,
     RemoteKillPill = 14,
+    ContactInviteCard = 15,
+    GroupInviteCard = 16,
 }
 
 impl EnvelopeKind {
@@ -418,6 +420,8 @@ impl EnvelopeKind {
             12 => Some(Self::VoiceCallCbrFrame),
             13 => Some(Self::GroupMlsProposal),
             14 => Some(Self::RemoteKillPill),
+            15 => Some(Self::ContactInviteCard),
+            16 => Some(Self::GroupInviteCard),
             _ => None,
         }
     }

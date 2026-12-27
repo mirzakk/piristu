@@ -29,7 +29,9 @@ use shadow_aont::NetworkShare;
 use shadow_cdr::{MediaSanitizer, StrictCdrGuard};
 use shadow_core::human_shield::StylometryAndWatermarkGuard;
 use shadow_core::locked_spooler::LockedBackgroundSpooler;
-use shadow_core::service::{LiveMixNodeTuple, ProfileUpdatePatch};
+use shadow_core::service::{
+    ContactAcceptOutcome, GroupJoinOutcome, LiveMixNodeTuple, ProfileUpdatePatch,
+};
 use shadow_core::{MaxParanoiaConfig, ShadowMessengerService};
 use shadow_crypto::otp::OtpPadPool;
 use shadow_crypto::slh_dsa::DualVerifyingKey;
@@ -302,7 +304,13 @@ pub enum FfiCommand {
         offset_from_end: usize,
         limit: usize,
     },
-    CreateContactInvite,
+    CreateContactInvite {
+        #[serde(default)]
+        reuse_existing: bool,
+    },
+    InspectInviteUri {
+        uri: String,
+    },
     AcceptContactInvite {
         uri: String,
         nickname: Option<String>,
@@ -1825,21 +1833,43 @@ impl ShadowFfiController {
                 let msgs = svc.load_messages_page(cid, offset_from_end, limit.min(500));
                 to_json_val(msgs)
             }
-            FfiCommand::CreateContactInvite => {
-                let uri = svc.create_contact_invite()?;
-                Ok(serde_json::json!({ "uri": uri }))
+            FfiCommand::CreateContactInvite { reuse_existing } => {
+                let bundle = svc.get_or_create_contact_invite_detailed(reuse_existing)?;
+                Ok(serde_json::json!({
+                    "uri": bundle.uri,
+                    "offline_uri": bundle.offline_uri,
+                    "display_name": bundle.display_name,
+                    "expires_at_unix": bundle.expires_at_unix,
+                }))
+            }
+            FfiCommand::InspectInviteUri { uri } => {
+                let preview = svc.inspect_invite_uri(&uri)?;
+                to_json_val(preview)
             }
             FfiCommand::AcceptContactInvite {
                 uri,
                 nickname,
                 qr_verified,
-            } => {
-                let (cid, conv_id) = svc.accept_contact_invite(&uri, nickname, qr_verified)?;
-                Ok(serde_json::json!({
-                    "contact_id": encode_32_hex(&cid.0),
-                    "conversation_id": encode_32_hex(&conv_id.0),
-                }))
-            }
+            } => match svc.accept_contact_invite_detailed(&uri, nickname, qr_verified)? {
+                ContactAcceptOutcome::Paired {
+                    contact_id,
+                    conversation_id,
+                    display_name,
+                } => Ok(serde_json::json!({
+                    "state": "paired",
+                    "contact_id": encode_32_hex(&contact_id.0),
+                    "conversation_id": encode_32_hex(&conversation_id.0),
+                    "display_name": display_name,
+                })),
+                ContactAcceptOutcome::PendingNetwork {
+                    display_name,
+                    expires_at_unix,
+                } => Ok(serde_json::json!({
+                    "state": "pending_network",
+                    "display_name": display_name,
+                    "expires_at_unix": expires_at_unix,
+                })),
+            },
             FfiCommand::StartSmp {
                 contact_id_hex,
                 question,
@@ -2043,8 +2073,13 @@ impl ShadowFfiController {
                 max_uses,
             } => {
                 let gid = GroupId(decode_32_hex(&group_id_hex)?);
-                let uri = svc.create_group_join_link(gid, ttl_secs, max_uses)?;
-                Ok(serde_json::json!({ "uri": uri }))
+                let bundle = svc.create_group_join_link_detailed(gid, ttl_secs, max_uses)?;
+                Ok(serde_json::json!({
+                    "uri": bundle.uri,
+                    "offline_uri": bundle.offline_uri,
+                    "group_title": bundle.group_title,
+                    "expires_at_unix": bundle.expires_at_unix,
+                }))
             }
             FfiCommand::RevokeGroupJoinLink {
                 group_id_hex,
@@ -2056,8 +2091,26 @@ impl ShadowFfiController {
                 Ok(serde_json::json!({ "revoked": true }))
             }
             FfiCommand::JoinGroupViaLink { uri } => {
-                let gid = svc.request_join_group_via_link(&uri)?;
-                Ok(serde_json::json!({ "group_id": encode_32_hex(&gid.0) }))
+                match svc.request_join_group_via_link_detailed(&uri)? {
+                    GroupJoinOutcome::Requested {
+                        group_id,
+                        group_title,
+                    } => Ok(serde_json::json!({
+                        "state": "requested",
+                        "group_id": encode_32_hex(&group_id.0),
+                        "group_title": group_title,
+                    })),
+                    GroupJoinOutcome::PendingNetwork {
+                        group_id,
+                        group_title,
+                        expires_at_unix,
+                    } => Ok(serde_json::json!({
+                        "state": "pending_network",
+                        "group_id": encode_32_hex(&group_id.0),
+                        "group_title": group_title,
+                        "expires_at_unix": expires_at_unix,
+                    })),
+                }
             }
             FfiCommand::RemoveGroupMember {
                 group_id_hex,
@@ -2237,11 +2290,13 @@ impl ShadowFfiController {
                 let group_joins = svc.process_pending_group_joins()?;
                 let welcomes = svc.poll_group_welcomes()?.len();
                 let msgs = svc.poll_all_inbound()?;
+                let pending_compact = svc.pending_compact_invite_count();
                 Ok(serde_json::json!({
                     "new_contacts": invites,
                     "admitted_group_members": group_joins,
                     "joined_groups": welcomes,
                     "new_events": msgs,
+                    "pending_compact_invites": pending_compact,
                 }))
             }
             FfiCommand::RetransmitUnacked { contact_id_hex } => {
@@ -2965,5 +3020,154 @@ mod tests {
             "expected VAULT_PANIC_WIPED, got: {after}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ffi_compact_pairing_json_contract_reuse_inspect_pending_and_group_join() {
+        let ctrl_a = ShadowFfiController::new().unwrap();
+        let ctrl_b = ShadowFfiController::new().unwrap();
+        let tmp_a = std::env::temp_dir().join(format!(
+            "shadow-ffi-pair-a-{}",
+            MessageId::random().unwrap().short_hex()
+        ));
+        let tmp_b = std::env::temp_dir().join(format!(
+            "shadow-ffi-pair-b-{}",
+            MessageId::random().unwrap().short_hex()
+        ));
+
+        let ra: serde_json::Value = serde_json::from_str(&ctrl_a.initialize_vault_raw_bytes(
+            &tmp_a.to_string_lossy(),
+            b"111111",
+            None,
+            None,
+            b"strongbox-hw-a-32bytes-000000000",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(ra["status"], "ok");
+        let rb: serde_json::Value = serde_json::from_str(&ctrl_b.initialize_vault_raw_bytes(
+            &tmp_b.to_string_lossy(),
+            b"222222",
+            None,
+            None,
+            b"strongbox-hw-b-32bytes-000000000",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(rb["status"], "ok");
+
+        // 1. `reuse_existing: true` returns IDENTICAL static QR URI; `false` rotates cleanly!
+        let inv1: serde_json::Value = serde_json::from_str(
+            &ctrl_a.dispatch_json(r#"{"cmd":"create_contact_invite","reuse_existing":true}"#),
+        )
+        .unwrap();
+        assert_eq!(inv1["status"], "ok");
+        let uri1 = inv1["data"]["uri"].as_str().unwrap();
+        let offline1 = inv1["data"]["offline_uri"].as_str().unwrap();
+        assert!(uri1.starts_with("piristu://i/"));
+        assert!(uri1.len() <= 350);
+        assert!(offline1.starts_with("shadow://invite/"));
+
+        let inv2: serde_json::Value = serde_json::from_str(
+            &ctrl_a.dispatch_json(r#"{"cmd":"create_contact_invite","reuse_existing":true}"#),
+        )
+        .unwrap();
+        assert_eq!(inv2["data"]["uri"].as_str().unwrap(), uri1);
+
+        let inv3: serde_json::Value = serde_json::from_str(
+            &ctrl_a.dispatch_json(r#"{"cmd":"create_contact_invite","reuse_existing":false}"#),
+        )
+        .unwrap();
+        assert_ne!(inv3["data"]["uri"].as_str().unwrap(), uri1);
+
+        // 2. `inspect_invite_uri` identifies self vs peer + compact vs full
+        let insp_self: serde_json::Value = serde_json::from_str(&ctrl_a.dispatch_json(
+            &serde_json::json!({"cmd":"inspect_invite_uri","uri":uri1}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(insp_self["status"], "ok");
+        assert_eq!(insp_self["data"]["kind"], "contact");
+        assert_eq!(insp_self["data"]["format"], "compact");
+        assert_eq!(insp_self["data"]["is_self"], true);
+        assert_eq!(insp_self["data"]["is_expired"], false);
+
+        let insp_peer: serde_json::Value = serde_json::from_str(&ctrl_b.dispatch_json(
+            &serde_json::json!({"cmd":"inspect_invite_uri","uri":format!("Selam {uri1} merhaba!")})
+                .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(insp_peer["status"], "ok");
+        assert_eq!(insp_peer["data"]["is_self"], false);
+
+        // 3. Separate simulated fabrics -> Bob gets `state: "pending_network"` cleanly (zero error!)
+        let accept_pending: serde_json::Value = serde_json::from_str(
+            &ctrl_b.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "accept_contact_invite",
+                    "uri": uri1,
+                    "nickname": "Alice",
+                    "qr_verified": true
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(accept_pending["status"], "ok");
+        assert_eq!(accept_pending["data"]["state"], "pending_network");
+
+        let poll_b: serde_json::Value =
+            serde_json::from_str(&ctrl_b.dispatch_json(r#"{"cmd":"poll_mixnet_inbound"}"#))
+                .unwrap();
+        assert_eq!(poll_b["status"], "ok");
+        assert_eq!(poll_b["data"]["pending_compact_invites"], 1);
+
+        // 4. Full offline `.shadowcard` URI pairs IMMEDIATELY even across isolated fabrics!
+        let accept_offline: serde_json::Value = serde_json::from_str(
+            &ctrl_b.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "accept_contact_invite",
+                    "uri": offline1,
+                    "nickname": "Alice Offline",
+                    "qr_verified": false
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(accept_offline["status"], "ok");
+        assert_eq!(accept_offline["data"]["state"], "paired");
+        assert!(
+            !accept_offline["data"]["conversation_id"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 5. Compact Group Join Link creation & inspection
+        let grp: serde_json::Value = serde_json::from_str(
+            &ctrl_a
+                .dispatch_json(r#"{"cmd":"create_group","title":"Team Q","description":"Test"}"#),
+        )
+        .unwrap();
+        let gid = grp["data"]["group_id"].as_str().unwrap();
+        let glink: serde_json::Value = serde_json::from_str(&ctrl_a.dispatch_json(
+            &serde_json::json!({"cmd":"create_group_join_link","group_id_hex":gid,"ttl_secs":3600,"max_uses":10}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(glink["status"], "ok");
+        let guri = glink["data"]["uri"].as_str().unwrap();
+        assert!(guri.starts_with("piristu://g/"));
+        assert!(guri.len() <= 400);
+
+        let g_insp: serde_json::Value = serde_json::from_str(&ctrl_b.dispatch_json(
+            &serde_json::json!({"cmd":"inspect_invite_uri","uri":guri}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(g_insp["status"], "ok");
+        assert_eq!(g_insp["data"]["kind"], "group");
+        assert_eq!(g_insp["data"]["display_name"], "Team Q");
+
+        let _ = std::fs::remove_dir_all(&tmp_a);
+        let _ = std::fs::remove_dir_all(&tmp_b);
     }
 }

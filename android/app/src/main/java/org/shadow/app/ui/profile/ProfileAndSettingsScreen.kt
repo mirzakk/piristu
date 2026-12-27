@@ -88,6 +88,7 @@ import java.io.InputStream
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.bridge.UiChatFolder
 import org.shadow.app.bridge.UiContact
+import org.shadow.app.bridge.UiInviteBundle
 import org.shadow.app.bridge.UiLinkedDevice
 import org.shadow.app.bridge.UiRecoveryExport
 import org.shadow.app.bridge.UiSelfProfile
@@ -128,7 +129,7 @@ private enum class ProfileSubPage {
 fun ProfileAndSettingsScreen(
     selfProfile: UiSelfProfile,
     selfAvatarBytes: ByteArray?,
-    inviteUri: String?,
+    inviteBundle: UiInviteBundle?,
     starredMessages: List<UiStarredMessage>,
     folders: List<UiChatFolder>,
     blockedContacts: List<UiContact>,
@@ -153,7 +154,8 @@ fun ProfileAndSettingsScreen(
         autoLockTimeoutSecs: Long?,
     ) -> Unit = { _, _, _ -> },
     onUpdateLanguage: (String) -> Unit = {},
-    onCreateInvite: () -> Unit,
+    onEnsureInvite: (forceNew: Boolean) -> Unit,
+    onOpenQrScanner: () -> Unit = {},
     onOpenSavedMessages: () -> Unit,
     onOpenConversationById: (String) -> Unit,
     onSaveFolders: (List<UiChatFolder>) -> Unit,
@@ -1033,7 +1035,7 @@ fun ProfileAndSettingsScreen(
                 title = { Text(trEnNow("Profil", "Profile"), fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton(onClick = {
-                        onCreateInvite()
+                        onEnsureInvite(false)
                         showMyQrCard = true
                     }) {
                         Icon(Icons.Rounded.QrCode, contentDescription = trEnNow("QR Kartım", "My QR Card"))
@@ -1248,9 +1250,12 @@ fun ProfileAndSettingsScreen(
     if (showMyQrCard) {
         QrProfileCardDialog(
             title = selfProfile.displayName,
-            subtitle = trEnNow("Arkadaşlarınız bu QR kodu okutarak size güvenle ulaşabilir.", "Friends can scan this QR code to pair with you securely."),
-            payloadUri = inviteUri ?: "shadow://invite/hazirlaniyor",
-            onRegenerate = onCreateInvite,
+            subtitle = trEnNow("Arkadaşlarınız bu sabit QR kodu okutarak veya kısa bağlantıyla size güvenle ulaşabilir.", "Friends can scan this static QR code or use your short invite link to pair securely."),
+            payloadUri = inviteBundle?.uri ?: "shadow://invite/hazirlaniyor",
+            offlineCardUri = inviteBundle?.offlineUri,
+            ownerName = selfProfile.displayName,
+            onScanCode = onOpenQrScanner,
+            onRegenerate = { onEnsureInvite(true) },
             onDismiss = { showMyQrCard = false },
         )
     }

@@ -24,11 +24,13 @@ pub enum GlobalNetProfile {
 impl GlobalNetProfile {
     pub fn parse_strict(s: &str) -> Result<Self, ShadowError> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "max_paranoia" | "multi" | "3plus1" | "max_paranoia_multi_plane" => {
+            "max_paranoia" | "multi" | "3plus1" | "max_paranoia_multi_plane" | "stealth_max" => {
                 Ok(Self::MaxParanoiaMultiPlane)
             }
             "balanced" | "dual" | "balanced_dual_plane" => Ok(Self::BalancedDualPlane),
-            "tor_only" | "single" | "single_plane_tor_only" => Ok(Self::SinglePlaneTorOnly),
+            "tor_only" | "single" | "single_plane_tor_only" | "censor_escape" => {
+                Ok(Self::SinglePlaneTorOnly)
+            }
             "custom" | "cluster" | "custom_shadow_cluster" => Ok(Self::CustomShadowCluster),
             "hybrid" | "hybrid_global_plus_cluster" => Ok(Self::HybridGlobalPlusCluster),
             other => Err(ShadowError::Transport(format!(
@@ -310,9 +312,11 @@ impl Default for PublicNetConfig {
             pluggable_transport: PluggableTransportConfig::DirectTor,
             custom_bridges: Vec::new(),
             nostr_dead_drop_relays: vec![
-                "wss://relay.damus.io".into(),
+                "wss://relay.primal.net".into(),
+                "wss://relay.snort.social".into(),
+                "wss://relay.nostr.net".into(),
+                "wss://nostr.bitcoiner.social".into(),
                 "wss://nos.lol".into(),
-                "wss://relay.nostr.band".into(),
             ],
             veilid_wss_bootstraps: vec!["wss://bootstrap.veilid.net:5150/ws".into()],
             nym_gateway_uri: None,

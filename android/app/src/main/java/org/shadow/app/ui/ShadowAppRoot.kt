@@ -63,6 +63,8 @@ import org.shadow.app.bridge.UiConversation
 import org.shadow.app.bridge.UiConversationMedia
 import org.shadow.app.bridge.UiGroupMetadata
 import org.shadow.app.bridge.UiIncomingCall
+import org.shadow.app.bridge.UiInviteBundle
+import org.shadow.app.bridge.UiInvitePreview
 import org.shadow.app.bridge.UiMessage
 import org.shadow.app.bridge.UiNetworkHud
 import org.shadow.app.bridge.UiOmegaDefenseStatus
@@ -74,6 +76,7 @@ import org.shadow.app.bridge.UiStorageStats
 import org.shadow.app.bridge.UiStoryItem
 import androidx.compose.runtime.CompositionLocalProvider
 import org.shadow.app.hardware.AudioCbrEngine
+import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.hardware.ShadowHcePairingService
 import org.shadow.app.service.IsolatedCdrService
 import org.shadow.app.security.AppCamouflageManager
@@ -199,10 +202,14 @@ fun ShadowAppRoot(
     var activePendingSmpQuestion by remember { mutableStateOf<String?>(null) }
     val pollTallies = remember { mutableStateMapOf<String, UiPollTally>() }
 
-    var lastContactInvite by remember { mutableStateOf<String?>(null) }
+    var lastContactInviteBundle by remember { mutableStateOf<UiInviteBundle?>(null) }
+    var lastCreatedGroupJoinBundle by remember { mutableStateOf<UiInviteBundle?>(null) }
+    var pendingCompactInviteCount by remember { mutableIntStateOf(0) }
     var showCreateGroupDialog by remember { mutableStateOf(false) }
     var openAddContactSheetTrigger by remember { mutableStateOf(false) }
+    var openScannerDirectlyFromProfile by remember { mutableStateOf(false) }
     var pendingDeepLinkConfirmUri by remember { mutableStateOf<String?>(null) }
+    var pendingDeepLinkPreview by remember { mutableStateOf<UiInvitePreview?>(null) }
 
     val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     val callAudioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -222,7 +229,7 @@ fun ShadowAppRoot(
     val contactPairedCounter by VaultSessionManager.contactPairedEvents.collectAsState()
     LaunchedEffect(contactPairedCounter) {
         if (contactPairedCounter > 0) {
-            lastContactInvite = null
+            lastContactInviteBundle = null
             ShadowHcePairingService.activePairingUri = null
         }
     }
@@ -251,7 +258,9 @@ fun ShadowAppRoot(
             activeConvMedia = emptyList()
             activePendingSmpQuestion = null
             pollTallies.clear()
-            lastContactInvite = null
+            lastContactInviteBundle = null
+            lastCreatedGroupJoinBundle = null
+            pendingCompactInviteCount = 0
             ShadowHcePairingService.activePairingUri = null
             isVaultInitialized = containerFile.exists()
             camouflagePassed = (AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW)
@@ -346,8 +355,125 @@ fun ShadowAppRoot(
         }
     }
 
-    // VLN-57 + MIS-03 FIX: Start MixnetForegroundService ONLY once unlocked, drain locked spooler,
-    // request POST_NOTIFICATIONS, inspect DeviceSecurityShield, and inject OS CSPRNG entropy!
+    fun showUserToast(msg: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun ensureActiveContactInvite(forceNew: Boolean) {
+        val nowSecs = System.currentTimeMillis() / 1000L
+        val existing = lastContactInviteBundle
+        if (!forceNew && existing != null && (existing.expiresAtUnix == 0L || existing.expiresAtUnix > nowSecs + 120L)) {
+            ShadowHcePairingService.activePairingUri = existing.uri
+            return
+        }
+        if (forceNew) lastContactInviteBundle = null
+        scope.launch {
+            val bundle = withContext(ShadowDispatchers.CryptoIo) {
+                ShadowCoreBridge.createContactInviteBundle(reuseExisting = !forceNew)
+            }
+            if (bundle != null) {
+                lastContactInviteBundle = bundle
+                ShadowHcePairingService.activePairingUri = bundle.uri
+            } else {
+                showUserToast(trEnNow("Davet oluşturulamadı — kasa kilidini kontrol edin.", "Failed to generate invite — check vault state."))
+            }
+        }
+    }
+
+    fun handleAcceptPairingUri(rawUri: String, nickname: String?, qrVerified: Boolean) {
+        val extracted = SecureMediaAndNfcManager.extractPairingUri(rawUri) ?: rawUri.trim()
+        val kind = SecureMediaAndNfcManager.classifyPairingUri(extracted)
+        scope.launch {
+            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                when (kind) {
+                    SecureMediaAndNfcManager.PairingUriKind.GROUP_COMPACT,
+                    SecureMediaAndNfcManager.PairingUriKind.GROUP_FULL ->
+                        ShadowCoreBridge.joinGroupViaLink(extracted)
+                    else ->
+                        ShadowCoreBridge.acceptContactInvite(extracted, nickname?.ifBlank { null }, qrVerified)
+                }
+            }
+            if (resp.optString("status") == "ok") {
+                val data = resp.optJSONObject("data")
+                val state = data?.optString("state", "paired") ?: "paired"
+                val isGroup = kind == SecureMediaAndNfcManager.PairingUriKind.GROUP_COMPACT ||
+                    kind == SecureMediaAndNfcManager.PairingUriKind.GROUP_FULL
+                if (isGroup) {
+                    val gTitle = data?.optString("group_title", "").orEmpty().ifBlank { trEnNow("Grup", "Group") }
+                    if (state == "pending_network") {
+                        showUserToast(
+                            trEnNow(
+                                "⏳ '$gTitle' grup daveti doğrulandı — anonimlik ağı bağlanınca katılım otomatik gönderilecek.",
+                                "⏳ '$gTitle' group invite verified — join request will complete automatically once Tor connects."
+                            )
+                        )
+                    } else {
+                        showUserToast(
+                            trEnNow(
+                                "✓ '$gTitle' grubuna katılım isteği gönderildi!",
+                                "✓ Join request sent to '$gTitle'!"
+                            )
+                        )
+                    }
+                    launchCryptoRefresh()
+                } else {
+                    val peerName = data?.optString("display_name", "").orEmpty()
+                        .ifBlank { nickname?.ifBlank { null } ?: trEnNow("Kişi", "Contact") }
+                    val newConvId = data?.optString("conversation_id", "").orEmpty()
+                    if (state == "pending_network") {
+                        pendingCompactInviteCount += 1
+                        showUserToast(
+                            trEnNow(
+                                "⏳ $peerName daveti doğrulandı — Tor ağı bağlanınca eşleşme otomatik tamamlanacak.",
+                                "⏳ Invite verified for $peerName — pairing will finish automatically once Tor connects."
+                            )
+                        )
+                        launchCryptoRefresh()
+                    } else {
+                        showUserToast(
+                            if (qrVerified) trEnNow("✓ $peerName doğrulandı ve eklendi!", "✓ $peerName verified & added!")
+                            else trEnNow("✓ $peerName eklendi!", "✓ $peerName added!")
+                        )
+                        val updatedConvs = withContext(ShadowDispatchers.CryptoIo) {
+                            ShadowCoreBridge.listConversations()
+                        }
+                        launchCryptoRefresh()
+                        if (newConvId.isNotBlank()) {
+                            updatedConvs.firstOrNull { it.idHex == newConvId }?.let { dm ->
+                                selectedTab = 0
+                                openConv = dm
+                                showingChatInfo = false
+                            }
+                        }
+                    }
+                }
+            } else {
+                val rawErr = resp.optString("message", "")
+                val friendlyErr = when {
+                    rawErr.contains("already a member", ignoreCase = true) ->
+                        trEnNow("Bu grubun zaten üyesisiniz.", "You are already a member of this group.")
+                    rawErr.contains("own invite", ignoreCase = true) ->
+                        trEnNow("Kendi davet bağlantınızı kendinize ekleyemezsiniz.", "You cannot add your own invite link.")
+                    rawErr.contains("expired", ignoreCase = true) ->
+                        trEnNow("Bu davetin süresi dolmuş. Yeni bir davet isteyin.", "This invite has expired. Ask for a fresh invite.")
+                    rawErr.contains("signature", ignoreCase = true) || rawErr.contains("tamper", ignoreCase = true) ->
+                        trEnNow("Davet imzası doğrulanamadı (bozuk veya değiştirilmiş bağlantı).", "Invite signature verification failed (corrupted or tampered link).")
+                    rawErr.contains("prefix", ignoreCase = true) || rawErr.contains("invalid", ignoreCase = true) ->
+                        trEnNow("Geçersiz Piristu davet bağlantısı.", "Invalid Piristu invite link.")
+                    else ->
+                        trEnNow("Eşleşme başarısız: ${rawErr.ifBlank { "Bilinmeyen hata" }}", "Pairing failed: ${rawErr.ifBlank { "Unknown error" }}")
+                }
+                showUserToast(friendlyErr)
+            }
+        }
+    }
+
+    // VLN-57 + MIS-03 + ZERO-SERVER AUTO-BOOTSTRAP FIX: Start MixnetForegroundService ONLY once
+    // unlocked, auto-start embedded 3-hop Tor Zero-Server Global Network when no custom cluster is
+    // configured (so real phones can pair & message out-of-the-box with zero manual server setup!),
+    // drain locked spooler, request POST_NOTIFICATIONS, inspect DeviceSecurityShield, and inject CSPRNG!
     LaunchedEffect(unlocked) {
         if (!unlocked) return@LaunchedEffect
         threatReport = DeviceSecurityShield.inspectDeviceThreatsAsync(context)
@@ -358,13 +484,24 @@ fun ShadowAppRoot(
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         val spoolPath = File(vaultDir, "spool.enc").absolutePath
+        val netCacheDir = File(context.filesDir, "public_net_cache").absolutePath
         withContext(ShadowDispatchers.CryptoIo) {
             val rnd = ByteArray(64)
             SecureRandom().nextBytes(rnd)
             ShadowCoreBridge.injectHardwareEntropy(rnd)
             rnd.fill(0)
             ShadowCoreBridge.drainLockedSpooler(spoolPath)
+            val prof = ShadowCoreBridge.getSelfProfile()
+            val omega = ShadowCoreBridge.fetchOmegaDefenseStatus()
+            if (!prof.globalZeroServerEnabled && !omega.isLiveNetwork) {
+                ShadowCoreBridge.enableGlobalZeroServerNet(
+                    profile = "tor_only",
+                    pluggableTransport = "direct",
+                    cacheDir = netCacheDir,
+                )
+            }
         }
+        launchCryptoRefresh()
     }
 
     // LIVE-BUG-25 FIX: Immediately fetch group metadata when opening a group or Group Info
@@ -409,10 +546,28 @@ fun ShadowAppRoot(
             val admitted = dataObj?.optInt("admitted_group_members", 0) ?: 0
             val joinedGroups = dataObj?.optInt("joined_groups", 0) ?: 0
             val newEvents = dataObj?.optInt("new_events", 0) ?: 0
+            val nextPendingCompact = dataObj?.optInt("pending_compact_invites", 0) ?: 0
+            if (nextPendingCompact != pendingCompactInviteCount) {
+                pendingCompactInviteCount = nextPendingCompact
+            }
             if (newContacts > 0) {
-                // Single-use invite was consumed by a newly paired peer — invalidate cached URI!
-                lastContactInvite = null
+                // Single-use invite was consumed or queued compact pairing completed!
+                lastContactInviteBundle = null
                 ShadowHcePairingService.activePairingUri = null
+                showUserToast(
+                    trEnNow(
+                        "✓ Yeni kişi eşleşmesi tamamlandı!",
+                        "✓ New contact paired!"
+                    )
+                )
+            }
+            if (joinedGroups > 0) {
+                showUserToast(
+                    trEnNow(
+                        "✓ Gruba katılım tamamlandı!",
+                        "✓ Joined group!"
+                    )
+                )
             }
             val hasInbound = (newContacts + admitted + joinedGroups + newEvents) > 0
             val needsCallCheck = activeCall == null && incomingCall != null
@@ -449,54 +604,83 @@ fun ShadowAppRoot(
             val isHwNfc = pendingNfcHardwareVerified
             onConsumeNfcUri()
             if (isHwNfc) {
-                launchCryptoRefresh {
-                    when {
-                        uri.startsWith("shadow://invite/") ->
-                            ShadowCoreBridge.acceptContactInvite(uri, null, qrVerified = true)
-                        uri.startsWith("shadow://group-join/") ->
-                            ShadowCoreBridge.joinGroupViaLink(uri)
-                    }
-                }
+                handleAcceptPairingUri(uri, null, qrVerified = true)
             } else {
+                pendingDeepLinkPreview = null
                 pendingDeepLinkConfirmUri = uri
             }
         }
     }
 
+    // Separate effect keyed on `pendingDeepLinkConfirmUri` so calling `onConsumeNfcUri()` above
+    // NEVER cancels the off-main-thread cryptographic signature preview (`inspectInviteUri`)!
+    LaunchedEffect(pendingDeepLinkConfirmUri) {
+        val uri = pendingDeepLinkConfirmUri
+        if (uri.isNullOrBlank()) {
+            pendingDeepLinkPreview = null
+            return@LaunchedEffect
+        }
+        pendingDeepLinkPreview = withContext(ShadowDispatchers.CryptoIo) {
+            ShadowCoreBridge.inspectInviteUri(uri)
+        }
+    }
+
     pendingDeepLinkConfirmUri?.let { untrustedUri ->
+        val prev = pendingDeepLinkPreview
+        val targetName = prev?.displayName?.ifBlank { null }
+        val isGroupLink = prev?.kind == "group" || untrustedUri.contains("://g/") || untrustedUri.contains("://group-join/")
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { pendingDeepLinkConfirmUri = null },
-            title = { Text(if (selfProfile.languageCode == "tr") "Harici Davet Bağlantısı" else "External Invite Link") },
+            onDismissRequest = {
+                pendingDeepLinkConfirmUri = null
+                pendingDeepLinkPreview = null
+            },
+            title = {
+                Text(
+                    if (isGroupLink) trEnNow("Harici Grup Daveti", "External Group Invite")
+                    else trEnNow("Harici Kişi Daveti", "External Contact Invite")
+                )
+            },
             text = {
                 Text(
-                    if (selfProfile.languageCode == "tr") {
-                        "Doğrulanmamış bir bağlantı açıldı. Güveniyorsanız kabul edin (QR/NFC doğrulanmamış olarak eklenecek):\n${untrustedUri.take(96)}…"
-                    } else {
-                        "An unverified external link was opened. Accept only if you trust the sender (will be marked Unverified until QR/SMP):\n${untrustedUri.take(96)}…"
+                    when {
+                        prev?.isSelf == true -> trEnNow(
+                            "Bu sizin kendi davet bağlantınız; kendinize ekleyemezsiniz.",
+                            "This is your own invite link and cannot be added to yourself."
+                        )
+                        prev?.isExpired == true -> trEnNow(
+                            "Bu davetin süresi dolmuş. Göndericiden yeni davet isteyin.",
+                            "This invite link has expired. Ask the sender for a fresh invite."
+                        )
+                        targetName != null -> trEnNow(
+                            "\"$targetName\" için doğrulanmamış bir harici davet açıldı. Gönderene güveniyorsanız kabul edin (yüz yüze QR/SMP yapana kadar Doğrulanmamış görünür).",
+                            "An external invite for \"$targetName\" was opened. Accept only if you trust the sender (marked Unverified until QR/SMP check)."
+                        )
+                        else -> trEnNow(
+                            "Doğrulanmamış bir bağlantı açıldı. Güveniyorsanız kabul edin:\n${untrustedUri.take(72)}…",
+                            "An unverified external link was opened. Accept only if you trust the sender:\n${untrustedUri.take(72)}…"
+                        )
                     }
                 )
             },
             confirmButton = {
                 androidx.compose.material3.TextButton(
+                    enabled = prev?.isSelf != true && prev?.isExpired != true,
                     onClick = {
                         val u = untrustedUri
                         pendingDeepLinkConfirmUri = null
-                        launchCryptoRefresh {
-                            when {
-                                u.startsWith("shadow://invite/") ->
-                                    ShadowCoreBridge.acceptContactInvite(u, null, qrVerified = false)
-                                u.startsWith("shadow://group-join/") ->
-                                    ShadowCoreBridge.joinGroupViaLink(u)
-                            }
-                        }
+                        pendingDeepLinkPreview = null
+                        handleAcceptPairingUri(u, null, qrVerified = false)
                     }
                 ) {
-                    Text(if (selfProfile.languageCode == "tr") "Kabul Et" else "Accept")
+                    Text(trEnNow("Kabul Et", "Accept"))
                 }
             },
             dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { pendingDeepLinkConfirmUri = null }) {
-                    Text(if (selfProfile.languageCode == "tr") "İptal" else "Cancel")
+                androidx.compose.material3.TextButton(onClick = {
+                    pendingDeepLinkConfirmUri = null
+                    pendingDeepLinkPreview = null
+                }) {
+                    Text(trEnNow("İptal", "Cancel"))
                 }
             },
         )
@@ -886,12 +1070,30 @@ fun ShadowAppRoot(
                     },
                     onStartFriendlyVerification = { q, a ->
                         peerContact?.let {
-                            launchCryptoRefresh { ShadowCoreBridge.startSmp(it.idHex, q, a) }
+                            scope.launch {
+                                val r = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.startSmp(it.idHex, q, a)
+                                }
+                                showUserToast(
+                                    if (r.optString("status") == "ok") trEnNow("✓ ZK-SMP güvenlik sorusu gönderildi!", "✓ ZK-SMP verification question sent!")
+                                    else trEnNow("Doğrulama gönderilemedi: ${r.optString("message")}", "Verification failed: ${r.optString("message")}")
+                                )
+                                launchCryptoRefresh()
+                            }
                         }
                     },
                     onRespondFriendlyVerification = { answer ->
                         peerContact?.let {
-                            launchCryptoRefresh { ShadowCoreBridge.respondSmp(it.idHex, answer) }
+                            scope.launch {
+                                val r = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.respondSmp(it.idHex, answer)
+                                }
+                                showUserToast(
+                                    if (r.optString("status") == "ok") trEnNow("✓ Güvenlik cevabı gönderildi!", "✓ Verification response sent!")
+                                    else trEnNow("Doğrulama cevabı başarısız: ${r.optString("message")}", "Verification reply failed: ${r.optString("message")}")
+                                )
+                                launchCryptoRefresh()
+                            }
                         }
                     },
                     onUpdateGroupInfo = { title, desc ->
@@ -899,12 +1101,11 @@ fun ShadowAppRoot(
                             launchCryptoRefresh { ShadowCoreBridge.updateGroupInfo(it, title, desc) }
                         }
                     },
-                    onCreateGroupJoinLink = {
+                    onCreateGroupJoinBundle = {
                         val gid = currentConv.groupIdHex
                         if (gid == null) null
                         else withContext(ShadowDispatchers.CryptoIo) {
-                            val r = ShadowCoreBridge.createGroupJoinLink(gid, 86_400L, 25)
-                            r.optJSONObject("data")?.optString("uri")?.takeIf { it.isNotBlank() }
+                            ShadowCoreBridge.createGroupJoinLinkBundle(gid, 86_400L, 25)
                         }
                     },
                     onRemoveGroupMember = { leafIdx ->
@@ -1011,7 +1212,7 @@ fun ShadowAppRoot(
                     },
                     onGenerateShareInviteUri = {
                         withContext(ShadowDispatchers.CryptoIo) {
-                            ShadowCoreBridge.createContactInvite().optJSONObject("data")?.optString("uri")
+                            ShadowCoreBridge.createContactInviteBundle(reuseExisting = false)?.uri
                         }
                     },
                     onDraftChanged = { draftText ->
@@ -1085,15 +1286,21 @@ fun ShadowAppRoot(
                     onSendSharedContact = { name, uri ->
                         launchCryptoRefresh { ShadowCoreBridge.sendSharedContact(currentConv.idHex, name, uri) }
                     },
-                    onAcceptInviteFromBubble = { rawUri, isGroup ->
-                        val uri = rawUri.trim().let {
-                            if (it.startsWith("piristu://")) "shadow://" + it.removePrefix("piristu://") else it
-                        }
-                        launchCryptoRefresh {
-                            if (isGroup) ShadowCoreBridge.joinGroupViaLink(uri)
-                            else if (uri.startsWith("shadow://invite/")) {
-                                ShadowCoreBridge.acceptContactInvite(uri, null, false)
-                            }
+                    onAcceptInviteFromBubble = { rawUri, _ ->
+                        if (rawUri.startsWith("shadow://contact/", ignoreCase = true)) {
+                            org.shadow.app.security.ClipboardGuard.copySensitive(
+                                context,
+                                trEnNow("Kişi Doğrulama Parmak İzi", "Contact Verification Fingerprint"),
+                                rawUri,
+                            )
+                            showUserToast(
+                                trEnNow(
+                                    "Kişi doğrulama referansı panoya kopyalandı. Doğrudan eklemek için kişinin kendi Piristu davet bağlantısını kullanın.",
+                                    "Contact verification reference copied. To add directly, ask that person for their own Piristu invite link."
+                                )
+                            )
+                        } else {
+                            handleAcceptPairingUri(rawUri, null, qrVerified = false)
                         }
                     },
                     onReactMessage = { msgId, emoji, remove ->
@@ -1355,22 +1562,12 @@ fun ShadowAppRoot(
 
                             3 -> ContactsScreen(
                                 contacts = contacts,
-                                generatedInviteUri = lastContactInvite,
-                                onCreateInvite = {
-                                    lastContactInvite = null
-                                    scope.launch {
-                                        val r = withContext(ShadowDispatchers.CryptoIo) {
-                                            ShadowCoreBridge.createContactInvite()
-                                        }
-                                        val uri = r.optJSONObject("data")?.optString("uri")
-                                        lastContactInvite = uri
-                                        ShadowHcePairingService.activePairingUri = uri
-                                    }
-                                },
+                                selfDisplayName = selfProfile.displayName,
+                                generatedInviteBundle = lastContactInviteBundle,
+                                pendingCompactInviteCount = pendingCompactInviteCount,
+                                onEnsureInvite = { forceNew -> ensureActiveContactInvite(forceNew) },
                                 onAcceptInvite = { uri, nick, qr ->
-                                    launchCryptoRefresh {
-                                        ShadowCoreBridge.acceptContactInvite(uri, nick.ifBlank { null }, qr)
-                                    }
+                                    handleAcceptPairingUri(uri, nick.ifBlank { null }, qr)
                                 },
                                 onOpenChatWithContact = { contact ->
                                     val dm = conversations.firstOrNull { it.contactIdHex == contact.idHex }
@@ -1405,7 +1602,7 @@ fun ShadowAppRoot(
                             else -> ProfileAndSettingsScreen(
                                 selfProfile = selfProfile,
                                 selfAvatarBytes = selfAvatarBytes,
-                                inviteUri = lastContactInvite,
+                                inviteBundle = lastContactInviteBundle,
                                 starredMessages = starredMessages,
                                 folders = customFolders,
                                 blockedContacts = contacts.filter { it.blocked },
@@ -1443,17 +1640,8 @@ fun ShadowAppRoot(
                                         ShadowCoreBridge.updateSelfProfile(languageCode = lang)
                                     }
                                 },
-                                onCreateInvite = {
-                                    lastContactInvite = null
-                                    scope.launch {
-                                        val r = withContext(ShadowDispatchers.CryptoIo) {
-                                            ShadowCoreBridge.createContactInvite()
-                                        }
-                                        val uri = r.optJSONObject("data")?.optString("uri")
-                                        lastContactInvite = uri
-                                        ShadowHcePairingService.activePairingUri = uri
-                                    }
-                                },
+                                onEnsureInvite = { forceNew -> ensureActiveContactInvite(forceNew) },
+                                onOpenQrScanner = { openScannerDirectlyFromProfile = true },
                                 onOpenSavedMessages = {
                                     val saved = conversations.firstOrNull { it.isSavedMessages }
                                     if (saved != null) {
@@ -1490,14 +1678,46 @@ fun ShadowAppRoot(
                 }
             }
 
+            if (openScannerDirectlyFromProfile) {
+                org.shadow.app.ui.components.QrCodeScannerOverlay(
+                    title = trEnNow("Piristu QR Kodunu Tara", "Scan Piristu QR Code"),
+                    onPasteLinkManually = {
+                        openScannerDirectlyFromProfile = false
+                        selectedTab = 3
+                        openAddContactSheetTrigger = true
+                    },
+                    onQrScanned = { rawScanned ->
+                        openScannerDirectlyFromProfile = false
+                        handleAcceptPairingUri(rawScanned, null, qrVerified = true)
+                    },
+                    onDismiss = { openScannerDirectlyFromProfile = false },
+                )
+            }
+
             if (showCreateGroupDialog) {
                 CreateOrJoinGroupDialog(
-                    lastCreatedJoinUri = null,
+                    lastCreatedJoinBundle = lastCreatedGroupJoinBundle,
                     onCreateGroup = { title, desc ->
-                        launchCryptoRefresh { ShadowCoreBridge.createGroup(title, desc) }
+                        scope.launch {
+                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.createGroup(title, desc)
+                            }
+                            if (resp.optString("status") == "ok") {
+                                val gid = resp.optJSONObject("data")?.optString("group_id", "").orEmpty()
+                                if (gid.isNotBlank()) {
+                                    lastCreatedGroupJoinBundle = withContext(ShadowDispatchers.CryptoIo) {
+                                        ShadowCoreBridge.createGroupJoinLinkBundle(gid, 86_400L, 25)
+                                    }
+                                }
+                                showUserToast(trEnNow("✓ '$title' grubu oluşturuldu!", "✓ Group '$title' created!"))
+                                launchCryptoRefresh()
+                            } else {
+                                showUserToast(trEnNow("Grup oluşturulamadı: ${resp.optString("message")}", "Failed to create group: ${resp.optString("message")}"))
+                            }
+                        }
                     },
                     onJoinGroupViaLink = { uri ->
-                        launchCryptoRefresh { ShadowCoreBridge.joinGroupViaLink(uri) }
+                        handleAcceptPairingUri(uri, null, qrVerified = false)
                     },
                     onDismiss = { showCreateGroupDialog = false },
                 )
