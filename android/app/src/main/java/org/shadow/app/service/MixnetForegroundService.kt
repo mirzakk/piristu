@@ -27,6 +27,7 @@ import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.security.VaultSessionManager
 import java.io.File
+import org.shadow.app.runBestEffort
 
 /**
  * Zero-FCM / Zero-GMS Background Mixnet & Cover-Traffic Service (`VLN-57`, `MIS-03` FIXED!).
@@ -139,7 +140,7 @@ class MixnetForegroundService : Service() {
     }
 
     private fun registerRoamingWatcher() {
-        runCatching {
+        runBestEffort {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
@@ -147,7 +148,7 @@ class MixnetForegroundService : Service() {
                     if (lastNetworkHandle != -1L && lastNetworkHandle != handle) {
                         // Wi-Fi <-> 4G/5G roaming detected: purge all PQ-Noise/Tor/I2P pools immediately!
                         serviceScope.launch {
-                            runCatching { ShadowCoreBridge.notifyNetworkRoaming() }
+                            runBestEffort { ShadowCoreBridge.notifyNetworkRoaming() }
                         }
                     }
                     lastNetworkHandle = handle
@@ -161,7 +162,7 @@ class MixnetForegroundService : Service() {
     private fun unregisterRoamingWatcher() {
         val cb = roamingCallback ?: return
         roamingCallback = null
-        runCatching {
+        runBestEffort {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             cm?.unregisterNetworkCallback(cb)
         }
@@ -257,7 +258,7 @@ class MixnetForegroundService : Service() {
             ) {
                 return
             }
-            runCatching {
+            runBestEffort {
                 ContextCompat.startForegroundService(
                     context,
                     Intent(context, MixnetForegroundService::class.java)
@@ -266,7 +267,7 @@ class MixnetForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            runCatching {
+            runBestEffort {
                 val stopIntent = Intent(context, MixnetForegroundService::class.java)
                 context.stopService(stopIntent)
             }
@@ -274,7 +275,7 @@ class MixnetForegroundService : Service() {
 
         fun promoteForVoiceCall(context: Context) {
             if (!VaultSessionManager.isUnlocked()) return
-            runCatching {
+            runBestEffort {
                 val intent = Intent(context, MixnetForegroundService::class.java).setAction(ACTION_PROMOTE_CALL_MIC)
                 if (VaultSessionManager.isAppInForeground()) {
                     ContextCompat.startForegroundService(context, intent)
@@ -289,7 +290,7 @@ class MixnetForegroundService : Service() {
                 stop(context)
                 return
             }
-            runCatching {
+            runBestEffort {
                 val intent = Intent(context, MixnetForegroundService::class.java).setAction(ACTION_DEMOTE_DATA_SYNC)
                 if (VaultSessionManager.isAppInForeground()) {
                     ContextCompat.startForegroundService(context, intent)

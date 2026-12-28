@@ -93,6 +93,7 @@ import org.shadow.app.ui.components.formatDurationSecs
 import org.shadow.app.ui.components.formatTimeLabel
 import org.shadow.app.ui.components.springPressScale
 import org.shadow.app.ui.theme.LocalShadowColors
+import org.shadow.app.runBestEffort
 
 data class ActiveCallUiState(
     val callIdHex: String,
@@ -552,14 +553,14 @@ fun IncomingCallOverlay(
                 }
             }.getOrNull()?.also { vib ->
                 val pattern = longArrayOf(0L, 500L, 650L)
-                runCatching {
+                runBestEffort {
                     vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
                 }
             }
         } else null
         onDispose {
-            runCatching { ringtone?.stop() }
-            runCatching { vibrator?.cancel() }
+            runBestEffort { ringtone?.stop() }
+            runBestEffort { vibrator?.cancel() }
         }
     }
 

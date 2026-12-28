@@ -123,7 +123,7 @@ impl GlobalZeroServerFabric {
         if !config.local_simulation_only && config.profile == GlobalNetProfile::CustomShadowCluster
         {
             return Err(ShadowError::Transport(
-                "CustomShadowCluster requires configure_live_network_full with explicit shadow-mixnode/shadow-box endpoints (Plane 5 Nym gateway adapter planned for v1.3)".into(),
+                "CustomShadowCluster requires configure_live_network_full with explicit shadow-mixnode/shadow-box endpoints (Plane 5 Nym gateway adapter planned for v1.2.x)".into(),
             ));
         }
         let mut enabled = EnabledPlanes::for_profile(config.profile);

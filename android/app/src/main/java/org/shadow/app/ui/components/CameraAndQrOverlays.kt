@@ -112,6 +112,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import org.shadow.app.runBestEffort
 
 /**
  * Flagship CameraX + Multi-Pass ISO-18004 QR Scanner Overlay (ZERO GMS / ZERO Cloud):
@@ -244,9 +245,9 @@ fun QrCodeScannerOverlay(
     DisposableEffect(Unit) {
         onDispose {
             disposed.set(true)
-            runCatching { cameraRef.getAndSet(null)?.cameraControl?.enableTorch(false) }
-            runCatching { analysisRef.getAndSet(null)?.clearAnalyzer() }
-            runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+            runBestEffort { cameraRef.getAndSet(null)?.cameraControl?.enableTorch(false) }
+            runBestEffort { analysisRef.getAndSet(null)?.clearAnalyzer() }
+            runBestEffort { cameraProviderRef.getAndSet(null)?.unbindAll() }
             analyzerExecutor.shutdown()
         }
     }
@@ -277,7 +278,7 @@ fun QrCodeScannerOverlay(
                             val cam = cameraRef.get()
                             val pv = previewViewRef.get()
                             if (cam != null && pv != null) {
-                                runCatching {
+                                runBestEffort {
                                     val pt = pv.meteringPointFactory.createPoint(offset.x, offset.y)
                                     val action = FocusMeteringAction.Builder(
                                         pt,
@@ -390,7 +391,7 @@ fun QrCodeScannerOverlay(
                                 proxy.close()
                             }
                         }
-                        runCatching {
+                        runBestEffort {
                             provider.unbindAll()
                             val cam = provider.bindToLifecycle(
                                 lifecycleOwner,
@@ -403,7 +404,7 @@ fun QrCodeScannerOverlay(
                             // Single gentle initial center AF lock without periodic hunting!
                             previewView.post {
                                 if (previewView.width > 0 && previewView.height > 0) {
-                                    runCatching {
+                                    runBestEffort {
                                         val pt = previewView.meteringPointFactory.createPoint(
                                             previewView.width / 2f,
                                             previewView.height / 2f,
@@ -535,7 +536,7 @@ fun QrCodeScannerOverlay(
                 IconButton(onClick = {
                     val next = !torchEnabled
                     torchEnabled = next
-                    runCatching { cameraRef.get()?.cameraControl?.enableTorch(next) }
+                    runBestEffort { cameraRef.get()?.cameraControl?.enableTorch(next) }
                 }) {
                     Icon(
                         imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
@@ -589,8 +590,8 @@ fun QrCodeScannerOverlay(
                                 2 -> 2.2f
                                 else -> 1.0f
                             }
-                            runCatching {
-                                val cam = cameraRef.get() ?: return@runCatching
+                            runBestEffort {
+                                val cam = cameraRef.get() ?: return@runBestEffort
                                 val maxZ = cam.cameraInfo.zoomState.value?.maxZoomRatio ?: 2.2f
                                 cam.cameraControl.setZoomRatio(minOf(target, maxZ))
                             }
@@ -620,8 +621,8 @@ fun QrCodeScannerOverlay(
                         onClick = {
                             val next = !screenGlareMode
                             screenGlareMode = next
-                            runCatching {
-                                val cam = cameraRef.get() ?: return@runCatching
+                            runBestEffort {
+                                val cam = cameraRef.get() ?: return@runBestEffort
                                 val range = cam.cameraInfo.exposureState.exposureCompensationRange
                                 val targetEv = if (next) (-2).coerceIn(range.lower, range.upper) else 0
                                 cam.cameraControl.setExposureCompensationIndex(targetEv)
@@ -721,19 +722,19 @@ fun RamCameraRedactionOverlay(
 
     LaunchedEffect(capturedBitmap != null) {
         if (capturedBitmap != null) {
-            runCatching { cameraProviderRef.get()?.unbindAll() }
+            runBestEffort { cameraProviderRef.get()?.unbindAll() }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
             disposed.set(true)
-            runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+            runBestEffort { cameraProviderRef.getAndSet(null)?.unbindAll() }
             captureExecutor.shutdown()
             val old = capturedBitmap
             capturedBitmap = null
             if (old != null) {
-                runCatching { if (!old.isRecycled) old.recycle() }
+                runBestEffort { if (!old.isRecycled) old.recycle() }
             }
         }
     }
@@ -759,7 +760,7 @@ fun RamCameraRedactionOverlay(
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
-                            runCatching {
+                            runBestEffort {
                                 provider.unbindAll()
                                 provider.bindToLifecycle(
                                     lifecycleOwner,
@@ -806,7 +807,7 @@ fun RamCameraRedactionOverlay(
                                                 }
                                                 ContextCompat.getMainExecutor(context).execute {
                                                     if (disposed.get()) {
-                                                        runCatching { if (!finalBmp.isRecycled) finalBmp.recycle() }
+                                                        runBestEffort { if (!finalBmp.isRecycled) finalBmp.recycle() }
                                                     } else {
                                                         capturedBitmap = finalBmp
                                                     }

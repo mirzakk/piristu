@@ -88,6 +88,7 @@ import org.shadow.app.service.IsolatedCdrService
 import org.shadow.app.ui.components.EmptyStateView
 import org.shadow.app.ui.components.ShadowAvatar
 import org.shadow.app.ui.components.formatTimeLabel
+import org.shadow.app.runBestEffort
 
 private val StoryBgPalettes = listOf(
     listOf(Color(0xFF0EA5E9), Color(0xFF1D4ED8)),
@@ -131,7 +132,7 @@ fun StoriesScreen(
         onDispose {
             val bmps = decodedStoryBitmaps.values.toList()
             decodedStoryBitmaps.clear()
-            bmps.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
+            bmps.forEach { runBestEffort { if (!it.isRecycled) it.recycle() } }
         }
     }
 

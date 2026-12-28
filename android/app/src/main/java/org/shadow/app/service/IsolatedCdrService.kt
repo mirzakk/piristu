@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicReference
+import org.shadow.app.runBestEffort
 
 /**
  * REAL OS-Isolated Sandboxed Media CDR Service (`android:isolatedProcess="true"`).
@@ -67,7 +68,7 @@ class IsolatedCdrService : Service() {
                                 outPfd.detachFd().also { outDetached = true }
                             } catch (_: Throwable) {
                                 // Transfer ownership of already-detached input FD to native close-on-error path!
-                                runCatching { nativeSanitizeMediaFd(inFd, -1, filename) }
+                                runBestEffort { nativeSanitizeMediaFd(inFd, -1, filename) }
                                 return@Handler true
                             }
                             runCatching {
@@ -77,13 +78,13 @@ class IsolatedCdrService : Service() {
                             -1L
                         }
                     } finally {
-                        if (!inDetached) runCatching { inPfd?.close() }
-                        if (!outDetached) runCatching { outPfd?.close() }
+                        if (!inDetached) runBestEffort { inPfd?.close() }
+                        if (!outDetached) runBestEffort { outPfd?.close() }
                     }
                     val reply = Message.obtain(null, MSG_SANITIZE_FD_RESULT).apply {
                         data = Bundle().apply { putLong(KEY_RESULT_LEN, outLen) }
                     }
-                    runCatching { msg.replyTo?.send(reply) }
+                    runBestEffort { msg.replyTo?.send(reply) }
                     // Recycle isolated sandbox process after each untrusted media parse!
                     stopSelf()
                 }
@@ -129,8 +130,8 @@ class IsolatedCdrService : Service() {
                 ?: return@withContext null
             val outPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
             if (outPipe == null) {
-                runCatching { inPipe[0].close() }
-                runCatching { inPipe[1].close() }
+                runBestEffort { inPipe[0].close() }
+                runBestEffort { inPipe[1].close() }
                 return@withContext null
             }
 
@@ -159,17 +160,17 @@ class IsolatedCdrService : Service() {
                     }
                     val sent = runCatching { Messenger(service).send(req) }.isSuccess
                     // Close local copies of remote-owned pipe ends immediately after Binder transfer!
-                    runCatching { inPipe[0].close() }
-                    runCatching { outPipe[1].close() }
+                    runBestEffort { inPipe[0].close() }
+                    runBestEffort { outPipe[1].close() }
                     if (!sent) {
-                        runCatching { inPipe[1].close() }
-                        runCatching { outPipe[0].close() }
+                        runBestEffort { inPipe[1].close() }
+                        runBestEffort { outPipe[0].close() }
                         resultLenDeferred.complete(-1L)
                         return
                     }
 
                     writerThreadRef.set(Thread({
-                        runCatching {
+                        runBestEffort {
                             ParcelFileDescriptor.AutoCloseOutputStream(inPipe[1]).use { os ->
                                 os.write(rawBytes)
                                 os.flush()
@@ -219,10 +220,10 @@ class IsolatedCdrService : Service() {
             }.getOrDefault(false)
 
             if (!bound) {
-                runCatching { inPipe[0].close() }
-                runCatching { inPipe[1].close() }
-                runCatching { outPipe[0].close() }
-                runCatching { outPipe[1].close() }
+                runBestEffort { inPipe[0].close() }
+                runBestEffort { inPipe[1].close() }
+                runBestEffort { outPipe[0].close() }
+                runBestEffort { outPipe[1].close() }
                 replyThread.quitSafely()
                 return@withContext null
             }
@@ -230,15 +231,15 @@ class IsolatedCdrService : Service() {
             try {
                 val expectedLen = withTimeoutOrNull(timeoutMs) { resultLenDeferred.await() } ?: -1L
                 if (expectedLen <= 0L) {
-                    runCatching { inPipe[1].close() }
-                    runCatching { outPipe[0].close() }
+                    runBestEffort { inPipe[1].close() }
+                    runBestEffort { outPipe[0].close() }
                     writerThreadRef.get()?.interrupt()
                     readerThreadRef.get()?.interrupt()
                 }
                 val wt = writerThreadRef.get()
                 val rt = readerThreadRef.get()
-                runCatching { wt?.join(if (expectedLen > 0L) 2_000L else 500L) }
-                runCatching { rt?.join(if (expectedLen > 0L) 5_000L else 500L) }
+                runBestEffort { wt?.join(if (expectedLen > 0L) 2_000L else 500L) }
+                runBestEffort { rt?.join(if (expectedLen > 0L) 5_000L else 500L) }
                 val readerDone = rt == null || !rt.isAlive
                 if (expectedLen > 0L && readerDone && cleanOutput.size().toLong() == expectedLen) {
                     cleanOutput.toByteArray()
@@ -246,13 +247,13 @@ class IsolatedCdrService : Service() {
                     null
                 }
             } finally {
-                runCatching { inPipe[0].close() }
-                runCatching { inPipe[1].close() }
-                runCatching { outPipe[0].close() }
-                runCatching { outPipe[1].close() }
+                runBestEffort { inPipe[0].close() }
+                runBestEffort { inPipe[1].close() }
+                runBestEffort { outPipe[0].close() }
+                runBestEffort { outPipe[1].close() }
                 writerThreadRef.get()?.interrupt()
                 readerThreadRef.get()?.interrupt()
-                runCatching { context.unbindService(conn) }
+                runBestEffort { context.unbindService(conn) }
                 replyThread.quitSafely()
             }
         }

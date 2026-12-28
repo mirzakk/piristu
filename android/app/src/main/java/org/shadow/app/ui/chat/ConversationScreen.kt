@@ -150,6 +150,7 @@ import org.shadow.app.ui.components.formatTimeLabel
 import org.shadow.app.ui.components.springPressScale
 import org.shadow.app.ui.security.SecureInAppQwertyKeyboard
 import org.shadow.app.ui.theme.LocalShadowColors
+import org.shadow.app.runBestEffort
 
 private val QuickEmojis = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
 private val ComposerEmojis = listOf("😀", "😂", "❤️", "👍", "🔥", "🎉", "🙏", "😎", "🤔", "👏", "💯", "✨")
@@ -263,7 +264,7 @@ fun ConversationScreen(
     val newestMsgId = messages.lastOrNull()?.idHex
     LaunchedEffect(newestMsgId) {
         if (messages.isNotEmpty() && jumpToMessageIdHex == null) {
-            runCatching { listState.animateScrollToItem(messages.lastIndex) }
+            runBestEffort { listState.animateScrollToItem(messages.lastIndex) }
         }
     }
 
@@ -273,7 +274,7 @@ fun ConversationScreen(
         if (!targetId.isNullOrBlank() && messages.isNotEmpty()) {
             val idx = messages.indexOfFirst { it.idHex == targetId }
             if (idx >= 0) {
-                runCatching { listState.animateScrollToItem(idx) }
+                runBestEffort { listState.animateScrollToItem(idx) }
                 onConsumeJumpToMessage()
             }
         }
@@ -317,7 +318,7 @@ fun ConversationScreen(
             val toRecycle = decodedImages.values.toList()
             decodedImages.clear()
             decodedImageOrder.clear()
-            toRecycle.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
+            toRecycle.forEach { runBestEffort { if (!it.isRecycled) it.recycle() } }
         }
     }
 

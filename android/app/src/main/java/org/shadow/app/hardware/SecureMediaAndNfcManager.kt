@@ -45,6 +45,7 @@ import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.shadow.app.runBestEffort
 
 /**
  * Zero-Disk RAM-Only Camera Redactor, `rowStride`-Aware ISO-18004 QR Encoder/Decoder (`ZXing`),
@@ -393,13 +394,13 @@ object SecureMediaAndNfcManager {
     }
 
     private fun tryDecodeLuminance(source: LuminanceSource): String? {
-        runCatching {
+        runBestEffort {
             val r = qrReader.decode(BinaryBitmap(HybridBinarizer(source)), qrDecodeHints)?.text
             qrReader.reset()
             if (!r.isNullOrBlank()) return r
         }
         qrReader.reset()
-        runCatching {
+        runBestEffort {
             val r = qrReader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), qrDecodeHints)?.text
             qrReader.reset()
             if (!r.isNullOrBlank()) return r
@@ -1026,7 +1027,7 @@ object SecureMediaAndNfcManager {
                 onError(ex.message ?: "CTAP2 NFC hmac-secret derivation failed")
             } finally {
                 for (b in sensitiveBuffers) b.fill(0)
-                runCatching { isoDep.close() }
+                runBestEffort { isoDep.close() }
             }
         }, flags, null)
     }
@@ -1302,7 +1303,7 @@ object SecureMediaAndNfcManager {
             var handled = false
             val isoDep = IsoDep.get(tag)
             if (isoDep != null) {
-                runCatching {
+                runBestEffort {
                     isoDep.connect()
                     isoDep.timeout = 3000
                     val aid = ShadowHcePairingService.SHADOW_AID
@@ -1335,12 +1336,12 @@ object SecureMediaAndNfcManager {
                         }
                     }
                 }
-                runCatching { isoDep.close() }
+                runBestEffort { isoDep.close() }
             }
             if (!handled) {
                 val ndef = Ndef.get(tag)
                 if (ndef != null) {
-                    runCatching {
+                    runBestEffort {
                         val msg = ndef.cachedNdefMessage ?: run {
                             ndef.connect()
                             ndef.ndefMessage
@@ -1355,7 +1356,7 @@ object SecureMediaAndNfcManager {
                             }
                         }
                     }
-                    runCatching { ndef.close() }
+                    runBestEffort { ndef.close() }
                 }
             }
         }, flags, null)

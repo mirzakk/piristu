@@ -33,6 +33,7 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
 import kotlin.math.sqrt
+import org.shadow.app.runBestEffort
 
 /**
  * OS-Level Counter-Surveillance & Anti-Extraction Security Shields (`SHADOW-Ω APEX` Phase 1).
@@ -121,12 +122,12 @@ object DeviceSecurityShield {
     }
 
     fun wipeShieldPrefsOnPanic(context: Context) {
-        runCatching {
+        runBestEffort {
             context.getSharedPreferences(SHIELD_PREFS, Context.MODE_PRIVATE).edit(commit = true) {
                 clear()
             }
         }
-        runCatching { context.deleteSharedPreferences(SHIELD_PREFS) }
+        runBestEffort { context.deleteSharedPreferences(SHIELD_PREFS) }
     }
 
     private fun isEmulatorBuild(): Boolean =
@@ -259,7 +260,7 @@ object DeviceSecurityShield {
 
     fun inspectDeviceThreats(context: Context): DeviceThreatReport {
         val suspiciousA11y = mutableListOf<String>()
-        runCatching {
+        runBestEffort {
             val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
             val enabled = am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
                 ?: emptyList()
@@ -306,7 +307,7 @@ object DeviceSecurityShield {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
         val appCtx = context.applicationContext
         unregisterCellularDowngradeMonitor(appCtx)
-        runCatching {
+        runBestEffort {
             val tm = appCtx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
             val cb = object : TelephonyCallback(), TelephonyCallback.DisplayInfoListener {
                 override fun onDisplayInfoChanged(telephonyDisplayInfo: android.telephony.TelephonyDisplayInfo) {
@@ -329,7 +330,7 @@ object DeviceSecurityShield {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
         val cb = activeTelephonyCallback as? TelephonyCallback ?: return
         activeTelephonyCallback = null
-        runCatching {
+        runBestEffort {
             val tm = context.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
             tm?.unregisterTelephonyCallback(cb)
         }
@@ -407,7 +408,7 @@ object DeviceSecurityShield {
             addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
             addAction("android.hardware.usb.action.USB_STATE")
         }
-        runCatching {
+        runBestEffort {
             ContextCompat.registerReceiver(
                 context,
                 receiver,

@@ -151,7 +151,7 @@ impl VeilidDhtWssPlane {
                 *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
                     PlaneBootstrapState::Degraded {
                         reason: format!(
-                            "Veilid WSS TLS 1.3 bootstrap reachable ({rtt_ms} ms); live wire-RPC DHT dispatch planned for v1.3"
+                            "Veilid WSS TLS 1.3 bootstrap reachable ({rtt_ms} ms); live wire-RPC DHT dispatch planned for v1.2.x"
                         ),
                     };
                 return Ok(());

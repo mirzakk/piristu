@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import androidx.core.content.edit
 import org.json.JSONArray
 import org.shadow.app.ui.trEnNow
+import org.shadow.app.runBestEffort
 
 enum class CamouflageMode(private val trLabel: String, private val enLabel: String, val aliasClass: String) {
     SHADOW("Piristu", "Piristu", "org.shadow.app.alias.ShadowLauncher"),
@@ -139,7 +140,7 @@ object AppCamouflageManager {
         if (!enabledOk) return
 
         CamouflageMode.entries.filter { it != mode }.forEach { entry ->
-            runCatching {
+            runBestEffort {
                 pm.setComponentEnabledSetting(
                     ComponentName(context.packageName, entry.aliasClass),
                     PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
@@ -150,12 +151,12 @@ object AppCamouflageManager {
     }
 
     fun wipeCamouflagePrefsOnPanic(context: Context) {
-        runCatching {
+        runBestEffort {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit(commit = true) {
                 clear()
             }
         }
-        runCatching { context.deleteSharedPreferences(PREFS_NAME) }
+        runBestEffort { context.deleteSharedPreferences(PREFS_NAME) }
     }
 
     /**
@@ -165,7 +166,7 @@ object AppCamouflageManager {
      */
     fun restoreDefaultLauncherAliasOnPanic(context: Context) {
         val pm = context.packageManager
-        runCatching {
+        runBestEffort {
             pm.setComponentEnabledSetting(
                 ComponentName(context.packageName, CamouflageMode.SHADOW.aliasClass),
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
@@ -173,7 +174,7 @@ object AppCamouflageManager {
             )
         }
         CamouflageMode.entries.filter { it != CamouflageMode.SHADOW }.forEach { entry ->
-            runCatching {
+            runBestEffort {
                 pm.setComponentEnabledSetting(
                     ComponentName(context.packageName, entry.aliasClass),
                     PackageManager.COMPONENT_ENABLED_STATE_DISABLED,

@@ -51,7 +51,7 @@ impl NymOrClusterPlane {
             }
         } else if gateway_uri.is_some() {
             PlaneBootstrapState::Degraded {
-                reason: "Optional Nym gateway client adapter planned for v1.3 (use configure_live_network for 5-hop PQ-Sphinx clusters)".into(),
+                reason: "Optional Nym gateway client adapter planned for v1.2.x (use configure_live_network for 5-hop PQ-Sphinx clusters)".into(),
             }
         } else {
             PlaneBootstrapState::Disabled

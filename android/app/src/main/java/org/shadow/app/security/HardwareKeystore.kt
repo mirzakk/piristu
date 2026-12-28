@@ -21,6 +21,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import org.shadow.app.runBestEffort
 
 enum class HardwareSecurityLevel {
     STRONGBOX_HSM,
@@ -72,10 +73,10 @@ object HardwareKeystore {
             .setKeySize(256)
             .setRandomizedEncryptionRequired(true)
         if (strongBox) {
-            runCatching { builder.setIsStrongBoxBacked(true) }
+            runBestEffort { builder.setIsStrongBoxBacked(true) }
         }
         if (requireUnlockedDevice) {
-            runCatching { builder.setUnlockedDeviceRequired(true) }
+            runBestEffort { builder.setUnlockedDeviceRequired(true) }
         }
         if (requireUserAuth) {
             builder.setUserAuthenticationRequired(true)
@@ -96,7 +97,7 @@ object HardwareKeystore {
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         if (requireStrongBox) {
-            runCatching {
+            runBestEffort {
                 generator.init(
                     buildKeySpec(
                         alias = DEVICE_BINDING_ALIAS,
@@ -107,7 +108,7 @@ object HardwareKeystore {
                 )
                 return generator.generateKey()
             }
-            runCatching {
+            runBestEffort {
                 generator.init(
                     buildKeySpec(
                         alias = DEVICE_BINDING_ALIAS,
@@ -215,7 +216,7 @@ object HardwareKeystore {
                 cipher.init(Cipher.ENCRYPT_MODE, key)
                 cipher
             } catch (_: KeyPermanentlyInvalidatedException) {
-                runCatching { ks.deleteEntry(BIOMETRIC_GATE_ALIAS) }
+                runBestEffort { ks.deleteEntry(BIOMETRIC_GATE_ALIAS) }
                 val fresh = generateBiometricGateKeyLocked()
                 Cipher.getInstance("AES/GCM/NoPadding").apply {
                     init(Cipher.ENCRYPT_MODE, fresh)
@@ -260,7 +261,7 @@ object HardwareKeystore {
 
             var attestationVerified = false
             var verifiedBootLocked = false
-            runCatching {
+            runBestEffort {
                 val challenge = ByteArray(16).also { SecureRandom().nextBytes(it) }
                 val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
                 val specBuilder = KeyGenParameterSpec.Builder(
@@ -270,7 +271,7 @@ object HardwareKeystore {
                     .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
                     .setDigests(KeyProperties.DIGEST_SHA256)
                     .setAttestationChallenge(challenge)
-                runCatching { specBuilder.setIsStrongBoxBacked(true) }
+                runBestEffort { specBuilder.setIsStrongBoxBacked(true) }
                 runCatching {
                     kpg.initialize(specBuilder.build())
                     kpg.generateKeyPair()
@@ -302,7 +303,7 @@ object HardwareKeystore {
                         }
                     }
                 } finally {
-                    runCatching { ks.deleteEntry(ATTESTATION_PROBE_ALIAS) }
+                    runBestEffort { ks.deleteEntry(ATTESTATION_PROBE_ALIAS) }
                 }
             }
 
@@ -457,7 +458,7 @@ object HardwareKeystore {
             if (vaultFile.exists()) {
                 throw SecurityException("Hardware Keystore binding invalidated", ex)
             }
-            runCatching {
+            runBestEffort {
                 KeyStore.getInstance(ANDROID_KEYSTORE).apply {
                     load(null)
                     deleteEntry(DEVICE_BINDING_ALIAS)
@@ -484,7 +485,7 @@ object HardwareKeystore {
                 if (vaultFile.exists()) {
                     throw SecurityException("Hardware Keystore binding tampered or invalidated", ex)
                 }
-                runCatching {
+                runBestEffort {
                     KeyStore.getInstance(ANDROID_KEYSTORE).apply {
                         load(null)
                         deleteEntry(DEVICE_BINDING_ALIAS)
@@ -515,7 +516,7 @@ object HardwareKeystore {
      */
     fun destroyHardwareKeyAndPepper(context: Context) = synchronized(keyLock) {
         cachedStatus = null
-        runCatching {
+        runBestEffort {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             for (alias in listOf(DEVICE_BINDING_ALIAS, BIOMETRIC_GATE_ALIAS, ATTESTATION_PROBE_ALIAS)) {
                 if (ks.containsAlias(alias)) {
@@ -525,7 +526,7 @@ object HardwareKeystore {
         }
         val pepperFile = File(context.filesDir, WRAPPED_PEPPER_FILE)
         if (pepperFile.exists()) {
-            runCatching {
+            runBestEffort {
                 val len = pepperFile.length().coerceIn(64L, 65_536L).toInt()
                 val rnd = ByteArray(len)
                 try {

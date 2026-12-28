@@ -16,6 +16,7 @@ import java.io.RandomAccessFile
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import org.shadow.app.runBestEffort
 
 /**
  * Dedicated off-main-thread single-lane dispatcher for ALL Rust JNI / Argon2id / Vault I/O calls.
@@ -226,7 +227,7 @@ object VaultSessionManager {
         if (!file.exists() || !file.isFile) return
         val rnd = ByteArray(65_536)
         try {
-            runCatching {
+            runBestEffort {
                 var rem = file.length().coerceAtLeast(64L)
                 val sr = SecureRandom()
                 RandomAccessFile(file, "rws").use { raf ->
@@ -243,7 +244,7 @@ object VaultSessionManager {
         } finally {
             rnd.fill(0)
         }
-        runCatching { file.delete() }
+        runBestEffort { file.delete() }
     }
 
     private fun executePanicWipeSync(context: Context, wasUnlocked: Boolean) {
@@ -258,22 +259,22 @@ object VaultSessionManager {
         HardwareKeystore.destroyHardwareKeyAndPepper(context)
         AppCamouflageManager.wipeCamouflagePrefsOnPanic(context)
         DeviceSecurityShield.wipeShieldPrefsOnPanic(context)
-        runCatching { context.deleteSharedPreferences(AppCamouflageManager.PREFS_NAME) }
-        runCatching { context.deleteSharedPreferences("shadow_shield_prefs") }
-        runCatching { context.deleteSharedPreferences("shadow_camouflage_prefs") }
+        runBestEffort { context.deleteSharedPreferences(AppCamouflageManager.PREFS_NAME) }
+        runBestEffort { context.deleteSharedPreferences("shadow_shield_prefs") }
+        runBestEffort { context.deleteSharedPreferences("shadow_camouflage_prefs") }
         // Forensic sweep of ALL remaining shared_prefs XML files in app data directory!
-        runCatching {
+        runBestEffort {
             val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
             prefsDir.listFiles()?.forEach { xml ->
                 if (xml.isFile && xml.name.endsWith(".xml")) {
                     val prefName = xml.name.removeSuffix(".xml")
-                    runCatching { context.deleteSharedPreferences(prefName) }
+                    runBestEffort { context.deleteSharedPreferences(prefName) }
                     if (xml.exists()) shredAndDeleteFile(xml)
                 }
             }
         }
         // Forensic cleanup of ALL residual files in filesDir & cacheDir (including Air-Gap exports & spool!)
-        runCatching {
+        runBestEffort {
             shredAndDeleteFile(File(vaultDirFile, "blob_cache_0.bin"))
             shredAndDeleteFile(File(vaultDirFile, "spool.enc"))
             shredAndDeleteFile(File(context.filesDir, "spool.enc"))

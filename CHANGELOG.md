@@ -4,6 +4,15 @@ All notable changes to **Piristu** (`SHADOW-Ω`) will be documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-28
+
+### Fixed & Hardened (Zero Kotlin 2.5 Compiler Warnings & Coroutine Cancellation Safety)
+- **Zero-Warning Android Kotlin 2.5.0 Build (`BestEffort.kt` + 16 Android source files):**
+  - Replaced all 125 discarded-`Result` `runCatching` cleanup/teardown calls across `MainActivity`, `AudioCbrEngine`, `SecureMediaAndNfcManager`, `DeviceSecurityShield`, `HardwareKeystore`, `VaultSessionManager`, `AppCamouflageManager`, `ClipboardGuard`, `IsolatedCdrService`, `MixnetForegroundService`, and Compose UI overlays with `runBestEffort { ... }`, eliminating every Kotlin 2.5 return-value warning while ensuring `CancellationException` is never swallowed in coroutine scopes.
+  - Removed the redundant non-null assertion (`!!`) in `AudioCbrEngine` now guaranteed by Kotlin 2.5 smart casts.
+- **Patch-Incremental Versioning Alignment (`README.md`, `architecture_overview.{svg,png}`, `shadow-public-net`):**
+  - Standardized upcoming milestone labels to `v1.2.x` patch releases (`v1.2.2`, `v1.2.3`, ...).
+
 ## [1.2.1] - 2026-12-28
 
 ### Added & Fixed (8-Stage Physical QR, Warm Tor Cache, PQ-MLS Welcome-First Join & Full Hardening)

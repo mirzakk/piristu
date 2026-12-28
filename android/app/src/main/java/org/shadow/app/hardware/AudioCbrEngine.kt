@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.security.ShadowDispatchers
 import java.util.concurrent.atomic.AtomicBoolean
+import org.shadow.app.runBestEffort
 
 class VoiceCaptureHandle(
     private val onFinish: () -> Unit,
@@ -78,7 +79,7 @@ object AudioCbrEngine {
                 p
             }
             if (prev != null && prev !== req) {
-                runCatching { am.abandonAudioFocusRequest(prev) }
+                runBestEffort { am.abandonAudioFocusRequest(prev) }
             }
             am.requestAudioFocus(req)
             req
@@ -86,7 +87,7 @@ object AudioCbrEngine {
     }
 
     fun abandonVoiceFocus(context: Context, token: AudioFocusRequest? = null) {
-        runCatching {
+        runBestEffort {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             val toAbandon = synchronized(focusLock) {
                 when {
@@ -107,7 +108,7 @@ object AudioCbrEngine {
     }
 
     fun setSpeakerphone(context: Context, enabled: Boolean) {
-        runCatching {
+        runBestEffort {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             am.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -133,7 +134,7 @@ object AudioCbrEngine {
         abandonVoiceFocus(context, token)
         val hasNewerFocus = synchronized(focusLock) { activeFocusRequest != null }
         if (token != null && hasNewerFocus) return
-        runCatching {
+        runBestEffort {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 am.clearCommunicationDevice()
@@ -171,7 +172,7 @@ object AudioCbrEngine {
             }.getOrNull()
 
             if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-                runCatching { recorder?.release() }
+                runBestEffort { recorder?.release() }
                 withContext(Dispatchers.Main + NonCancellable) { onComplete(ShortArray(0)) }
                 return@launch
             }
@@ -195,8 +196,8 @@ object AudioCbrEngine {
                     }
                 }
             } finally {
-                runCatching { recorder.stop() }
-                runCatching { recorder.release() }
+                runBestEffort { recorder.stop() }
+                runBestEffort { recorder.release() }
                 if (cancelled.get()) {
                     chunks.forEach { it.fill(0) }
                     chunks.clear()
@@ -249,7 +250,7 @@ object AudioCbrEngine {
 
             val recInitialized = recorder != null && recorder.state == AudioRecord.STATE_INITIALIZED
             if (!recInitialized) {
-                runCatching { recorder?.release() }
+                runBestEffort { recorder?.release() }
                 // Still emit CBR comfort/silence frames over mixnet even on headless/mic-less devices!
                 while (isActive) {
                     withContext(ShadowDispatchers.CryptoIo) {
@@ -260,7 +261,7 @@ object AudioCbrEngine {
                 return@launch
             }
 
-            val rec = recorder!!
+            val rec = recorder
             val aec = if (AcousticEchoCanceler.isAvailable()) {
                 runCatching {
                     AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
@@ -286,9 +287,9 @@ object AudioCbrEngine {
                     frame.fill(0)
                 }
             } finally {
-                runCatching { aec?.release() }
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
+                runBestEffort { aec?.release() }
+                runBestEffort { rec.stop() }
+                runBestEffort { rec.release() }
                 frame.fill(0)
             }
         }
@@ -317,8 +318,8 @@ object AudioCbrEngine {
                     }
                 }
             } finally {
-                runCatching { track.stop() }
-                runCatching { track.release() }
+                runBestEffort { track.stop() }
+                runBestEffort { track.release() }
             }
         }
     }
@@ -362,8 +363,8 @@ object AudioCbrEngine {
                     }
                 }
             } finally {
-                runCatching { track.stop() }
-                runCatching { track.release() }
+                runBestEffort { track.stop() }
+                runBestEffort { track.release() }
             }
         }
     }
@@ -396,7 +397,7 @@ object AudioCbrEngine {
             if (context != null) {
                 focusToken = requestVoiceFocus(context, isCall = false)
                 setSpeakerphone(context, enabled = true)
-                runCatching {
+                runBestEffort {
                     val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
                     val prox = sm?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
                     if (sm != null && prox != null) {
@@ -431,14 +432,14 @@ object AudioCbrEngine {
 
             if (track == null || workingCopy.isEmpty()) {
                 workingCopy.fill(0)
-                proxListener?.let { l -> runCatching { sensorMgr?.unregisterListener(l) } }
+                proxListener?.let { l -> runBestEffort { sensorMgr?.unregisterListener(l) } }
                 context?.let { resetAudioRouting(it, focusToken) }
                 withContext(Dispatchers.Main + NonCancellable) { onCompleted() }
                 return@launch
             }
             try {
                 var lastAppliedSpeed = (speedProvider?.invoke() ?: speedMultiplier).coerceIn(0.75f, 2.0f)
-                runCatching {
+                runBestEffort {
                     track.playbackParams = PlaybackParams().setSpeed(lastAppliedSpeed).setPitch(1.0f)
                 }
                 track.play()
@@ -448,7 +449,7 @@ object AudioCbrEngine {
                     val desiredSpeed = (speedProvider?.invoke() ?: speedMultiplier).coerceIn(0.75f, 2.0f)
                     if (kotlin.math.abs(desiredSpeed - lastAppliedSpeed) > 0.01f) {
                         lastAppliedSpeed = desiredSpeed
-                        runCatching {
+                        runBestEffort {
                             track.playbackParams = PlaybackParams().setSpeed(lastAppliedSpeed).setPitch(1.0f)
                         }
                     }
@@ -460,9 +461,9 @@ object AudioCbrEngine {
                 }
             } finally {
                 workingCopy.fill(0)
-                runCatching { track.stop() }
-                runCatching { track.release() }
-                proxListener?.let { l -> runCatching { sensorMgr?.unregisterListener(l) } }
+                runBestEffort { track.stop() }
+                runBestEffort { track.release() }
+                proxListener?.let { l -> runBestEffort { sensorMgr?.unregisterListener(l) } }
                 context?.let { resetAudioRouting(it, focusToken) }
                 withContext(Dispatchers.Main + NonCancellable) { onCompleted() }
             }

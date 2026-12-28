@@ -333,7 +333,7 @@ impl I2pHiddenPlane {
             }
         } else {
             PlaneBootstrapState::Degraded {
-                reason: "I2P .su3 Tor-proxied reseed verified; live emissary-core Router tunnel share dispatch planned for v1.3".into(),
+                reason: "I2P .su3 Tor-proxied reseed verified; live emissary-core Router tunnel share dispatch planned for v1.2.x".into(),
             }
         };
     }

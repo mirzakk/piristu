@@ -63,10 +63,10 @@ class MainActivity : ComponentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { window.setHideOverlayWindows(true) }
+            runBestEffort { window.setHideOverlayWindows(true) }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { setRecentsScreenshotEnabled(false) }
+            runBestEffort { setRecentsScreenshotEnabled(false) }
         }
         // HARDENING 2: Reject obscured/tapjacked overlay touch events + ContentCapture/Autofill exclusion!
         DeviceSecurityShield.applyAntiTapjacking(window.decorView.rootView)
@@ -112,12 +112,12 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             (screenCaptureCallback as? Activity.ScreenCaptureCallback)?.let { cb ->
-                runCatching { registerScreenCaptureCallback(mainExecutor, cb) }
+                runBestEffort { registerScreenCaptureCallback(mainExecutor, cb) }
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             screenRecordingConsumer?.let { consumer ->
-                runCatching {
+                runBestEffort {
                     val initialState = windowManager.addScreenRecordingCallback(mainExecutor, consumer)
                     consumer.accept(initialState)
                 }
@@ -126,9 +126,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncNfcMode(hceBroadcast: Boolean) {
-        runCatching {
-            val adapter = nfcAdapter ?: return@runCatching
-            if (!adapter.isEnabled) return@runCatching
+        runBestEffort {
+            val adapter = nfcAdapter ?: return@runBestEffort
+            if (!adapter.isEnabled) return@runBestEffort
             if (hceBroadcast) {
                 // Disable polling-only ReaderMode so Android enables HCE card emulation (listen mode)
                 adapter.disableReaderMode(this)
@@ -173,7 +173,7 @@ class MainActivity : ComponentActivity() {
         if (!VaultSessionManager.isSystemPickerActive()) {
             VaultSessionManager.setPrivacyCurtain(true)
         }
-        runCatching {
+        runBestEffort {
             nfcAdapter?.disableReaderMode(this)
         }
         super.onPause()
@@ -207,12 +207,12 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             (screenCaptureCallback as? Activity.ScreenCaptureCallback)?.let { cb ->
-                runCatching { unregisterScreenCaptureCallback(cb) }
+                runBestEffort { unregisterScreenCaptureCallback(cb) }
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             screenRecordingConsumer?.let { consumer ->
-                runCatching { windowManager.removeScreenRecordingCallback(consumer) }
+                runBestEffort { windowManager.removeScreenRecordingCallback(consumer) }
             }
         }
         if (isChangingConfigurations ||

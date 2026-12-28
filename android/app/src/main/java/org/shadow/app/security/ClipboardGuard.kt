@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import org.shadow.app.runBestEffort
 
 /**
  * Prevents clipboard spying: marks copied text sensitive (hiding OS clipboard overlay),
@@ -54,6 +55,6 @@ object ClipboardGuard {
     }
 
     private fun clearClipboardInternal(clipboard: ClipboardManager) {
-        runCatching { clipboard.clearPrimaryClip() }
+        runBestEffort { clipboard.clearPrimaryClip() }
     }
 }

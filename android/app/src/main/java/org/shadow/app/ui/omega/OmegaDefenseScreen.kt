@@ -61,6 +61,7 @@ import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.security.ClipboardGuard
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.ui.components.QrCodeScannerOverlay
+import org.shadow.app.runBestEffort
 
 @Composable
 fun OmegaDefenseScreen(
@@ -125,7 +126,7 @@ fun OmegaDefenseScreen(
         val act = context as? Activity
         val prevBrightness = act?.window?.attributes?.screenBrightness ?: -1f
         if (fountainFrames.isNotEmpty() && act != null && prevBrightness < 0.74f) {
-            runCatching {
+            runBestEffort {
                 val lp = act.window.attributes
                 lp.screenBrightness = 0.74f
                 act.window.attributes = lp
@@ -133,7 +134,7 @@ fun OmegaDefenseScreen(
         }
         onDispose {
             if (act != null) {
-                runCatching {
+                runBestEffort {
                     val lp = act.window.attributes
                     lp.screenBrightness = prevBrightness
                     act.window.attributes = lp

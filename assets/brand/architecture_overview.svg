@@ -127,7 +127,7 @@
     <polygon points="27,32 45,35 31,42" fill="#2563EB"/>
 
     <text x="70" y="29" class="sans title">PIRISTU  <tspan fill="#38BDF8" font-weight="400">·</tspan>  <tspan class="mono" font-size="22" fill="#7DD3FC">SHADOW-Ω</tspan>  ARCHITECTURE</text>
-    <text x="70" y="52" class="sans subtitle">Post-Quantum, Multi-Network &amp; Forensically Deniable Stack  ·  21 Rust Crates &amp; Daemons  ·  Zero-GMS Android Client (v1.2.1)</text>
+    <text x="70" y="52" class="sans subtitle">Post-Quantum, Multi-Network &amp; Forensically Deniable Stack  ·  21 Rust Crates &amp; Daemons  ·  Zero-GMS Android Client (v1.2.2)</text>
 
     <!-- Legend Pills -->
     <g transform="translate(990, 14)">
@@ -274,7 +274,7 @@
       <text x="14" y="69" class="sans bullet-sm">• Tor-proxied <tspan class="mono" font-size="10.5" fill="#FCD34D">.su3</tspan> reseed fetch</text>
       <text x="14" y="89" class="sans bullet-sm">• Validated Elligator2 router config</text>
       <text x="14" y="109" class="sans bullet-sm">• Reports Degraded in live WAN</text>
-      <text x="14" y="129" class="sans bullet-muted">v1.3: Live router tunnel dispatch</text>
+      <text x="14" y="129" class="sans bullet-muted">v1.2.x: Live router tunnel dispatch</text>
     </g>
 
     <!-- Plane 3: Veilid (SCAFFOLD) -->
@@ -288,7 +288,7 @@
       <text x="14" y="69" class="sans bullet-sm">• Live TLS 1.3 WSS bootstrap probe</text>
       <text x="14" y="89" class="sans bullet-sm">• Dual-PRF Triple-AEAD records</text>
       <text x="14" y="109" class="sans bullet-sm">• Reports Degraded in live WAN</text>
-      <text x="14" y="129" class="sans bullet-muted">v1.3: Private-route wire RPC</text>
+      <text x="14" y="129" class="sans bullet-muted">v1.2.x: Private-route wire RPC</text>
     </g>
 
     <!-- Plane 4: BEP-44 DHT (LIVE OPT-IN) -->

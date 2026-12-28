@@ -81,6 +81,7 @@ import org.shadow.app.ui.theme.LocalShadowColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.shadow.app.runBestEffort
 
 private val AvatarGradients = listOf(
     listOf(Color(0xFF0EA5E9), Color(0xFF2563EB)),
@@ -252,7 +253,7 @@ fun QrProfileCardDialog(
         val act = context as? Activity
         val prevBrightness = act?.window?.attributes?.screenBrightness ?: -1f
         if (act != null && prevBrightness < 0.74f) {
-            runCatching {
+            runBestEffort {
                 val lp = act.window.attributes
                 lp.screenBrightness = 0.74f
                 act.window.attributes = lp
@@ -260,7 +261,7 @@ fun QrProfileCardDialog(
         }
         onDispose {
             if (act != null) {
-                runCatching {
+                runBestEffort {
                     val lp = act.window.attributes
                     lp.screenBrightness = prevBrightness
                     act.window.attributes = lp
