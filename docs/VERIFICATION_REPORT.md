@@ -62,7 +62,7 @@ In addition to CI gates, the following end-to-end tests are executed locally on 
    - Verified `adb shell` extraction of `/data/data/org.piristu.app` post-lock and post-wipe yields zero plaintext chat strings, contacts, media files, or key material.
 3. **Android Window & Process Hardening:**
    - Verified `FLAG_SECURE` blocks OS `screencap` (returns 0 bytes on release/default builds), `IsolatedCdrService` executes media scrubbing in `android:isolatedProcess="true"`, and default-locked Zero-Export blocks plaintext `/Downloads` writes.
-4. **Live 3-Hop Tor + Nostr NIP-42 Pairing & Physical-World Zero-Flicker PQ-QR E2E (`v1.2.0`):**
+4. **Live 3-Hop Tor + Nostr NIP-42 Pairing & Physical-World Zero-Flicker PQ-QR E2E (`v1.2.1`):**
    - Verified across 2 live AOSP Android QEMU emulators over real 3-hop `arti-client` Tor + Nostr `kind: 30078` + ephemeral NIP-42 `AUTH`:
      - **Zero-flicker pixel-hash proof:** 5 timed captures over 5 seconds of Contact QR & Group QR dialogs yield identical SHA-256 pixel digests (zero unintended rotation or flickering).
      - **Physical-world QR degradation simulation:** Real on-device QR captures degraded with compound 3D perspective tilt (`18° yaw + 8° pitch + 11° roll`), specular screen glare hotspots on dim screens, defocus blur, OLED RGB moiré striping, close-up large modules, high-ISO sensor noise, and zero-margin tight screenshot crops are pushed to Emulator 2 and decoded cleanly by the 8-stage `SecureMediaAndNfcManager` scanner.

@@ -127,7 +127,7 @@
     <polygon points="27,32 45,35 31,42" fill="#2563EB"/>
 
     <text x="70" y="29" class="sans title">PIRISTU  <tspan fill="#38BDF8" font-weight="400">·</tspan>  <tspan class="mono" font-size="22" fill="#7DD3FC">SHADOW-Ω</tspan>  ARCHITECTURE</text>
-    <text x="70" y="52" class="sans subtitle">Post-Quantum, Multi-Network &amp; Forensically Deniable Stack  ·  21 Rust Crates &amp; Daemons  ·  Zero-GMS Android Client (v1.2.0)</text>
+    <text x="70" y="52" class="sans subtitle">Post-Quantum, Multi-Network &amp; Forensically Deniable Stack  ·  21 Rust Crates &amp; Daemons  ·  Zero-GMS Android Client (v1.2.1)</text>
 
     <!-- Legend Pills -->
     <g transform="translate(990, 14)">

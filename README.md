@@ -84,7 +84,7 @@ Captured from the live Android client (`org.piristu.app`) in English dark mode u
 
 Piristu strictly separates **production live-wired transports** from **early-stage plane scaffolds** — live WAN mode never fakes `Ready` status on unimplemented planes, and reports honest runtime telemetry via `real_mixnet_hops` and `active_planes`:
 
-| Transport / Plane | Implementation Status | What Runs Live on the Wire Today (`v1.2.0`) | Planned Next Milestone (`v1.3`) |
+| Transport / Plane | Implementation Status | What Runs Live on the Wire Today (`v1.2.1`) | Planned Next Milestone (`v1.3`) |
 |---|---|---|---|
 | **5-Hop PQ-Sphinx Mixnet** (`LiveNetworkMixnetFabric` + `servers/shadow-{mixnode,box,delegate}`) | **Production Live Wired** | Constant-size (`13,248 B`) 5-hop PQ-Sphinx TCP/UDP routing, Poisson delays, persistent replay cache, PQ-Noise pooled framing, challenge-bound PoW, compact `1,312 B` OMR + `<96 KiB` `N=2048` RLWE PIR, 24/7 DP-jittered cover | Multi-operator public directory bootstrapping |
 | **Plane 1 — Embedded Tor + Nostr** (`shadow-public-net::tor_plane`, `arti-client`) | **Production Live Wired (Default)** | Live 3-hop `arti-client` Tor bootstrap, isolated Tor TCP stream tunneling (`open_tor_stream`), and parallel Tor-routed Nostr `kind: 30078` `EVENT` publish + `REQ` polling with zero-identity ephemeral NIP-42 `AUTH` across 5 verified relays *(E2E verified across 2 live Android emulators)*. Non-Direct pluggable-transport / bridge requests fail closed until native PT dialers ship | Pluggable-transport dialers (Snowflake / obfs4 / WebTunnel / Arti bridge lines) & persistent WS pooling |

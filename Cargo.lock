@@ -4512,7 +4512,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-airgap"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4526,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-aont"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-box"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "postcard",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-cdr"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4573,7 +4573,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4606,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-crypto"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4635,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-dcnet"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4650,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-delegate"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4668,7 +4668,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-directory"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4682,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-ffi"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "base64 0.23.1",
  "jni",
@@ -4709,7 +4709,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-mailbox"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4724,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-media"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4739,7 +4739,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-memlock"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "libc",
  "zeroize",
@@ -4747,7 +4747,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-mixnode"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "postcard",
@@ -4765,7 +4765,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-omr"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4779,7 +4779,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-public-net"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arti-client",
  "base64 0.23.1",
@@ -4807,7 +4807,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-stego"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -4822,7 +4822,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-transport"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4850,7 +4850,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-tuf"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "postcard",
@@ -4862,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-types"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
@@ -4873,7 +4873,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-vault"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "argon2",
  "blake3",

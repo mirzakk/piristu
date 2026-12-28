@@ -4,7 +4,7 @@
 #
 # Usage:
 #   .\scripts\sign-apk.ps1
-#   .\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.0-android-release-unsigned.apk -OutApk .\piristu-v1.2.0-android-release-signed.apk
+#   .\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.1-android-release-unsigned.apk -OutApk .\piristu-v1.2.1-android-release-signed.apk
 
 param(
     [string]$InputApk = "",

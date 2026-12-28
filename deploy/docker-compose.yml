@@ -15,7 +15,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-mixnode
-    image: piristu-mixnode:1.2.0
+    image: piristu-mixnode:1.2.1
     container_name: piristu-mixnode
     restart: unless-stopped
     user: "65532:65532"
@@ -58,7 +58,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-box
-    image: piristu-box:1.2.0
+    image: piristu-box:1.2.1
     container_name: piristu-box
     restart: unless-stopped
     user: "65532:65532"
@@ -100,7 +100,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-delegate
-    image: piristu-delegate:1.2.0
+    image: piristu-delegate:1.2.1
     container_name: piristu-delegate
     restart: unless-stopped
     user: "65532:65532"
