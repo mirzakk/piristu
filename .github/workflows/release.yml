@@ -47,11 +47,18 @@ jobs:
           cd android
           ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:assembleDebug --no-daemon
 
-      - name: Build Linux x86_64 Server Daemons
+      - name: Build Reproducible Linux x86_64 Server Daemons
         shell: bash
         run: |
           set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+          RUSTUP_HOME_DIR="${RUSTUP_HOME:-${HOME}/.rustup}"
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/shadow-src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo-home --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup-home -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,relro,-z,now"
           cargo build --release --locked --bin shadow-mixnode --bin shadow-box --bin shadow-delegate
+          strip --strip-unneeded target/release/shadow-mixnode target/release/shadow-box target/release/shadow-delegate
+          objcopy --remove-section=.comment target/release/shadow-mixnode
+          objcopy --remove-section=.comment target/release/shadow-box
+          objcopy --remove-section=.comment target/release/shadow-delegate
 
       - name: Package Release Assets, Optional Signed Release APK & SHA256SUMS
         shell: bash
@@ -87,7 +94,7 @@ jobs:
             export STORE_PASS="${SHADOW_KEYSTORE_PASS}"
             export KEY_PASS="${SHADOW_KEY_PASS:-${SHADOW_KEYSTORE_PASS}}"
 
-            "${ZIPALIGN}" -p -f 4 "${UNSIGNED_APK}" "${ALIGNED_TMP}"
+            "${ZIPALIGN}" -P 16 -f 4 "${UNSIGNED_APK}" "${ALIGNED_TMP}"
             "${APKSIGNER}" sign \
               --ks "${KS_FILE}" \
               --ks-key-alias "${ALIAS}" \
@@ -105,7 +112,9 @@ jobs:
           fi
           echo "SIGNED_PUBLISHED=${SIGNED_PUBLISHED}" >> "${GITHUB_ENV}"
 
-          tar -czf "dist/piristu-${TAG}-daemons-linux-x86_64.tar.gz" -C target/release shadow-mixnode shadow-box shadow-delegate
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -cf - -C target/release shadow-mixnode shadow-box shadow-delegate \
+            | gzip -n > "dist/piristu-${TAG}-daemons-linux-x86_64.tar.gz"
           (cd dist && sha256sum * > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 

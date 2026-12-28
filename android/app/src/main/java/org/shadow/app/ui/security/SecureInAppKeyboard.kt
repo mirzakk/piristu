@@ -176,7 +176,8 @@ fun SecureInAppQwertyKeyboard(
                     "zxcvbnm.,?!"
                 )
             }
-            if (upper) base.map { it.uppercase() } else base
+            val locale = if (turkishLayout) java.util.Locale.forLanguageTag("tr") else java.util.Locale.US
+            if (upper) base.map { it.uppercase(locale) } else base
         }
     }
 

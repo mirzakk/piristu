@@ -120,7 +120,21 @@ impl core::fmt::Debug for GlobalZeroServerFabric {
 impl GlobalZeroServerFabric {
     /// Construct a new `GlobalZeroServerFabric` wired strictly to the planes enabled by `config.profile`!
     pub fn new(config: PublicNetConfig) -> Result<Arc<Self>, ShadowError> {
-        let enabled = EnabledPlanes::for_profile(config.profile);
+        if !config.local_simulation_only && config.profile == GlobalNetProfile::CustomShadowCluster
+        {
+            return Err(ShadowError::Transport(
+                "CustomShadowCluster requires configure_live_network_full with explicit shadow-mixnode/shadow-box endpoints (Plane 5 Nym gateway adapter planned for v1.3)".into(),
+            ));
+        }
+        let mut enabled = EnabledPlanes::for_profile(config.profile);
+        // PRIVACY GUARD (CRITICAL-3): In live WAN mode, `MaxParanoiaMultiPlane` MUST NOT expose
+        // the device's raw public IP via UDP BitTorrent Mainline DHT! Users who explicitly want
+        // Tor + BEP-44 DHT can select `BalancedDualPlane` or `HybridGlobalPlusCluster`.
+        if !config.local_simulation_only
+            && config.profile == GlobalNetProfile::MaxParanoiaMultiPlane
+        {
+            enabled.bep44 = false;
+        }
         let roaming = Arc::new(RoamingController::new());
         let stagger = if config.local_simulation_only {
             StaggerSchedule::immediate_for_test()
@@ -163,6 +177,9 @@ impl GlobalZeroServerFabric {
             config.local_simulation_only,
             None,
         ));
+        if let Some(ref rt) = runtime {
+            bep44_plane.set_runtime_handle(rt.handle().clone());
+        }
         let nym_plane = Arc::new(NymOrClusterPlane::new(
             config.nym_gateway_uri.clone(),
             config.local_simulation_only,
@@ -601,10 +618,15 @@ impl MixnetFabric for GlobalZeroServerFabric {
     }
 
     fn active_planes(&self) -> usize {
-        self.router
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_transport_plane_count()
+        if self.config.local_simulation_only {
+            return self
+                .router
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_transport_plane_count();
+        }
+        // Honest live telemetry: count ONLY genuinely live-wired WAN planes (Plane 1 Tor + Plane 4 BEP-44)!
+        usize::from(self.enabled.tor) + usize::from(self.enabled.bep44)
     }
 
     fn configured_endpoints(&self) -> Vec<String> {

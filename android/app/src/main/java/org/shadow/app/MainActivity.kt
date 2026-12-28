@@ -14,6 +14,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import org.shadow.app.hardware.AudioCbrEngine
 import org.shadow.app.hardware.SecureMediaAndNfcManager
+import org.shadow.app.security.AppCamouflageManager
+import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.DeviceSecurityShield
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.ShadowAppRoot
@@ -80,6 +83,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val curtainActive by VaultSessionManager.privacyCurtainActive.collectAsState()
+            val isUnlocked by VaultSessionManager.unlockedState.collectAsState()
+            val hceBroadcast by VaultSessionManager.hceBroadcastMode.collectAsState()
+            // Fix Android NFC HCE vs ReaderMode hardware deadlock:
+            // When user activates NFC HCE Broadcast (Sender mode), disable polling-only ReaderMode
+            // so Android enables HCE Listen Mode for ShadowHcePairingService!
+            LaunchedEffect(hceBroadcast) {
+                syncNfcMode(hceBroadcast)
+            }
             Box(Modifier.fillMaxSize()) {
                 ShadowAppRoot(
                     pendingNfcUri = pendingNfcUri.value,
@@ -89,7 +100,7 @@ class MainActivity : ComponentActivity() {
                         pendingNfcHardwareVerified.value = false
                     }
                 )
-                if (curtainActive && VaultSessionManager.isUnlocked()) {
+                if (curtainActive && isUnlocked) {
                     // Instant blank privacy curtain on app-switcher / focus loss!
                     Box(Modifier.fillMaxSize().background(Color.Black))
                 }
@@ -114,16 +125,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        VaultSessionManager.setAppInForeground(true)
-        VaultSessionManager.setPrivacyCurtain(false)
-        VaultSessionManager.markSystemPickerFinished()
+    private fun syncNfcMode(hceBroadcast: Boolean) {
         runCatching {
             val adapter = nfcAdapter ?: return@runCatching
-            if (adapter.isEnabled) {
-                // Single unified ReaderMode handles both ISO-DEP (HCE) and NDEF tags (piristu/shadow URIs)
-                // without conflicting with ForegroundDispatch.
+            if (!adapter.isEnabled) return@runCatching
+            if (hceBroadcast) {
+                // Disable polling-only ReaderMode so Android enables HCE card emulation (listen mode)
+                adapter.disableReaderMode(this)
+            } else {
+                // Unified ReaderMode handles both ISO-DEP (HCE) and NDEF tags
                 SecureMediaAndNfcManager.enableHceReaderMode(this, adapter) { uri ->
                     runOnUiThread {
                         pendingNfcUri.value = uri
@@ -132,6 +142,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        VaultSessionManager.setAppInForeground(true)
+        VaultSessionManager.setPrivacyCurtain(false)
+        VaultSessionManager.markSystemPickerFinished()
+        syncNfcMode(VaultSessionManager.hceBroadcastMode.value)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -205,7 +223,8 @@ class MainActivity : ComponentActivity() {
         }
         AudioCbrEngine.stopLiveMixnetCbrLoop()
         AudioCbrEngine.stopGroupPttPlayoutLoop()
-        VaultSessionManager.lockAndZeroizeImmediately(this)
+        val armSpooler = AppCamouflageManager.currentMode(this) == CamouflageMode.SHADOW
+        VaultSessionManager.lockAndZeroizeImmediately(this, armBackgroundSpooler = armSpooler)
     }
 
     override fun onDestroy() {

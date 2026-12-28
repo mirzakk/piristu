@@ -118,7 +118,7 @@ fun ChatInfoScreen(
     onStartFriendlyVerification: (question: String, answer: String) -> Unit,
     onRespondFriendlyVerification: (answer: String) -> Unit = {},
     onUpdateGroupInfo: (title: String, description: String) -> Unit = { _, _ -> },
-    onCreateGroupJoinBundle: suspend () -> UiInviteBundle?,
+    onCreateGroupJoinBundle: suspend (reuseExisting: Boolean) -> UiInviteBundle?,
     onRemoveGroupMember: (leafIndex: Int) -> Unit,
     onToggleGroupAdmin: (leafIndex: Int, makeAdmin: Boolean) -> Unit,
     onLeaveGroup: () -> Unit = {},
@@ -140,22 +140,23 @@ fun ChatInfoScreen(
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
 
-    DisposableEffect(Unit) {
-        onDispose {
-            val old = previewMediaBitmap
-            previewMediaBitmap = null
-            if (old != null) {
-                runCatching { if (!old.isRecycled) old.recycle() }
+    fun openGroupInviteQr(reuseExisting: Boolean) {
+        scope.launch {
+            val bundle = onCreateGroupJoinBundle(reuseExisting)
+            if (bundle != null) {
+                groupInviteBundle = bundle
+            } else {
+                android.widget.Toast.makeText(
+                    context,
+                    trEnNow("Grup daveti oluşturulamadı (yalnızca yöneticiler davet üretebilir).", "Could not create group invite (admins/owners only)."),
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
             }
         }
     }
 
     LaunchedEffect(previewMediaItem) {
-        val old = previewMediaBitmap
         previewMediaBitmap = null
-        if (old != null) {
-            runCatching { if (!old.isRecycled) old.recycle() }
-        }
         val item = previewMediaItem
         if (item != null && item.kind == "image") {
             previewMediaBitmap = withContext(ShadowDispatchers.CryptoIo) {
@@ -266,7 +267,7 @@ fun ChatInfoScreen(
                         InfoQuickAction(
                             icon = Icons.Rounded.QrCode,
                             label = trEnNow("Davet QR", "Invite QR"),
-                            onClick = { scope.launch { groupInviteBundle = onCreateGroupJoinBundle() } },
+                            onClick = { openGroupInviteQr(reuseExisting = true) },
                         )
                     }
                 }
@@ -336,7 +337,12 @@ fun ChatInfoScreen(
                         Text(trEnNow("Kaybolan Mesajlar", "Disappearing Messages"), fontWeight = FontWeight.SemiBold)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(null to trEnNow("Kapalı", "Off"), 86_400L to "24s", 604_800L to "7g", 7_776_000L to "90g").forEach { (secs, label) ->
+                        listOf(
+                            null to trEnNow("Kapalı", "Off"),
+                            86_400L to trEnNow("24s", "24h"),
+                            604_800L to trEnNow("7g", "7d"),
+                            7_776_000L to trEnNow("90g", "90d"),
+                        ).forEach { (secs, label) ->
                             FilterChip(
                                 selected = conversation.disappearingSecs == secs,
                                 onClick = { onSetDisappearingSecs(secs) },
@@ -447,7 +453,7 @@ fun ChatInfoScreen(
                             Text(trEnNow("Grup Üyeleri (${groupMeta.members.size})", "Group Members (${groupMeta.members.size})"), fontWeight = FontWeight.Bold)
                             Row {
                                 TextButton(onClick = { showEditGroupDialog = true }) { Text(trEnNow("Düzenle", "Edit")) }
-                                TextButton(onClick = { scope.launch { groupInviteBundle = onCreateGroupJoinBundle() } }) {
+                                TextButton(onClick = { openGroupInviteQr(reuseExisting = true) }) {
                                     Text(trEnNow("Davet QR", "Invite QR"))
                                 }
                             }
@@ -737,6 +743,7 @@ fun ChatInfoScreen(
             payloadUri = bundle.uri,
             offlineCardUri = bundle.offlineUri,
             ownerName = conversation.title,
+            onRegenerate = { openGroupInviteQr(reuseExisting = false) },
             onDismiss = { groupInviteBundle = null },
         )
     }

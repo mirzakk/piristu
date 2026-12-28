@@ -25,13 +25,6 @@
     <uses-permission android:name="android.permission.DETECT_SCREEN_RECORDING" />
     <!-- In-person zero-MITM NFC key & mutual OTP pairing -->
     <uses-permission android:name="android.permission.NFC" />
-    <!-- Emergency blackout DTN mesh (BLE / Wi-Fi Direct, neverForLocation enforced) -->
-    <uses-permission
-        android:name="android.permission.BLUETOOTH_SCAN"
-        android:usesPermissionFlags="neverForLocation"
-        tools:targetApi="s" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.nfc" android:required="false" />

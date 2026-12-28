@@ -33,6 +33,9 @@ updates:
       - dependency-name: "*"
         update-types:
           - "version-update:semver-major"
+      # core-ktx >= 1.17.0 requires compileSdk 37 & AGP 9.1+ (project pins compileSdk 36 / AGP 8.13.x)
+      - dependency-name: "androidx.core:core-ktx"
+        versions: [">= 1.17.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

@@ -189,6 +189,8 @@ pub enum FfiCommand {
         release_b64: String,
         bt_proof_b64: String,
         binary_b64: String,
+        #[serde(default)]
+        consistency_proof_b64: Option<String>,
     },
     SetDisplayName {
         name: String,
@@ -412,6 +414,8 @@ pub enum FfiCommand {
         group_id_hex: String,
         ttl_secs: u64,
         max_uses: u32,
+        #[serde(default)]
+        reuse_existing: bool,
     },
     RevokeGroupJoinLink {
         group_id_hex: String,
@@ -951,14 +955,14 @@ impl ShadowFfiController {
             if let Some(f2) = fido2_hmac_secret {
                 creds = creds.with_fido2(f2);
             }
-            let mut svc = ShadowMessengerService::open_on_disk(
+            let mut svc = ShadowMessengerService::open_on_disk_with_destructor(
                 &PathBuf::from(vault_dir),
                 cfg,
                 pcfg,
                 &creds,
                 self.current_fabric()?,
+                self.clone_hw_destructor(),
             )?;
-            self.attach_hw_hook_if_present(&mut svc);
 
             // Sync active fabric handle if persisted live network auto-reconnected (`VLN-25`)!
             if svc.fabric.is_live_network() {
@@ -1296,14 +1300,14 @@ impl ShadowFfiController {
                 if let Some(ref f2) = fido2 {
                     creds = creds.with_fido2(f2);
                 }
-                let mut svc = ShadowMessengerService::open_on_disk(
+                let mut svc = ShadowMessengerService::open_on_disk_with_destructor(
                     &PathBuf::from(&vault_dir),
                     cfg,
                     pcfg,
                     &creds,
                     self.current_fabric()?,
+                    self.clone_hw_destructor(),
                 )?;
-                self.attach_hw_hook_if_present(&mut svc);
                 if svc.fabric.is_live_network() {
                     let mut fg = self
                         .fabric
@@ -1412,6 +1416,7 @@ impl ShadowFfiController {
                     "lock_attempts": t.lock_attempts,
                     "lock_failures": t.lock_failures,
                     "guard_paged_secrets": t.guard_paged_secrets,
+                    "per_secret_mlock_active": t.currently_locked_pages > 0 || t.guard_paged_secrets > 0,
                     "mlockall_locked": t.currently_locked_pages > 0 || t.guard_paged_secrets > 0,
                     "dumpable_disabled": t.process_hardened,
                     "locked_bytes": locked_bytes,
@@ -1588,6 +1593,7 @@ impl ShadowFfiController {
                 release_b64,
                 bt_proof_b64,
                 binary_b64,
+                consistency_proof_b64,
             } => {
                 let v_raw = B64
                     .decode(verifier_b64)
@@ -1607,7 +1613,25 @@ impl ShadowFfiController {
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?;
                 let bt_proof: BinaryTransparencyProof = postcard::from_bytes(&p_raw)
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?;
-                let ver = svc.verify_tuf_release(verifier, &release, &bt_proof, &bin)?;
+                let cons_proof = match consistency_proof_b64 {
+                    Some(c_b64) if !c_b64.is_empty() => {
+                        let c_raw = B64
+                            .decode(c_b64)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                        let cp: shadow_tuf::BinaryTransparencyConsistencyProof =
+                            postcard::from_bytes(&c_raw)
+                                .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                        Some(cp)
+                    }
+                    _ => None,
+                };
+                let ver = svc.verify_tuf_release_with_consistency(
+                    verifier,
+                    &release,
+                    &bt_proof,
+                    cons_proof.as_ref(),
+                    &bin,
+                )?;
                 Ok(serde_json::json!({ "verified_version": ver }))
             }
             FfiCommand::SetDisplayName { name } => {
@@ -2071,9 +2095,15 @@ impl ShadowFfiController {
                 group_id_hex,
                 ttl_secs,
                 max_uses,
+                reuse_existing,
             } => {
                 let gid = GroupId(decode_32_hex(&group_id_hex)?);
-                let bundle = svc.create_group_join_link_detailed(gid, ttl_secs, max_uses)?;
+                let bundle = svc.get_or_create_group_join_link_detailed(
+                    gid,
+                    ttl_secs,
+                    max_uses,
+                    reuse_existing,
+                )?;
                 Ok(serde_json::json!({
                     "uri": bundle.uri,
                     "offline_uri": bundle.offline_uri,

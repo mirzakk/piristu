@@ -165,10 +165,14 @@ class PairingAndQrExhaustiveTest {
 
     @Test
     fun uriExtractorHandlesTurkishEnglishProseLineWrapsUnicodeAndClassifiesEveryKind() {
-        // Trailing chat words after spaces MUST NEVER corrupt the base64url payload!
+        // Trailing chat words after spaces MUST NEVER corrupt the base64url payload,
+        // and Turkish capital 'İ' (U+0130, which expands to 2 UTF-16 chars under lowercase())
+        // MUST NEVER shift substring extraction indices!
         val proseCases = listOf(
             "$sampleCompactContactUri merhaba",
             "$sampleCompactContactUri arkadaslar ekleyin",
+            "İşte İSTANBUL İletişim davet linkim: $sampleCompactContactUri merhaba",
+            "İİİ $sampleCompactContactUri!",
             "Selam Piristu linkim:\n  $sampleCompactContactUri!\nMerhaba dostum!",
             "Add me: ($sampleCompactContactUri) thanks!",
             sampleCompactContactUri.replace("piristu://i/", "PIRISTU://I/") + " please",
@@ -208,14 +212,19 @@ class PairingAndQrExhaustiveTest {
             SecureMediaAndNfcManager.classifyPairingUri(wrappedCard)
         )
 
-        // Air-Gap QR & Multipart classifications
+        // Air-Gap QR & Multipart classifications (including inner `shadow://` colon preservation!)
         assertEquals(
             SecureMediaAndNfcManager.PairingUriKind.AIRGAP_DROPLET,
             SecureMediaAndNfcManager.classifyPairingUri("shadow-qr://v1/abcdef01/1/8/AAECAw==")
         )
+        val multipartWithInnerScheme = "shadow-qr-part://1/4/shadow://invite/AbCdEfGhIj123456"
+        assertEquals(
+            multipartWithInnerScheme,
+            SecureMediaAndNfcManager.extractPairingUri("Frame: $multipartWithInnerScheme trailing")
+        )
         assertEquals(
             SecureMediaAndNfcManager.PairingUriKind.MULTIPART_FRAME,
-            SecureMediaAndNfcManager.classifyPairingUri("shadow-qr-part://1/4/AbCdEf")
+            SecureMediaAndNfcManager.classifyPairingUri(multipartWithInnerScheme)
         )
 
         // Invalid strings MUST return null / UNKNOWN
@@ -226,6 +235,131 @@ class PairingAndQrExhaustiveTest {
                 SecureMediaAndNfcManager.classifyPairingUri(bad)
             )
         }
+    }
+
+    @Test
+    fun physicalRealWorldCameraDegradationsDecodeReliably() {
+        val w = 1280
+        val h = 720
+        val matrix = SecureMediaAndNfcManager.renderOpticalCodeMatrix(sampleCompactContactUri, 0)
+
+        // 1. Close-up large-module QR filling the viewfinder (modulePx = 10 -> 2x downsample path!)
+        val closeUp = renderMatrixToYPlane(matrix, w, h, modulePx = 10)
+        assertEquals(
+            "close-up large-module QR failed",
+            sampleCompactContactUri,
+            SecureMediaAndNfcManager.decodeQrFromLumaBytes(closeUp, w, h)
+        )
+
+        // 2. Specular ceiling-lamp glare hotspot (255 highlight patch) on a dim [90..135] phone screen!
+        // Naive min/max stretch fails here because max=255; p5..p95 percentile stretch MUST succeed!
+        val glareFrame = renderMatrixToYPlane(
+            matrix, w, h, modulePx = 6, darkLuma = 90, lightLuma = 135, bgLuma = 110
+        )
+        for (y in 120 until 170) {
+            for (x in 380 until 430) {
+                glareFrame[y * w + x] = 255.toByte()
+            }
+        }
+        assertEquals(
+            "specular glare + dim screen failed",
+            sampleCompactContactUri,
+            SecureMediaAndNfcManager.decodeQrFromLumaBytes(glareFrame, w, h)
+        )
+
+        // 3. OLED/LCD RGB subpixel moiré interference stripes across the entire frame!
+        val moireFrame = renderMatrixToYPlane(matrix, w, h, modulePx = 6, darkLuma = 30, lightLuma = 215, bgLuma = 120)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val base = moireFrame[y * w + x].toInt() and 0xFF
+                val ripple = if ((x + y) % 2 == 0) 24 else -24
+                moireFrame[y * w + x] = (base + ripple).coerceIn(0, 255).toByte()
+            }
+        }
+        assertEquals(
+            "OLED moiré interference failed",
+            sampleCompactContactUri,
+            SecureMediaAndNfcManager.decodeQrFromLumaBytes(moireFrame, w, h)
+        )
+
+        // 4. Out-of-focus Gaussian/box camera lens blur (radius 2 -> 5x5 kernel)!
+        val sharpFrame = renderMatrixToYPlane(matrix, w, h, modulePx = 7, darkLuma = 20, lightLuma = 235, bgLuma = 128)
+        val blurredFrame = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var sum = 0
+                var cnt = 0
+                for (dy in -2..2) {
+                    val ny = (y + dy).coerceIn(0, h - 1)
+                    for (dx in -2..2) {
+                        val nx = (x + dx).coerceIn(0, w - 1)
+                        sum += sharpFrame[ny * w + nx].toInt() and 0xFF
+                        cnt++
+                    }
+                }
+                blurredFrame[y * w + x] = (sum / cnt).toByte()
+            }
+        }
+        assertEquals(
+            "defocused blurred lens failed",
+            sampleCompactContactUri,
+            SecureMediaAndNfcManager.decodeQrFromLumaBytes(blurredFrame, w, h)
+        )
+
+        // 5. Realistic physical 3D handheld camera tilt (f=1100px 28mm lens, 20° yaw + 8° pitch + 12° roll, bilinear sampling)!
+        val baseFrame = renderMatrixToYPlane(matrix, w, h, modulePx = 6, darkLuma = 15, lightLuma = 240, bgLuma = 140)
+        val tiltedFrame = ByteArray(w * h) { 140.toByte() }
+        val cx = w / 2.0
+        val cy = h / 2.0
+        val cosR = kotlin.math.cos(Math.toRadians(12.0))
+        val sinR = kotlin.math.sin(Math.toRadians(12.0))
+        val cosYaw = kotlin.math.cos(Math.toRadians(20.0))
+        val sinYaw = kotlin.math.sin(Math.toRadians(20.0))
+        val sinPitch = kotlin.math.sin(Math.toRadians(8.0))
+        val focalPx = 1100.0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val rx = (x - cx) * cosR - (y - cy) * sinR
+                val ry = (x - cx) * sinR + (y - cy) * cosR
+                val denom = 1.0 + (rx * sinYaw + ry * sinPitch) / focalPx
+                if (denom <= 0.3) continue
+                val fx = cx + (rx / cosYaw) / denom
+                val fy = cy + ry / denom
+                val ix = fx.toInt()
+                val iy = fy.toInt()
+                if (ix in 0 until (w - 1) && iy in 0 until (h - 1)) {
+                    val tx = fx - ix
+                    val ty = fy - iy
+                    val p00 = baseFrame[iy * w + ix].toInt() and 0xFF
+                    val p10 = baseFrame[iy * w + ix + 1].toInt() and 0xFF
+                    val p01 = baseFrame[(iy + 1) * w + ix].toInt() and 0xFF
+                    val p11 = baseFrame[(iy + 1) * w + ix + 1].toInt() and 0xFF
+                    val top = p00 * (1.0 - tx) + p10 * tx
+                    val bot = p01 * (1.0 - tx) + p11 * tx
+                    tiltedFrame[y * w + x] = (top * (1.0 - ty) + bot * ty).toInt().coerceIn(0, 255).toByte()
+                }
+            }
+        }
+        assertEquals(
+            "3D perspective keystone tilt (20° yaw + 8° pitch + 12° roll) failed",
+            sampleCompactContactUri,
+            SecureMediaAndNfcManager.decodeQrFromLumaBytes(tiltedFrame, w, h)
+        )
+
+        // 6. Low-light high-ISO camera sensor noise (deterministic pseudo-random +/- 26 luma)!
+        val noisyFrame = renderMatrixToYPlane(matrix, w, h, modulePx = 6, darkLuma = 45, lightLuma = 190, bgLuma = 110)
+        var rng = 0x5EED1234L
+        for (i in noisyFrame.indices) {
+            rng = (rng * 1103515245L + 12345L) and 0x7FFFFFFFL
+            val noise = ((rng % 53L) - 26L).toInt()
+            val v = (noisyFrame[i].toInt() and 0xFF) + noise
+            noisyFrame[i] = v.coerceIn(0, 255).toByte()
+        }
+        assertEquals(
+            "low-light high-ISO sensor noise failed",
+            sampleCompactContactUri,
+            SecureMediaAndNfcManager.decodeQrFromLumaBytes(noisyFrame, w, h)
+        )
     }
 
     @Test

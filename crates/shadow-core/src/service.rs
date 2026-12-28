@@ -461,7 +461,24 @@ impl ShadowMessengerService {
         creds: &VaultCredentials<'_>,
         fabric: Arc<dyn MixnetFabric>,
     ) -> Result<Self, ShadowError> {
-        let vault = ForensicVaultSession::open_directory(vault_dir, pool_config, creds)?;
+        Self::open_on_disk_with_destructor(vault_dir, config, pool_config, creds, fabric, None)
+    }
+
+    /// Open an existing vault attaching `hw_destructor` BEFORE `pool.authenticate(creds)` (`HIGH-2`).
+    pub fn open_on_disk_with_destructor(
+        vault_dir: &Path,
+        config: MaxParanoiaConfig,
+        pool_config: PoolConfig,
+        creds: &VaultCredentials<'_>,
+        fabric: Arc<dyn MixnetFabric>,
+        hw_destructor: Option<HardwareKeyDestructor>,
+    ) -> Result<Self, ShadowError> {
+        let vault = ForensicVaultSession::open_directory_with_destructor(
+            vault_dir,
+            pool_config,
+            creds,
+            hw_destructor,
+        )?;
         Self::from_vault(config, vault, fabric)
     }
 
@@ -723,6 +740,11 @@ impl ShadowMessengerService {
         self.public_net_ref = Some(global_fab);
         self.live_fabric_ref = None;
 
+        // HIGH-7 FIX: Clear self-hosted endpoints when explicitly switching to Zero-Server Global mode
+        // so unlocking/restarting NEVER silently reverts back to an old self-hosted cluster!
+        self.vault.store.settings.box_endpoints.clear();
+        self.vault.store.settings.mixnode_endpoints.clear();
+        self.vault.store.settings.delegate_endpoint = None;
         self.vault.store.settings.global_net_profile = profile_str.trim().to_string();
         self.vault.store.settings.global_pluggable_transport = pt_mode_str.trim().to_string();
         self.vault.store.settings.global_nym_gateway_uri = nym_gateway_uri;
@@ -894,8 +916,10 @@ impl ShadowMessengerService {
         self.vault.store.settings.live_enable_dpi_wrapper = enable_dpi_wrapper;
         self.vault.store.settings.live_enable_background_cover = enable_background_cover;
         self.vault.store.settings.live_enable_pir_omr = enable_pir_omr;
+        self.vault.store.settings.global_zero_server_enabled = false;
         self.fabric = Arc::clone(&live) as Arc<dyn MixnetFabric>;
         self.live_fabric_ref = Some(live);
+        self.public_net_ref = None;
         self.vault.commit()?;
         Ok(summary)
     }
@@ -1123,6 +1147,7 @@ impl ShadowMessengerService {
             call_vibration_enabled: s.call_vibration_enabled,
             auto_lock_timeout_secs: s.auto_lock_timeout_secs,
             language_code: s.language_code.clone(),
+            usb_wipe_when_locked: s.usb_wipe_when_locked,
             deadman_inactivity_ttl_secs: s.deadman_inactivity_ttl_secs,
             voice_codec_mode: s.voice_codec_mode.clone(),
             use_secure_keyboard_default: s.use_secure_keyboard_default,
@@ -1685,7 +1710,7 @@ impl ShadowMessengerService {
                 .entry(conv_id)
                 .or_default(),
         );
-        let cleared = msgs.len();
+        let mut cleared = msgs.len();
         for msg in msgs {
             self.vault.search_index.remove_message(conv_id, msg.id);
             let effective = match &msg.body {
@@ -1698,6 +1723,16 @@ impl ShadowMessengerService {
                     let _ = self.vault.shred_encrypted_blob(manifest.attachment_id);
                 }
                 _ => {}
+            }
+        }
+        // HIGH-9 FIX: Also zeroize & drop Burn-After-Read RAM-only messages and media blobs!
+        if let Some(mut ram_msgs) = self.ephemeral_ram_messages.remove(&conv_id) {
+            cleared += ram_msgs.len();
+            for mut m in ram_msgs.drain(..) {
+                if let Some(att) = extract_attachment_id_from_body(&m.body) {
+                    self.ephemeral_ram_blobs.remove(&att);
+                }
+                zeroize_chat_message_ram(&mut m);
             }
         }
         if let Some(conv) = self.vault.store.conversations.get_mut(&conv_id) {
@@ -1766,20 +1801,17 @@ impl ShadowMessengerService {
             let member_count = mls.members().count();
             let old_mbox = mls.current_mailbox_epoch_id();
             let old_epoch_secret = mls.current_epoch_secret_key();
-            if let Ok(actor_id) = self.get_group_identity(&group_id)
-                && let Ok(commit) =
-                    mls.update_metadata(&actor_id, new_title.clone(), new_desc.clone())
-            {
-                // LIVE-BUG-26 FIX: Skip pointless network broadcast when caller is the sole group member!
-                if member_count > 1 {
-                    let _ = self.broadcast_group_commit(old_mbox, &old_epoch_secret, &commit);
-                }
-                self.sync_group_metadata_from_mls(&mls);
-                self.vault
-                    .store
-                    .group_mls_states
-                    .insert(group_id, mls.snapshot());
+            // HIGH-6 FIX: Enforce cryptographic admin/owner role check BEFORE mutating local state!
+            let actor_id = self.get_group_identity(&group_id)?;
+            let commit = mls.update_metadata(&actor_id, new_title.clone(), new_desc.clone())?;
+            if member_count > 1 {
+                let _ = self.broadcast_group_commit(old_mbox, &old_epoch_secret, &commit);
             }
+            self.sync_group_metadata_from_mls(&mls);
+            self.vault
+                .store
+                .group_mls_states
+                .insert(group_id, mls.snapshot());
         }
 
         let updated = {
@@ -2047,9 +2079,11 @@ impl ShadowMessengerService {
                             .and_then(|u| CompactContactInvitePointer::from_uri(u).ok())
                             .is_some_and(|ptr| {
                                 let trimmed = current_name.trim();
-                                ptr.display_name_hint == trimmed
-                                    || (trimmed.len() > 32
-                                        && trimmed.starts_with(&ptr.display_name_hint))
+                                let mut trunc_end = trimmed.len().min(32);
+                                while trunc_end > 0 && !trimmed.is_char_boundary(trunc_end) {
+                                    trunc_end -= 1;
+                                }
+                                ptr.display_name_hint == trimmed[..trunc_end]
                             })
                 });
             if let Some(idx) = candidate_idx {
@@ -3454,6 +3488,12 @@ impl ShadowMessengerService {
             && (!self.fabric.is_live_network() || self.fabric.real_mixnet_hops() > 0);
 
         if let Some(meta) = self.vault.store.groups.get_mut(&group_id) {
+            // CRITICAL-4 FIX: Prune expired/revoked links and cap strictly at <= 128 (`deserialize_vec_max`)!
+            meta.join_links
+                .retain(|l| !l.revoked && l.expires_at_unix > now && l.current_uses < l.max_uses);
+            while meta.join_links.len() >= 128 {
+                meta.join_links.remove(0);
+            }
             meta.join_links.push(GroupJoinLinkRecord {
                 token_id,
                 join_uri: compact_uri.clone(),
@@ -3462,6 +3502,14 @@ impl ShadowMessengerService {
                 current_uses: 0,
                 revoked: false,
             });
+        }
+        self.vault
+            .store
+            .runtime
+            .pending_group_join_links
+            .retain(|p| !p.revoked && p.expires_at_unix > now && p.used_count < p.max_uses);
+        while self.vault.store.runtime.pending_group_join_links.len() >= 128 {
+            self.vault.store.runtime.pending_group_join_links.remove(0);
         }
         self.vault
             .store
@@ -3490,6 +3538,53 @@ impl ShadowMessengerService {
             group_title: title,
             expires_at_unix,
         })
+    }
+
+    /// Return the latest valid unexpired compact group join link when `reuse_existing == true`
+    /// (instant static Group QR across opens without flooding relays or hitting the 128-link cap!),
+    /// or mint a fresh link when `reuse_existing == false` or none exists.
+    pub fn get_or_create_group_join_link_detailed(
+        &mut self,
+        group_id: GroupId,
+        ttl_secs: u64,
+        max_uses: u32,
+        reuse_existing: bool,
+    ) -> Result<GroupJoinLinkBundle, ShadowError> {
+        if reuse_existing {
+            let now = now_unix();
+            let title = self
+                .vault
+                .store
+                .groups
+                .get(&group_id)
+                .ok_or_else(|| ShadowError::NotFound("group".into()))?
+                .title
+                .clone();
+            let candidate_idx = self
+                .vault
+                .store
+                .runtime
+                .pending_group_join_links
+                .iter()
+                .rposition(|p| {
+                    p.group_id == group_id
+                        && !p.revoked
+                        && p.expires_at_unix > now.saturating_add(300)
+                        && p.used_count < p.max_uses
+                        && p.compact_uri.is_some()
+                        && p.offline_full_uri.is_some()
+                });
+            if let Some(idx) = candidate_idx {
+                let p = &self.vault.store.runtime.pending_group_join_links[idx];
+                return Ok(GroupJoinLinkBundle {
+                    uri: p.compact_uri.clone().unwrap_or_default(),
+                    offline_uri: p.offline_full_uri.clone().unwrap_or_default(),
+                    group_title: title,
+                    expires_at_unix: p.expires_at_unix,
+                });
+            }
+        }
+        self.create_group_join_link_detailed(group_id, ttl_secs, max_uses)
     }
 
     /// Create a SIGNED revocable compact group join link (`piristu://g/...`, ~280 chars).
@@ -3819,13 +3914,12 @@ impl ShadowMessengerService {
                     .ok_or_else(|| ShadowError::NotFound("group mls state".into()))?
                     .clone();
                 let mut mls = PqMlsGroupState::from_snapshot(snap);
+                let pre_add_member_count = mls.members().count();
                 let old_group_mbox = mls.current_mailbox_epoch_id();
                 let old_epoch_secret = mls.current_epoch_secret_key();
                 let actor_id = self.get_group_identity(&group_id)?;
                 let (commit, welcome) =
                     mls.add_member(&actor_id, inner.joiner_key_package, GroupRole::Member)?;
-
-                self.broadcast_group_commit(old_group_mbox, &old_epoch_secret, &commit)?;
 
                 let w_bytes = postcard::to_allocvec(&welcome)
                     .map_err(|e| ShadowError::Serialization(e.to_string()))?;
@@ -3842,10 +3936,15 @@ impl ShadowMessengerService {
                     EnvelopeKind::GroupMlsWelcome,
                     &surb_wrapped,
                 )?;
+                // Emit joiner Welcome FIRST so the joiner isn't queued behind existing-member commits,
+                // and skip broadcasting `commit` when the admin was the sole pre-existing member!
                 self.emit_one_shot_cells_through_mixnet_with_cover(
                     inner.reply_surb.return_epoch_id,
                     w_cells,
                 )?;
+                if pre_add_member_count > 1 {
+                    self.broadcast_group_commit(old_group_mbox, &old_epoch_secret, &commit)?;
+                }
 
                 self.sync_group_metadata_from_mls(&mls);
                 self.vault
@@ -4092,6 +4191,14 @@ impl ShadowMessengerService {
     }
 
     pub fn delete_conversation(&mut self, conv_id: ConversationId) -> Result<(), ShadowError> {
+        if let Some(mut ram_msgs) = self.ephemeral_ram_messages.remove(&conv_id) {
+            for mut m in ram_msgs.drain(..) {
+                if let Some(att) = extract_attachment_id_from_body(&m.body) {
+                    self.ephemeral_ram_blobs.remove(&att);
+                }
+                zeroize_chat_message_ram(&mut m);
+            }
+        }
         let (blobs, msg_ids) = self.vault.store.delete_conversation_data(conv_id)?;
         for mid in msg_ids {
             self.vault.search_index.remove_message(conv_id, mid);
@@ -4107,6 +4214,14 @@ impl ShadowMessengerService {
         self.pending_smp_challenges.remove(&contact_id);
         let (conv_opt, blobs, msg_ids) = self.vault.store.delete_contact_completely(contact_id)?;
         if let Some(conv_id) = conv_opt {
+            if let Some(mut ram_msgs) = self.ephemeral_ram_messages.remove(&conv_id) {
+                for mut m in ram_msgs.drain(..) {
+                    if let Some(att) = extract_attachment_id_from_body(&m.body) {
+                        self.ephemeral_ram_blobs.remove(&att);
+                    }
+                    zeroize_chat_message_ram(&mut m);
+                }
+            }
             for mid in msg_ids {
                 self.vault.search_index.remove_message(conv_id, mid);
             }
@@ -5015,6 +5130,10 @@ impl ShadowMessengerService {
         if let Some(meta) = self.vault.store.groups.get_mut(&group_id)
             && !meta.banned_verifying_keys.contains(&banned_vk)
         {
+            // CRITICAL-4 FIX: Enforce `deserialize_vec_max::<_, [u8; 32], 1024>` cap!
+            while meta.banned_verifying_keys.len() >= 1024 {
+                meta.banned_verifying_keys.remove(0);
+            }
             meta.banned_verifying_keys.push(banned_vk);
         }
         self.vault.commit()
@@ -5595,9 +5714,22 @@ impl ShadowMessengerService {
         let solved = self.omega.ingest_airgap_qr_uri(qr_uri)?;
         let (rank, total) = self.omega.qr_decoder.progress();
         if let Some(env) = solved {
+            // HIGH-5 FIX: Try EVERY active blinded epoch until outer-AEAD succeeds instead of
+            // blindly probing only `epochs.first()` and silently dropping the reassembled message!
             let epochs = self.collect_blinded_poll_epochs();
-            if let Some(&first_ep) = epochs.first() {
-                let _ = self.ingest_spooled_envelopes(vec![(first_ep, env)]);
+            let mut ingested_any = false;
+            for ep in epochs {
+                if let Ok(cnt) = self.ingest_spooled_envelopes(vec![(ep, env.clone())])
+                    && cnt > 0
+                {
+                    ingested_any = true;
+                    break;
+                }
+            }
+            if !ingested_any {
+                return Err(ShadowError::Crypto(
+                    "reassembled Air-Gap QR envelope did not match any active mailbox epoch",
+                ));
             }
             return Ok((true, total, total));
         }
@@ -5856,6 +5988,7 @@ impl ShadowMessengerService {
             self.fabric.real_mixnet_hops(),
             self.fabric.active_planes(),
             pir_omr,
+            self.vault.store.settings.enable_timezone_flattening,
         )
     }
 
@@ -6073,13 +6206,49 @@ impl ShadowMessengerService {
                     EnvelopeKind::GroupMlsMessage,
                     &ct_bytes,
                 )?;
-                for env in cells {
-                    self.emit_fanout_through_mixnet_with_cover(mbox_id, env)?;
-                }
+                // HIGH-4 FIX: Persist advanced MLS sender ratchet + outbox cells BEFORE wire emit
+                // so a partial multi-cell emit failure NEVER causes MLS generation/nonce reuse!
                 self.vault
                     .store
                     .group_mls_states
                     .insert(group_id, mls.snapshot());
+                let queued_cells: Vec<Vec<u8>> =
+                    cells.iter().map(|c| c.as_bytes().to_vec()).collect();
+                for raw_cell in &queued_cells {
+                    if self.vault.store.runtime.pending_network_outbox.len()
+                        >= MAX_PENDING_NETWORK_OUTBOX
+                    {
+                        self.vault.store.runtime.pending_network_outbox.remove(0);
+                    }
+                    self.vault
+                        .store
+                        .runtime
+                        .pending_network_outbox
+                        .push(PendingWireOutboxEntry {
+                            epoch_id: mbox_id,
+                            envelope_bytes: raw_cell.clone(),
+                            fanout: true,
+                            queued_at_unix: now,
+                        });
+                }
+                let _ = self.vault.commit();
+                let mut sent_ok = Vec::with_capacity(cells.len());
+                for (env, raw_cell) in cells.into_iter().zip(queued_cells) {
+                    if self
+                        .emit_fanout_through_mixnet_with_cover(mbox_id, env)
+                        .is_ok()
+                    {
+                        sent_ok.push(raw_cell);
+                    } else {
+                        break;
+                    }
+                }
+                if !sent_ok.is_empty() {
+                    self.vault.store.runtime.pending_network_outbox.retain(|e| {
+                        !(e.epoch_id == mbox_id && sent_ok.contains(&e.envelope_bytes))
+                    });
+                    let _ = self.vault.commit();
+                }
             }
         }
 
@@ -6214,8 +6383,10 @@ impl ShadowMessengerService {
                 bundle.unacked_outbound.push((tx_epoch_num, pair_bytes));
             }
         }
-        let base_outbox_idx = self.vault.store.runtime.pending_network_outbox.len();
-        for env in &cells {
+        // HIGH-11 FIX: Remove ONLY the exact cells confirmed sent (never broken `truncate(base_idx)`
+        // when `pending_network_outbox` is full at 256!) and commit cleanly on drain!
+        let queued_cells: Vec<Vec<u8>> = cells.iter().map(|c| c.as_bytes().to_vec()).collect();
+        for raw_cell in &queued_cells {
             if self.vault.store.runtime.pending_network_outbox.len() >= MAX_PENDING_NETWORK_OUTBOX {
                 self.vault.store.runtime.pending_network_outbox.remove(0);
             }
@@ -6225,27 +6396,31 @@ impl ShadowMessengerService {
                 .pending_network_outbox
                 .push(PendingWireOutboxEntry {
                     epoch_id: tx_epoch_id,
-                    envelope_bytes: env.as_bytes().to_vec(),
+                    envelope_bytes: raw_cell.clone(),
                     fanout: false,
                     queued_at_unix: now,
                 });
         }
         let _ = self.vault.commit();
 
-        let mut all_sent = true;
-        for env in cells {
+        let mut sent_ok = Vec::with_capacity(cells.len());
+        for (env, raw_cell) in cells.into_iter().zip(queued_cells) {
             if self
                 .emit_through_mixnet_with_cover(tx_epoch_id, env)
-                .is_err()
+                .is_ok()
             {
-                all_sent = false;
+                sent_ok.push(raw_cell);
+            } else {
                 break;
             }
         }
-        if all_sent && self.vault.store.runtime.pending_network_outbox.len() >= base_outbox_idx {
-            self.vault.store.runtime.pending_network_outbox.truncate(
-                base_outbox_idx.min(self.vault.store.runtime.pending_network_outbox.len()),
-            );
+        if !sent_ok.is_empty() {
+            self.vault
+                .store
+                .runtime
+                .pending_network_outbox
+                .retain(|e| !(e.epoch_id == tx_epoch_id && sent_ok.contains(&e.envelope_bytes)));
+            let _ = self.vault.commit();
         }
         Ok(())
     }
@@ -6625,11 +6800,12 @@ impl ShadowMessengerService {
                 selected_options,
             } => {
                 let mut selected_options = selected_options.clone();
-                if let Some((option_count, multi_select)) = self
-                    .vault
-                    .store
-                    .messages_by_conv
-                    .get(&conv_id)
+                let target_list = if is_ram_only {
+                    self.ephemeral_ram_messages.get(&conv_id)
+                } else {
+                    self.vault.store.messages_by_conv.get(&conv_id)
+                };
+                if let Some((option_count, multi_select)) = target_list
                     .and_then(|list| list.iter().find(|m| m.id == *poll_id))
                     .and_then(|m| match &m.body {
                         MessageBody::Poll {
@@ -6637,6 +6813,14 @@ impl ShadowMessengerService {
                             multi_select,
                             ..
                         } => Some((options.len(), *multi_select)),
+                        MessageBody::BundledWithControl { primary, .. } => match primary.as_ref() {
+                            shadow_types::model::FlatMessageBody::Poll {
+                                options,
+                                multi_select,
+                                ..
+                            } => Some((options.len(), *multi_select)),
+                            _ => None,
+                        },
                         _ => None,
                     })
                 {
@@ -6880,7 +7064,15 @@ impl ShadowMessengerService {
 
         self.omega.airgap_guard.require_network_radio_allowed()?;
         if self.vault.store.settings.enable_5plane_aont_split {
-            let _ = self.omega.dispatch_5plane_split(epoch_id, &real_envelope)?;
+            let has_wired_planes = self
+                .omega
+                .multi_plane_router
+                .lock()
+                .map(|r| r.active_transport_plane_count() >= 3)
+                .unwrap_or(false);
+            if has_wired_planes {
+                let _ = self.omega.dispatch_5plane_split(epoch_id, &real_envelope)?;
+            }
         }
 
         let dummy_epoch = BlindedEpochId(hybrid_random_array::<32>()?);

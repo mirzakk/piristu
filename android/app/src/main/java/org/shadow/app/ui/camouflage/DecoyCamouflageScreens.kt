@@ -141,7 +141,7 @@ fun DecoyCalculatorScreen(
             }
             "=" -> {
                 val candidate = "$rawSequence="
-                if (candidate == effectiveFormula) {
+                if (candidate == effectiveFormula || candidate.endsWith(effectiveFormula)) {
                     rawSequence = ""
                     display = "0"
                     onSecretUnlockTriggered()
@@ -344,6 +344,16 @@ fun DecoyNotesScreen(
                             IconButton(onClick = {
                                 if (origIdx in notes.indices) {
                                     notes.removeAt(origIdx)
+                                    val curEdit = editingIndex
+                                    if (curEdit != null) {
+                                        when {
+                                            curEdit == origIdx -> {
+                                                editingIndex = null
+                                                draft = ""
+                                            }
+                                            origIdx < curEdit -> editingIndex = curEdit - 1
+                                        }
+                                    }
                                     AppCamouflageManager.saveDecoyNotes(context, notes.toList())
                                 }
                             }) {

@@ -149,9 +149,10 @@ impl VeilidDhtWssPlane {
             {
                 let rtt_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                 *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                    PlaneBootstrapState::Ready {
-                        circuit_hops: 3,
-                        rtt_ms,
+                    PlaneBootstrapState::Degraded {
+                        reason: format!(
+                            "Veilid WSS TLS 1.3 bootstrap reachable ({rtt_ms} ms); live wire-RPC DHT dispatch planned for v1.3"
+                        ),
                     };
                 return Ok(());
             }

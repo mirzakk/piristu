@@ -97,6 +97,8 @@ data class OnboardingProfileDraft(
     val avatarFilename: String?,
     val restoreShdwB64: String? = null,
     val restoreShdwPassphrase: String? = null,
+    val restoreRecoveryBundleB64: String? = null,
+    val restoreRecoveryShares: List<String> = emptyList(),
 )
 
 private class ZeroizablePinBuffer(private val capacity: Int = 64) {
@@ -202,6 +204,10 @@ fun OnboardingWizardScreen(
     var restoreShdwB64 by remember { mutableStateOf<String?>(null) }
     var restoreShdwPass by remember { mutableStateOf("") }
     var showRestoreDialog by remember { mutableStateOf(false) }
+    var restoreRecoveryBundleB64 by remember { mutableStateOf<String?>(null) }
+    var restoreRecoveryShare1 by remember { mutableStateOf("") }
+    var restoreRecoveryShare2 by remember { mutableStateOf("") }
+    var showRecoveryDialog by remember { mutableStateOf(false) }
 
     val avatarBitmap = remember(avatarBytes) {
         avatarBytes?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
@@ -261,6 +267,36 @@ fun OnboardingWizardScreen(
                     android.widget.Toast.makeText(
                         context,
                         trEnNow("Yedek dosyası okunamadı veya çok büyük (maks. 64 MB)", "Backup file could not be read or exceeds 64 MB"),
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    val recoveryBundlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        VaultSessionManager.markSystemPickerFinished()
+        if (uri != null) {
+            scope.launch {
+                val encoded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val raw = readBoundedStream(stream, 64 * 1024 * 1024) ?: return@use null
+                            try {
+                                Base64.encodeToString(raw, Base64.NO_WRAP)
+                            } finally {
+                                raw.fill(0)
+                            }
+                        }
+                    }.getOrNull()
+                }
+                if (!encoded.isNullOrBlank()) {
+                    restoreRecoveryBundleB64 = encoded
+                    showRecoveryDialog = true
+                } else {
+                    android.widget.Toast.makeText(
+                        context,
+                        trEnNow("Kurtarma paketi okunamadı.", "Recovery bundle could not be read."),
                         android.widget.Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -361,7 +397,7 @@ fun OnboardingWizardScreen(
                             )
                             Text(
                                 text = trEn(
-                                    trEnNow("Telefon numarası veya e-posta gerekmez. Sohbetleriniz otomatik olarak gizli tutulur.", "No phone number or email required. Your chats stay private automatically."),
+                                    "Telefon numarası veya e-posta gerekmez. Sohbetleriniz otomatik olarak gizli tutulur.",
                                     "No phone number or email required. Your chats stay private automatically."
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -468,8 +504,18 @@ fun OnboardingWizardScreen(
                             if (restoreShdwB64 != null) {
                                 Text(
                                     text = trEn(
-                                        trEnNow("✓ .shdw yedeği seçildi — kurulum tamamlanınca otomatik geri yüklenecek", "✓ .shdw backup selected — will restore automatically after setup"),
+                                        "✓ .shdw yedeği seçildi — kurulum tamamlanınca otomatik geri yüklenecek",
                                         "✓ .shdw backup attached — will restore automatically after PIN setup"
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            if (restoreRecoveryBundleB64 != null && restoreRecoveryShare1.isNotBlank() && restoreRecoveryShare2.isNotBlank()) {
+                                Text(
+                                    text = trEn(
+                                        "✓ Shamir (2/3) kurtarma paketi ve 2 pay eklendi — PIN kurulumundan sonra geri yüklenecek",
+                                        "✓ Shamir (2/3) recovery bundle + 2 shares attached — will restore after PIN setup"
                                     ),
                                     color = MaterialTheme.colorScheme.primary,
                                     style = MaterialTheme.typography.bodySmall,
@@ -489,12 +535,26 @@ fun OnboardingWizardScreen(
                                 Text(trEn("Mevcut .shdw Yedekten Geri Yükle", "Restore From .shdw Backup"))
                             }
 
+                            OutlinedButton(
+                                onClick = {
+                                    VaultSessionManager.markSystemPickerLaunched()
+                                    recoveryBundlePicker.launch(arrayOf("*/*"))
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(trEn("Shamir (2/3) Paylarla Kurtar", "Recover via Shamir (2/3) Shares"))
+                            }
+
                             Button(
                                 onClick = {
                                     pinPadShuffle += 1
                                     step = 2
                                 },
-                                enabled = displayName.trim().length >= 2 || restoreShdwB64 != null,
+                                enabled = displayName.trim().length >= 2 || restoreShdwB64 != null ||
+                                    (restoreRecoveryBundleB64 != null && restoreRecoveryShare1.isNotBlank() && restoreRecoveryShare2.isNotBlank()),
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -710,7 +770,7 @@ fun OnboardingWizardScreen(
                             )
                             Text(
                                 text = trEn(
-                                    trEnNow("Mesajlarınız, sesli aramalarınız ve dosyalarınız cihazınızda otomatik olarak uçtan uca korunur.", "Your messages, voice calls, and files are end-to-end protected automatically."),
+                                    "Mesajlarınız, sesli aramalarınız ve dosyalarınız cihazınızda otomatik olarak uçtan uca korunur.",
                                     "Messages, calls, and files are end-to-end protected automatically on your device."
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -749,7 +809,7 @@ fun OnboardingWizardScreen(
                                                 )
                                                 Text(
                                                     trEn(
-                                                        trEnNow("Yem Hesap, Gizli 3. Bölme veya Acil Sıfırlama PIN'i ekle", "Add Decoy, Hidden 3rd Slot, or Emergency Panic Wipe PIN"),
+                                                        "Yem Hesap, Gizli 3. Bölme veya Acil Sıfırlama PIN'i ekle",
                                                         "Optional Duress Decoy, Hidden 3rd Compartment, or Panic Wipe PIN"
                                                     ),
                                                     style = MaterialTheme.typography.bodySmall,
@@ -843,6 +903,14 @@ fun OnboardingWizardScreen(
 
                             Button(
                                 onClick = {
+                                    if ((duressPinBuf.length in 1..3) || (hiddenPinBuf.length in 1..3) || (emergencyPinBuf.length in 1..3)) {
+                                        localPinError = trEnLang(
+                                            lang,
+                                            "Ek PIN'ler (Yem / Gizli 3. / İmha) ya boş bırakılmalı ya da en az 4 haneli olmalıdır.",
+                                            "Optional PINs (Duress / Hidden 3rd / Panic) must be either empty or at least 4 digits."
+                                        )
+                                        return@Button
+                                    }
                                     val sameDuress = duressPinBuf.length > 0 && duressPinBuf.contentEquals(firstPinBuf)
                                     val sameHidden = hiddenPinBuf.length > 0 && (
                                         hiddenPinBuf.contentEquals(firstPinBuf) ||
@@ -856,7 +924,7 @@ fun OnboardingWizardScreen(
                                     if (sameDuress || sameHidden || samePanic) {
                                         localPinError = trEnLang(
                                             lang,
-                                            trEnNow("Yem, Gizli 3. ve Acil İmha PIN'leri ana kilit veya birbirleriyle aynı olamaz!", "Decoy, Hidden 3rd, and Panic Wipe PINs cannot match the main lock or each other!"),
+                                            "Yem, Gizli 3. ve Acil İmha PIN'leri ana kilit veya birbirleriyle aynı olamaz!",
                                             "Duress, Hidden 3rd, and Panic PINs must be distinct from the main lock and each other!"
                                         )
                                         return@Button
@@ -887,6 +955,8 @@ fun OnboardingWizardScreen(
                                         avatarFilename = avatarFilename,
                                         restoreShdwB64 = restoreShdwB64,
                                         restoreShdwPassphrase = restoreShdwPass.takeIf { it.length >= 6 },
+                                        restoreRecoveryBundleB64 = restoreRecoveryBundleB64,
+                                        restoreRecoveryShares = listOf(restoreRecoveryShare1.trim(), restoreRecoveryShare2.trim()).filter { it.length >= 16 },
                                     )
                                     onSetupComplete(draft, rChars, dChars, hChars, pChars)
                                 },
@@ -940,6 +1010,45 @@ fun OnboardingWizardScreen(
                     restoreShdwB64 = null
                     restoreShdwPass = ""
                     showRestoreDialog = false
+                }) { Text(trEn("İptal", "Cancel")) }
+            },
+        )
+    }
+
+    if (showRecoveryDialog) {
+        AlertDialog(
+            onDismissRequest = { showRecoveryDialog = false },
+            title = { Text(trEn("Shamir (2/3) Kurtarma Payları", "Shamir (2/3) Recovery Shares"), fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = restoreRecoveryShare1,
+                        onValueChange = { restoreRecoveryShare1 = it },
+                        label = { Text(trEn("1. Shamir Payı (Base64)", "Share #1 (Base64)")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = restoreRecoveryShare2,
+                        onValueChange = { restoreRecoveryShare2 = it },
+                        label = { Text(trEn("2. Shamir Payı (Base64)", "Share #2 (Base64)")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showRecoveryDialog = false },
+                    enabled = restoreRecoveryShare1.trim().length >= 16 && restoreRecoveryShare2.trim().length >= 16,
+                ) { Text(trEn("Onayla", "Confirm")) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    restoreRecoveryBundleB64 = null
+                    restoreRecoveryShare1 = ""
+                    restoreRecoveryShare2 = ""
+                    showRecoveryDialog = false
                 }) { Text(trEn("İptal", "Cancel")) }
             },
         )
@@ -1165,7 +1274,9 @@ fun VaultLockScreen(
 
 @Composable
 private fun PinDotsRow(length: Int, targetLength: Int) {
-    val totalDots = maxOf(targetLength, length)
+    val visibleCap = 16
+    val totalDots = maxOf(targetLength, length).coerceAtMost(visibleCap)
+    val overflow = (length - visibleCap).coerceAtLeast(0)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1175,6 +1286,15 @@ private fun PinDotsRow(length: Int, targetLength: Int) {
     ) {
         for (i in 0 until totalDots) {
             AnimatedPinDot(filled = i < length)
+        }
+        if (overflow > 0) {
+            Text(
+                text = "+$overflow",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 6.dp),
+            )
         }
     }
 }

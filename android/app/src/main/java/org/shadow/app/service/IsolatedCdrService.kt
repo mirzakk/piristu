@@ -42,54 +42,53 @@ class IsolatedCdrService : Service() {
         }.getOrDefault(false)
         val ht = HandlerThread("isolated-cdr-worker").apply { start() }
         workerThread = ht
-        serviceMessenger = Messenger(object : Handler(ht.looper) {
-            override fun handleMessage(msg: Message) {
-                when (msg.what) {
-                    MSG_SANITIZE_MEDIA_FD -> {
-                        msg.data.classLoader = ParcelFileDescriptor::class.java.classLoader
-                        val inPfd = BundleCompat.getParcelable(
-                            msg.data,
-                            KEY_INPUT_FD,
-                            ParcelFileDescriptor::class.java
-                        )
-                        val outPfd = BundleCompat.getParcelable(
-                            msg.data,
-                            KEY_OUTPUT_FD,
-                            ParcelFileDescriptor::class.java
-                        )
-                        val filename = msg.data.getString(KEY_FILENAME) ?: "file.png"
-                        var inDetached = false
-                        var outDetached = false
-                        val outLen = try {
-                            if (nativeLoaded && inPfd != null && outPfd != null) {
-                                val inFd = inPfd.detachFd()
-                                inDetached = true
-                                val outFd = try {
-                                    outPfd.detachFd().also { outDetached = true }
-                                } catch (_: Throwable) {
-                                    // Transfer ownership of already-detached input FD to native close-on-error path!
-                                    runCatching { nativeSanitizeMediaFd(inFd, -1, filename) }
-                                    return@handleMessage
-                                }
-                                runCatching {
-                                    nativeSanitizeMediaFd(inFd, outFd, filename)
-                                }.getOrDefault(-1L)
-                            } else {
-                                -1L
+        serviceMessenger = Messenger(Handler(ht.looper) { msg ->
+            when (msg.what) {
+                MSG_SANITIZE_MEDIA_FD -> {
+                    msg.data.classLoader = ParcelFileDescriptor::class.java.classLoader
+                    val inPfd = BundleCompat.getParcelable(
+                        msg.data,
+                        KEY_INPUT_FD,
+                        ParcelFileDescriptor::class.java
+                    )
+                    val outPfd = BundleCompat.getParcelable(
+                        msg.data,
+                        KEY_OUTPUT_FD,
+                        ParcelFileDescriptor::class.java
+                    )
+                    val filename = msg.data.getString(KEY_FILENAME) ?: "file.png"
+                    var inDetached = false
+                    var outDetached = false
+                    val outLen = try {
+                        if (nativeLoaded && inPfd != null && outPfd != null) {
+                            val inFd = inPfd.detachFd()
+                            inDetached = true
+                            val outFd = try {
+                                outPfd.detachFd().also { outDetached = true }
+                            } catch (_: Throwable) {
+                                // Transfer ownership of already-detached input FD to native close-on-error path!
+                                runCatching { nativeSanitizeMediaFd(inFd, -1, filename) }
+                                return@Handler true
                             }
-                        } finally {
-                            if (!inDetached) runCatching { inPfd?.close() }
-                            if (!outDetached) runCatching { outPfd?.close() }
+                            runCatching {
+                                nativeSanitizeMediaFd(inFd, outFd, filename)
+                            }.getOrDefault(-1L)
+                        } else {
+                            -1L
                         }
-                        val reply = Message.obtain(null, MSG_SANITIZE_FD_RESULT).apply {
-                            data = Bundle().apply { putLong(KEY_RESULT_LEN, outLen) }
-                        }
-                        runCatching { msg.replyTo?.send(reply) }
-                        // Recycle isolated sandbox process after each untrusted media parse!
-                        stopSelf()
+                    } finally {
+                        if (!inDetached) runCatching { inPfd?.close() }
+                        if (!outDetached) runCatching { outPfd?.close() }
                     }
+                    val reply = Message.obtain(null, MSG_SANITIZE_FD_RESULT).apply {
+                        data = Bundle().apply { putLong(KEY_RESULT_LEN, outLen) }
+                    }
+                    runCatching { msg.replyTo?.send(reply) }
+                    // Recycle isolated sandbox process after each untrusted media parse!
+                    stopSelf()
                 }
             }
+            true
         })
     }
 
@@ -137,12 +136,11 @@ class IsolatedCdrService : Service() {
 
             val resultLenDeferred = CompletableDeferred<Long>()
             val replyThread = HandlerThread("cdr-client-reply").apply { start() }
-            val replyMessenger = Messenger(object : Handler(replyThread.looper) {
-                override fun handleMessage(msg: Message) {
-                    if (msg.what == MSG_SANITIZE_FD_RESULT) {
-                        resultLenDeferred.complete(msg.data.getLong(KEY_RESULT_LEN, -1L))
-                    }
+            val replyMessenger = Messenger(Handler(replyThread.looper) { msg ->
+                if (msg.what == MSG_SANITIZE_FD_RESULT) {
+                    resultLenDeferred.complete(msg.data.getLong(KEY_RESULT_LEN, -1L))
                 }
+                true
             })
 
             val writerThreadRef = AtomicReference<Thread?>(null)

@@ -54,6 +54,12 @@ object VaultSessionManager {
     @Volatile
     private var lastInteractionMs: Long = SystemClock.elapsedRealtime()
 
+    private val _unlockedState = MutableStateFlow(false)
+    val unlockedState: StateFlow<Boolean> = _unlockedState.asStateFlow()
+
+    private val _hceBroadcastMode = MutableStateFlow(false)
+    val hceBroadcastMode: StateFlow<Boolean> = _hceBroadcastMode.asStateFlow()
+
     private val _lockEvents = MutableStateFlow(0)
     val lockEvents: StateFlow<Int> = _lockEvents.asStateFlow()
 
@@ -78,6 +84,10 @@ object VaultSessionManager {
         _privacyCurtainActive.value = active
     }
 
+    fun setHceBroadcastMode(broadcasting: Boolean) {
+        _hceBroadcastMode.value = broadcasting
+    }
+
     fun isUnlocked(): Boolean = unlocked
     fun isInActiveVoiceCall(): Boolean = activeVoiceCall
     fun isLockedSpoolerArmed(): Boolean = lockedSpoolerArmed
@@ -100,6 +110,7 @@ object VaultSessionManager {
 
     fun markUnlocked() {
         unlocked = true
+        _unlockedState.value = true
         lockedSpoolerArmed = false
         lastInteractionMs = SystemClock.elapsedRealtime()
     }
@@ -126,7 +137,9 @@ object VaultSessionManager {
         val wasUnlocked = unlocked
         val appCtx = context?.applicationContext
         ShadowHcePairingService.clearPairingUri()
+        _hceBroadcastMode.value = false
         unlocked = false
+        _unlockedState.value = false
         activeVoiceCall = false
         if (!armBackgroundSpooler || !wasUnlocked) {
             lockedSpoolerArmed = false
@@ -169,6 +182,8 @@ object VaultSessionManager {
         val appCtx = context.applicationContext
         val wasUnlocked = unlocked
         unlocked = false
+        _unlockedState.value = false
+        _hceBroadcastMode.value = false
         activeVoiceCall = false
         lockedSpoolerArmed = false
         ShadowHcePairingService.clearPairingUri()
@@ -189,6 +204,8 @@ object VaultSessionManager {
         }
         val wasUnlocked = unlocked
         unlocked = false
+        _unlockedState.value = false
+        _hceBroadcastMode.value = false
         activeVoiceCall = false
         lockedSpoolerArmed = false
         ShadowHcePairingService.clearPairingUri()

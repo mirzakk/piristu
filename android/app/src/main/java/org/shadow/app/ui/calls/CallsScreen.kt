@@ -1,5 +1,13 @@
 package org.shadow.app.ui.calls
 
+import android.content.Context
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
 import org.shadow.app.ui.trEnNow
 
 import androidx.compose.animation.core.RepeatMode
@@ -368,7 +376,7 @@ fun MixnetVoiceCallScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = if (elapsedSecs < 2L) trEnNow("Bağlanıyor...", "Connecting...") else formatDurationSecs(elapsedSecs),
+                    text = if (elapsedSecs < 1L) trEnNow("Bağlanıyor...", "Connecting...") else "${trEnNow("Şifreli Hat ·", "Encrypted ·")} ${formatDurationSecs(elapsedSecs)}",
                     color = Color(0xFF94A3B8),
                     fontSize = 16.sp,
                 )
@@ -524,9 +532,37 @@ private fun CallCircleControl(
 @Composable
 fun IncomingCallOverlay(
     callerName: String,
+    callVibrationEnabled: Boolean = true,
     onAccept: () -> Unit,
     onReject: () -> Unit,
 ) {
+    val context = LocalContext.current
+    DisposableEffect(callerName, callVibrationEnabled) {
+        val ringtone = runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            RingtoneManager.getRingtone(context, uri)?.also { it.play() }
+        }.getOrNull()
+        val vibrator = if (callVibrationEnabled) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+            }.getOrNull()?.also { vib ->
+                val pattern = longArrayOf(0L, 500L, 650L)
+                runCatching {
+                    vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                }
+            }
+        } else null
+        onDispose {
+            runCatching { ringtone?.stop() }
+            runCatching { vibrator?.cancel() }
+        }
+    }
+
     val pulseTransition = rememberInfiniteTransition(label = "incomingRing")
     val pulseScale by pulseTransition.animateFloat(
         initialValue = 1.0f,

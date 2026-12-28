@@ -566,3 +566,103 @@ fn multi_plane_global_zero_server_fabric_compact_contact_and_group_pairing() {
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
+
+#[test]
+#[ignore = "Requires live internet + 3-hop Arti Tor + public Nostr relays"]
+fn live_3hop_tor_compact_group_join_e2e() {
+    let dir_a = make_temp_vault_dir("live-tor-grp-a");
+    let dir_b = make_temp_vault_dir("live-tor-grp-b");
+
+    let cfg_a = PublicNetConfig {
+        profile: GlobalNetProfile::SinglePlaneTorOnly,
+        local_simulation_only: false,
+        cache_dir: Some(dir_a.join("tor_cache").to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let cfg_b = PublicNetConfig {
+        profile: GlobalNetProfile::SinglePlaneTorOnly,
+        local_simulation_only: false,
+        cache_dir: Some(dir_b.join("tor_cache").to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let fab_a = GlobalZeroServerFabric::new(cfg_a).unwrap();
+    let fab_b = GlobalZeroServerFabric::new(cfg_b).unwrap();
+    fab_a.spawn_staggered_bootstrap();
+    fab_b.spawn_staggered_bootstrap();
+
+    println!("Waiting for BOTH Alice & Bob live 3-hop Tor bootstrap...");
+    for i in 0..90 {
+        let ha = fab_a.real_mixnet_hops();
+        let hb = fab_b.real_mixnet_hops();
+        if ha >= 3 && hb >= 3 {
+            println!("Tor READY after {}s (Alice={ha} hops, Bob={hb} hops)", i);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    assert!(fab_a.real_mixnet_hops() >= 3, "Alice Tor bootstrap failed");
+    assert!(fab_b.real_mixnet_hops() >= 3, "Bob Tor bootstrap failed");
+
+    let mut alice = new_disk_user(
+        &dir_a,
+        b"123456",
+        "AliceLive",
+        Arc::clone(&fab_a) as Arc<dyn MixnetFabric>,
+    );
+    let mut bob = new_disk_user(
+        &dir_b,
+        b"654321",
+        "BobLive",
+        Arc::clone(&fab_b) as Arc<dyn MixnetFabric>,
+    );
+
+    let (gid, _alice_gconv) = alice
+        .create_group("PiristuLiveGrp".into(), "Live Tor Diag".into())
+        .unwrap();
+    let g_bundle = alice
+        .create_group_join_link_detailed(gid, 86_400, 25)
+        .unwrap();
+    println!(
+        "Alice created compact Group QR URI len={} offline_len={}",
+        g_bundle.uri.len(),
+        g_bundle.offline_uri.len()
+    );
+    println!(
+        "Alice reports right after create_group_join_link: {:?}",
+        fab_a.plane_reports()[0]
+    );
+
+    // Give Tor publish worker 6 seconds to push GroupInviteCard to Nostr relays
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    println!("Alice reports after 6s: {:?}", fab_a.plane_reports()[0]);
+
+    let join_out = bob
+        .request_join_group_via_link_detailed(&g_bundle.uri)
+        .unwrap();
+    println!("Bob initial request_join_group_via_link_detailed -> {join_out:?}");
+
+    let mut bob_joined = false;
+    for tick in 1..=35 {
+        let a_adm = alice.process_pending_group_joins().unwrap();
+        let b_wel = bob.poll_group_welcomes().unwrap();
+        let b_pending_compact = bob.pending_compact_invite_count();
+        println!(
+            "[tick {tick:02}] alice_admitted={a_adm} bob_welcomes={} bob_pending_compact={b_pending_compact} | A_tor={:?} | B_tor={:?}",
+            b_wel.len(),
+            fab_a.plane_reports()[0].shares_sent,
+            fab_b.plane_reports()[0].shares_sent,
+        );
+        if !b_wel.is_empty() {
+            bob_joined = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    assert!(
+        bob_joined,
+        "Bob did NOT receive PQ-MLS Welcome over live 3-hop Tor!"
+    );
+}

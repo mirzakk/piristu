@@ -225,6 +225,7 @@ enum NetCommand {
 #[derive(Debug)]
 pub struct LiveNetworkMixnetFabric {
     route: Vec<MixNodeDescriptor>,
+    live_route: Arc<Mutex<Vec<MixNodeDescriptor>>>,
     guard: Arc<Mutex<DiversityGuard>>,
     endpoints_summary: Arc<Mutex<Vec<String>>>,
     real_mixnode_hops: Arc<AtomicUsize>,
@@ -387,6 +388,7 @@ impl LiveNetworkMixnetFabric {
         let cover_emitted = Arc::new(AtomicU64::new(0));
         let real_mixnode_hops_atomic = Arc::new(AtomicUsize::new(real_mixnode_hops));
         let endpoints_summary_shared = Arc::new(Mutex::new(endpoints_summary));
+        let live_route_shared = Arc::new(Mutex::new(route.clone()));
         let shared_mixnodes = Arc::new(Mutex::new((0u64, config.mixnodes.clone())));
         let roaming_epoch = Arc::new(AtomicU64::new(0));
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<NetCommand>();
@@ -397,6 +399,7 @@ impl LiveNetworkMixnetFabric {
         let bg_guard = Arc::clone(&guard);
         let bg_hops = Arc::clone(&real_mixnode_hops_atomic);
         let bg_endpoints = Arc::clone(&endpoints_summary_shared);
+        let bg_live_route = Arc::clone(&live_route_shared);
         let bg_mixnodes = Arc::clone(&shared_mixnodes);
         let bg_roaming = Arc::clone(&roaming_epoch);
         let replicas = config.box_replicas;
@@ -696,6 +699,14 @@ impl LiveNetworkMixnetFabric {
                                     build_mix_entry_pools(&mixnodes, enable_dpi, active_mode);
                                 bg_hops.store(count, Ordering::Release);
                                 {
+                                    let new_route: Vec<MixNodeDescriptor> = mixnodes
+                                        .iter()
+                                        .map(LiveMixNodeEndpoint::descriptor)
+                                        .collect();
+                                    *bg_live_route.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        new_route;
+                                }
+                                {
                                     let mut sm =
                                         bg_mixnodes.lock().unwrap_or_else(|e| e.into_inner());
                                     sm.0 = sm.0.wrapping_add(1);
@@ -733,6 +744,7 @@ impl LiveNetworkMixnetFabric {
 
         Ok(Arc::new(Self {
             route,
+            live_route: live_route_shared,
             guard,
             endpoints_summary: endpoints_summary_shared,
             real_mixnode_hops: real_mixnode_hops_atomic,
@@ -897,7 +909,12 @@ impl MixnetFabric for LiveNetworkMixnetFabric {
                 .guard
                 .lock()
                 .map_err(|_| ShadowError::Transport("diversity guard poisoned".into()))?;
-            guard.validate_route(&self.route)?;
+            let current_route = self
+                .live_route
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            guard.validate_route(&current_route)?;
         }
         let (tx, rx) = std_mpsc::sync_channel(1);
         self.cmd_tx
@@ -923,7 +940,12 @@ impl MixnetFabric for LiveNetworkMixnetFabric {
                 .guard
                 .lock()
                 .map_err(|_| ShadowError::Transport("diversity guard poisoned".into()))?;
-            guard.validate_route(&self.route)?;
+            let current_route = self
+                .live_route
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            guard.validate_route(&current_route)?;
         }
         let (tx, rx) = std_mpsc::sync_channel(1);
         self.cmd_tx

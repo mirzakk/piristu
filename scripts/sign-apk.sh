@@ -56,21 +56,24 @@ fi
 
 if [[ ! -f "${KEYSTORE_PATH}" ]]; then
   echo "Generating personal RSA-4096 Android signing keystore at ${KEYSTORE_PATH} ..."
-  keytool -genkeypair -v \
-    -keystore "${KEYSTORE_PATH}" \
-    -storetype PKCS12 \
-    -alias "${KEY_ALIAS}" \
-    -keyalg RSA -keysize 4096 -validity 10000 \
-    -storepass "${STORE_PASS}" -keypass "${KEY_PASS}" \
-    -dname "CN=Piristu Personal Release, OU=Local Signing, O=Piristu, C=XX"
+  (
+    umask 077
+    keytool -genkeypair -v \
+      -keystore "${KEYSTORE_PATH}" \
+      -storetype PKCS12 \
+      -alias "${KEY_ALIAS}" \
+      -keyalg RSA -keysize 4096 -validity 10000 \
+      -storepass:env STORE_PASS -keypass:env KEY_PASS \
+      -dname "CN=Piristu Personal Release, OU=Local Signing, O=Piristu, C=XX"
+  )
   chmod 600 "${KEYSTORE_PATH}"
 fi
 
 ALIGNED_TMP="${OUT_APK}.aligned.tmp"
 trap 'rm -f "${ALIGNED_TMP}" "${OUT_APK}.idsig"' EXIT
 
-echo "1/3 Aligning APK (4-byte zipalign, page-aligned native .so)..."
-"${ZIPALIGN}" -p -f 4 "${INPUT_APK}" "${ALIGNED_TMP}"
+echo "1/3 Aligning APK (16 KB page-aligned native .so for Android 15/16)..."
+"${ZIPALIGN}" -P 16 -f 4 "${INPUT_APK}" "${ALIGNED_TMP}"
 
 echo "2/3 Signing APK with APK Signature Scheme v2 + v3 (minSdk 28)..."
 "${APKSIGNER}" sign \

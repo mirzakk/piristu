@@ -50,9 +50,8 @@ impl NymOrClusterPlane {
                 rtt_ms: 22,
             }
         } else if gateway_uri.is_some() {
-            PlaneBootstrapState::Bootstrapping {
-                percent: 0,
-                summary: "Connecting optional Nym/Cluster gateway".into(),
+            PlaneBootstrapState::Degraded {
+                reason: "Optional Nym gateway client adapter planned for v1.3 (use configure_live_network for 5-hop PQ-Sphinx clusters)".into(),
             }
         } else {
             PlaneBootstrapState::Disabled

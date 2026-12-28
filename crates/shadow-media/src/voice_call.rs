@@ -481,14 +481,31 @@ impl CbrVoiceCallSession {
             let mut anonymized = self.voice_anonymizer.process_frame_checked(&enf_clean)?;
             fixed.zeroize();
             enf_clean.zeroize();
-            let adpcm = encode_adpcm_frame(&anonymized);
+            let encoded = if self.mode == CallMode::Codec2InvisibleCbr {
+                crate::codec2_voice::encode_codec2_frame(
+                    &anonymized,
+                    crate::codec2_voice::VoiceCodecMode::Codec2_700C,
+                    crate::voice_note::VoiceAnonymizerProfile::Off,
+                )?
+            } else {
+                encode_adpcm_frame(&anonymized)
+            };
             anonymized.zeroize();
-            (false, adpcm)
+            (false, encoded)
         } else {
             let silent = vec![0i16; CBR_FRAME_SAMPLES];
             // Step IIR filter continuity through silence so ENF notches stay primed!
             let _ = self.enf_scrubber.process_pcm_frame_checked(&silent);
-            (true, encode_adpcm_frame(&silent))
+            let encoded = if self.mode == CallMode::Codec2InvisibleCbr {
+                crate::codec2_voice::encode_codec2_frame(
+                    &silent,
+                    crate::codec2_voice::VoiceCodecMode::Codec2_700C,
+                    crate::voice_note::VoiceAnonymizerProfile::Off,
+                )?
+            } else {
+                encode_adpcm_frame(&silent)
+            };
+            (true, encoded)
         };
 
         let payload = CbrAudioPayload {
@@ -581,6 +598,8 @@ impl CbrVoiceCallSession {
         }
         let pcm = if payload.is_comfort_noise {
             vec![0i16; CBR_FRAME_SAMPLES]
+        } else if payload.adpcm_bytes.starts_with(b"SHC2") {
+            crate::codec2_voice::decode_codec2_frame(&payload.adpcm_bytes)?
         } else {
             decode_adpcm_frame(&payload.adpcm_bytes)?
         };
@@ -620,12 +639,13 @@ impl CbrVoiceCallSession {
         }
         if self.jitter_buffer.len() >= self.min_jitter_frames {
             self.next_playout_seq += 1;
-            // Smooth damped crossfade decay of the last played frame (zero harsh audio click!)
+            // Smooth damped crossfade decay from the TAIL of the last played frame (zero click!)
             let mut plc = vec![0i16; CBR_FRAME_SAMPLES];
             let fade_len = (CBR_FRAME_SAMPLES / 4).min(self.last_played_pcm.len());
+            let tail_start = self.last_played_pcm.len().saturating_sub(fade_len);
             for (i, dst) in plc.iter_mut().take(fade_len).enumerate() {
                 let gain = 0.5 * (1.0 - (i as f32) / (fade_len as f32));
-                *dst = ((f32::from(self.last_played_pcm[i])) * gain) as i16;
+                *dst = ((f32::from(self.last_played_pcm[tail_start + i])) * gain) as i16;
             }
             self.last_played_pcm = plc.clone();
             return Some(plc);

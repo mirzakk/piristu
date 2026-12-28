@@ -891,8 +891,11 @@ impl BlindedSlotStore {
                     g.one_shot
                         .values()
                         .filter_map(|q| {
+                            // Canonicalize multi-cell selection by blake3 digest so 2-server XOR-PIR
+                            // replicas stay bit-identical even if cells arrive out of order!
                             q.iter()
-                                .find(|s| s.expires_at >= now)
+                                .filter(|s| s.expires_at >= now)
+                                .min_by_key(|s| *blake3::hash(s.envelope.as_bytes()).as_bytes())
                                 .map(|s| s.envelope.clone())
                         })
                         .collect()
@@ -920,7 +923,12 @@ impl BlindedSlotStore {
                     let ordered: Vec<&WireEnvelope> = g
                         .one_shot
                         .values()
-                        .filter_map(|q| q.iter().find(|s| s.expires_at >= now).map(|s| &s.envelope))
+                        .filter_map(|q| {
+                            q.iter()
+                                .filter(|s| s.expires_at >= now)
+                                .min_by_key(|s| *blake3::hash(s.envelope.as_bytes()).as_bytes())
+                                .map(|s| &s.envelope)
+                        })
                         .collect();
                     let end = bucket_offset
                         .saturating_add(bucket_limit.min(MAX_HOMOMORPHIC_BUCKET_SLOTS))

@@ -24,6 +24,11 @@ CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
 RUSTUP_HOME_DIR="${RUSTUP_HOME:-${HOME}/.rustup}"
 REMAP_FLAGS="--remap-path-prefix=${REPO_ROOT}=/shadow-src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo-home --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup-home -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,relro,-z,now"
 
+if [[ ! -x "${STRIP_BIN}" ]]; then
+  echo "ERROR: llvm-strip not found at ${STRIP_BIN}" >&2
+  exit 1
+fi
+
 cd "${REPO_ROOT}"
 
 build_abi() {
@@ -35,11 +40,15 @@ build_abi() {
   local target_under
   target_under="$(echo "${target}" | tr '-' '_')"
 
+  local abi_flags="${REMAP_FLAGS}"
+  if [[ "${abi}" == "arm64-v8a" || "${abi}" == "x86_64" ]]; then
+    abi_flags="${abi_flags} -C link-arg=-Wl,-z,max-page-size=16384"
+  fi
   export "CARGO_TARGET_${target_upper}_LINKER=${NDK_BIN}/${clang_prefix}-clang"
   export "CC_${target_under}=${NDK_BIN}/${clang_prefix}-clang"
   export "CXX_${target_under}=${NDK_BIN}/${clang_prefix}-clang++"
   export "AR_${target_under}=${NDK_BIN}/llvm-ar"
-  export "CARGO_TARGET_${target_upper}_RUSTFLAGS=${REMAP_FLAGS}"
+  export "CARGO_TARGET_${target_upper}_RUSTFLAGS=${abi_flags}"
 
   echo "==> Building ${target} (${abi})..."
   cargo build --release --locked -p shadow-ffi --target "${target}"

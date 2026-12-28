@@ -162,6 +162,7 @@ fun ProfileAndSettingsScreen(
     onUnblockContact: (String) -> Unit,
     onOpenExpertNetworkSettings: () -> Unit,
     onOpenExpertOmegaShield: () -> Unit,
+    onRefreshAppState: () -> Unit = {},
     onLockAppNow: () -> Unit,
     onEmergencyResetConfirmed: () -> Unit,
 ) {
@@ -394,16 +395,10 @@ fun ProfileAndSettingsScreen(
                 ) {
                     Column {
                         ListItem(
-                            headlineContent = { Text(trEnNow("Kilit Ekranında Mesaj Önizlemesini Gizle", "Hide Lock Screen Message Previews")) },
-                            supportingContent = { Text(trEnNow("Yalnızca \"Yeni mesaj\" gösterir, gönderen ve içerik gizlenir", "Shows only \"New message\", hiding sender and content")) },
+                            headlineContent = { Text(trEnNow("Sıfır-Sızıntılı Nötr Bildirimler (Daima Aktif)", "Zero-Leak Neutral Notifications (Always Active)")) },
+                            supportingContent = { Text(trEnNow("Bildirimlerde asla gönderen adı veya mesaj önizlemesi gösterilmez — kilit ekranı ve Android bildirim geçmişi daima nötr kalır", "Sender names and message previews are never emitted — lock screen and Android notification history stay strictly neutral")) },
                             trailingContent = {
-                                Switch(
-                                    checked = selfProfile.hideNotificationPreviews,
-                                    onCheckedChange = { onUpdateBehaviorPrefs(it, null, null) },
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                onUpdateBehaviorPrefs(!selfProfile.hideNotificationPreviews, null, null)
+                                Icon(Icons.Rounded.Security, contentDescription = null, tint = ext.verifiedGreen)
                             },
                         )
                         HorizontalDivider()
@@ -451,7 +446,7 @@ fun ProfileAndSettingsScreen(
                         Text(trEnNow("Otomatik Kilitlenme Süresi", "Auto-Lock Timeout"), fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
-                                0L to trEnNow("Anında", "Immediately"),
+                                0L to trEnNow("Arka Planda", "On BG"),
                                 60L to trEnNow("1 dk", "1m"),
                                 300L to trEnNow("5 dk", "5m"),
                                 900L to trEnNow("15 dk", "15m"),
@@ -466,7 +461,7 @@ fun ProfileAndSettingsScreen(
 
                         HorizontalDivider()
                         Text(trEn("Ölü-Adam Otomatik İmha Süresi", "Dead-Man Auto-Wipe Inactivity TTL"), fontWeight = FontWeight.Bold)
-                        var selectedDeadman by remember { mutableStateOf<Long?>(selfProfile.deadmanInactivityTtlSecs) }
+                        var selectedDeadman by remember(selfProfile.deadmanInactivityTtlSecs) { mutableStateOf<Long?>(selfProfile.deadmanInactivityTtlSecs) }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
                                 null to trEn("Kapalı", "Off"),
@@ -478,8 +473,11 @@ fun ProfileAndSettingsScreen(
                                     selected = selectedDeadman == secs,
                                     onClick = {
                                         selectedDeadman = secs
-                                        scope.launch(ShadowDispatchers.CryptoIo) {
-                                            ShadowCoreBridge.setDeadmanInactivityTtl(secs)
+                                        scope.launch {
+                                            withContext(ShadowDispatchers.CryptoIo) {
+                                                ShadowCoreBridge.setDeadmanInactivityTtl(secs)
+                                            }
+                                            onRefreshAppState()
                                         }
                                     },
                                     label = { Text(label) },
@@ -488,7 +486,9 @@ fun ProfileAndSettingsScreen(
                         }
 
                         HorizontalDivider()
-                        var usbWipeEnabled by remember { mutableStateOf(DeviceSecurityShield.isUsbWipeWhenLockedEnabled(context)) }
+                        var usbWipeEnabled by remember(selfProfile.usbWipeWhenLocked) {
+                            mutableStateOf(DeviceSecurityShield.isUsbWipeWhenLockedEnabled(context) || selfProfile.usbWipeWhenLocked)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -503,9 +503,32 @@ fun ProfileAndSettingsScreen(
                                 onCheckedChange = { enabled ->
                                     usbWipeEnabled = enabled
                                     DeviceSecurityShield.setUsbWipeWhenLockedEnabled(context, enabled)
-                                    scope.launch(ShadowDispatchers.CryptoIo) {
-                                        ShadowCoreBridge.setUsbWipeWhenLocked(enabled)
+                                    scope.launch {
+                                        withContext(ShadowDispatchers.CryptoIo) {
+                                            ShadowCoreBridge.setUsbWipeWhenLocked(enabled)
+                                        }
+                                        onRefreshAppState()
                                     }
+                                },
+                            )
+                        }
+
+                        HorizontalDivider()
+                        var snatchLockEnabled by remember { mutableStateOf(DeviceSecurityShield.isSnatchLockEnabled(context)) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(trEn("Kapkaç / Ani Hareket Kilidi (Snatch-Lock)", "Anti-Snatch Accelerometer Lock"), fontWeight = FontWeight.Medium)
+                                Text(trEn("Telefon elinizden ani çekildiğinde (>28 m/s²) kasayı anında kilitler ve RAM'i sıfırlar", "Instantly locks vault and zeroizes RAM on sudden grab jerk (>28 m/s²)"), fontSize = 12.sp, color = ext.mutedText)
+                            }
+                            Switch(
+                                checked = snatchLockEnabled,
+                                onCheckedChange = { enabled ->
+                                    snatchLockEnabled = enabled
+                                    DeviceSecurityShield.setSnatchLockEnabled(context, enabled)
                                 },
                             )
                         }
@@ -546,8 +569,11 @@ fun ProfileAndSettingsScreen(
                                 checked = secKbDefault,
                                 onCheckedChange = { enabled ->
                                     secKbDefault = enabled
-                                    scope.launch(ShadowDispatchers.CryptoIo) {
-                                        ShadowCoreBridge.updateSelfProfile(useSecureKeyboardDefault = enabled)
+                                    scope.launch {
+                                        withContext(ShadowDispatchers.CryptoIo) {
+                                            ShadowCoreBridge.updateSelfProfile(useSecureKeyboardDefault = enabled)
+                                        }
+                                        onRefreshAppState()
                                     }
                                 },
                             )
@@ -576,8 +602,11 @@ fun ProfileAndSettingsScreen(
                                 checked = !allowExport,
                                 onCheckedChange = { locked ->
                                     allowExport = !locked
-                                    scope.launch(ShadowDispatchers.CryptoIo) {
-                                        ShadowCoreBridge.updateSelfProfile(allowPlaintextMediaExport = !locked)
+                                    scope.launch {
+                                        withContext(ShadowDispatchers.CryptoIo) {
+                                            ShadowCoreBridge.updateSelfProfile(allowPlaintextMediaExport = !locked)
+                                        }
+                                        onRefreshAppState()
                                     }
                                 },
                             )
@@ -601,8 +630,11 @@ fun ProfileAndSettingsScreen(
                                         selected = voiceCodec == id,
                                         onClick = {
                                             voiceCodec = id
-                                            scope.launch(ShadowDispatchers.CryptoIo) {
-                                                ShadowCoreBridge.updateSelfProfile(voiceCodecMode = id)
+                                            scope.launch {
+                                                withContext(ShadowDispatchers.CryptoIo) {
+                                                    ShadowCoreBridge.updateSelfProfile(voiceCodecMode = id)
+                                                }
+                                                onRefreshAppState()
                                             }
                                         },
                                         label = { Text(lbl, fontSize = 11.sp) },
@@ -771,11 +803,70 @@ fun ProfileAndSettingsScreen(
             var statusBanner by remember { mutableStateOf<String?>(null) }
             var linkedDevices by remember { mutableStateOf<List<UiLinkedDevice>>(emptyList()) }
             var newDeviceName by remember { mutableStateOf("") }
+            var lastLinkedSyncKey by remember { mutableStateOf<Pair<String, String>?>(null) }
             var recoveryExport by remember { mutableStateOf<UiRecoveryExport?>(null) }
+            var showRecoveryRestoreDialog by remember { mutableStateOf(false) }
+            var recoveryBundleToRestore by remember { mutableStateOf<String?>(null) }
+            var recoveryShare1 by remember { mutableStateOf("") }
+            var recoveryShare2 by remember { mutableStateOf("") }
 
             androidx.compose.runtime.LaunchedEffect(Unit) {
                 linkedDevices = withContext(ShadowDispatchers.CryptoIo) {
                     ShadowCoreBridge.listLinkedDevices()
+                }
+            }
+
+            val exportRecoveryBundleLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("application/octet-stream")
+            ) { uri ->
+                VaultSessionManager.markSystemPickerFinished()
+                val bundle = recoveryExport?.bundleB64
+                if (uri != null && !bundle.isNullOrBlank()) {
+                    scope.launch {
+                        val saved = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val decoded = Base64.decode(bundle, Base64.DEFAULT)
+                                try {
+                                    context.contentResolver.openOutputStream(uri)?.use { it.write(decoded) } != null
+                                } finally {
+                                    decoded.fill(0)
+                                }
+                            }.getOrDefault(false)
+                        }
+                        statusBanner = if (saved) {
+                            trEnNow("✓ .shdw-recovery paketi kaydedildi. En az 2 Shamir payını ayrı yerlerde saklayın.", "✓ .shdw-recovery bundle saved. Store at least 2 Shamir shares separately.")
+                        } else {
+                            trEnNow("Kurtarma paketi yazılamadı.", "Failed to write recovery bundle.")
+                        }
+                    }
+                }
+            }
+
+            val importRecoveryBundleLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                VaultSessionManager.markSystemPickerFinished()
+                if (uri != null) {
+                    scope.launch {
+                        val b64 = withContext(Dispatchers.IO) {
+                            runCatching {
+                                context.contentResolver.openInputStream(uri)?.use { stream ->
+                                    val raw = readBoundedProfileStream(stream, 64 * 1024 * 1024) ?: return@use null
+                                    try {
+                                        Base64.encodeToString(raw, Base64.NO_WRAP)
+                                    } finally {
+                                        raw.fill(0)
+                                    }
+                                }
+                            }.getOrNull()
+                        }
+                        if (!b64.isNullOrBlank()) {
+                            recoveryBundleToRestore = b64
+                            showRecoveryRestoreDialog = true
+                        } else {
+                            statusBanner = trEnNow("Kurtarma paketi okunamadı.", "Could not read recovery bundle.")
+                        }
+                    }
                 }
             }
 
@@ -841,6 +932,7 @@ fun ProfileAndSettingsScreen(
                                 ShadowCoreBridge.importBackupShdw(b64, passCopy)
                             }
                             statusBanner = if (resp.optString("status") == "ok") {
+                                onRefreshAppState()
                                 trEnNow("Yedek başarıyla geri yüklendi.", "Backup restored successfully.")
                             } else {
                                 resp.optString("message", trEnNow("Parola hatalı veya dosya bozuk.", "Incorrect passphrase or corrupted backup file."))
@@ -893,8 +985,14 @@ fun ProfileAndSettingsScreen(
                                     if (name.isNotEmpty()) {
                                         newDeviceName = ""
                                         scope.launch {
-                                            withContext(ShadowDispatchers.CryptoIo) {
+                                            val resp = withContext(ShadowDispatchers.CryptoIo) {
                                                 ShadowCoreBridge.linkSecondaryDevice(name)
+                                            }
+                                            val d = resp.optJSONObject("data")
+                                            val devId = d?.optString("device_id_hex").orEmpty()
+                                            val syncKey = d?.optString("sync_key_hex").orEmpty()
+                                            if (devId.isNotBlank() && syncKey.isNotBlank()) {
+                                                lastLinkedSyncKey = devId to syncKey
                                             }
                                             linkedDevices = withContext(ShadowDispatchers.CryptoIo) {
                                                 ShadowCoreBridge.listLinkedDevices()
@@ -903,6 +1001,27 @@ fun ProfileAndSettingsScreen(
                                     }
                                 }
                             ) { Text(trEnNow("Ekle", "Add")) }
+                        }
+                        lastLinkedSyncKey?.let { (devId, syncKey) ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        trEnNow("Yeni Cihaz Eşitleme Anahtarı", "New Device Sync Key"),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                    )
+                                    Text("ID: ${devId.take(16)}…", fontSize = 11.sp, color = ext.mutedText)
+                                    Text("Key: ${syncKey.take(24)}…", fontSize = 11.sp, color = ext.mutedText)
+                                    TextButton(onClick = {
+                                        org.shadow.app.security.ClipboardGuard.copySensitive(context, "piristu_device_sync_key", "$devId:$syncKey")
+                                        statusBanner = trEnNow("Cihaz eşitleme anahtarı panoya kopyalandı (30 sn).", "Device sync key copied to clipboard (30s).")
+                                    }) { Text(trEnNow("Tam Anahtarı Kopyala", "Copy Full Sync Key"), fontSize = 11.sp) }
+                                }
+                            }
                         }
                         linkedDevices.forEach { dev ->
                             Row(
@@ -992,6 +1111,15 @@ fun ProfileAndSettingsScreen(
                         ) { Text(trEnNow("Shamir (2/3) Cihaz Taşıma Payları Üret", "Generate Shamir (2/3) Recovery Shares")) }
                         recoveryExport?.let { rec ->
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = {
+                                        VaultSessionManager.markSystemPickerLaunched()
+                                        exportRecoveryBundleLauncher.launch("piristu-kurtarma.shdw-recovery")
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(trEnNow(".shdw-recovery Paketini Kaydet (Zorunlu)", "Save .shdw-recovery Bundle (Required)"), fontSize = 12.sp)
+                                }
                                 rec.sharesB64.forEachIndexed { idx, fullShare ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1015,11 +1143,74 @@ fun ProfileAndSettingsScreen(
                                 }
                             }
                         }
+                        OutlinedButton(
+                            onClick = {
+                                VaultSessionManager.markSystemPickerLaunched()
+                                importRecoveryBundleLauncher.launch(arrayOf("*/*"))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("Shamir (2/3) Paylarla Geri Yükle", "Restore With Shamir (2/3) Shares")) }
                         if (statusBanner != null) {
                             Text(statusBanner!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
+            }
+            if (showRecoveryRestoreDialog && !recoveryBundleToRestore.isNullOrBlank()) {
+                AlertDialog(
+                    onDismissRequest = { showRecoveryRestoreDialog = false },
+                    title = { Text(trEnNow("Shamir (2/3) ile Geri Yükle", "Restore via Shamir (2/3)"), fontWeight = FontWeight.Bold) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                trEnNow("Üretilen 3 paydan herhangi 2 tanesini aşağıya yapıştırın:", "Paste any 2 of your 3 Shamir recovery shares:"),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            OutlinedTextField(
+                                value = recoveryShare1,
+                                onValueChange = { recoveryShare1 = it },
+                                label = { Text(trEnNow("1. Shamir Payı (Base64)", "Share #1 (Base64)")) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = recoveryShare2,
+                                onValueChange = { recoveryShare2 = it },
+                                label = { Text(trEnNow("2. Shamir Payı (Base64)", "Share #2 (Base64)")) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            enabled = recoveryShare1.trim().length >= 16 && recoveryShare2.trim().length >= 16,
+                            onClick = {
+                                val b = recoveryBundleToRestore!!
+                                val s1 = recoveryShare1.trim()
+                                val s2 = recoveryShare2.trim()
+                                showRecoveryRestoreDialog = false
+                                recoveryShare1 = ""
+                                recoveryShare2 = ""
+                                recoveryBundleToRestore = null
+                                scope.launch {
+                                    val r = withContext(ShadowDispatchers.CryptoIo) {
+                                        ShadowCoreBridge.importFromRecoveryShares(b, listOf(s1, s2))
+                                    }
+                                    if (r.optString("status") == "ok") {
+                                        onRefreshAppState()
+                                        statusBanner = trEnNow("✓ Shamir (2/3) kurtarma tamamlandı!", "✓ Shamir (2/3) recovery completed!")
+                                    } else {
+                                        statusBanner = r.optString("message", trEnNow("Kurtarma başarısız (paylar veya paket hatalı).", "Recovery failed (invalid shares or bundle)."))
+                                    }
+                                }
+                            },
+                        ) { Text(trEnNow("Kurtar", "Recover")) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showRecoveryRestoreDialog = false }) { Text(trEnNow("İptal", "Cancel")) }
+                    },
+                )
             }
             return
         }
@@ -1251,7 +1442,7 @@ fun ProfileAndSettingsScreen(
         QrProfileCardDialog(
             title = selfProfile.displayName,
             subtitle = trEnNow("Arkadaşlarınız bu sabit QR kodu okutarak veya kısa bağlantıyla size güvenle ulaşabilir.", "Friends can scan this static QR code or use your short invite link to pair securely."),
-            payloadUri = inviteBundle?.uri ?: "shadow://invite/hazirlaniyor",
+            payloadUri = inviteBundle?.uri ?: "",
             offlineCardUri = inviteBundle?.offlineUri,
             ownerName = selfProfile.displayName,
             onScanCode = onOpenQrScanner,

@@ -191,7 +191,7 @@ fun ShadowAppRoot(
     }
     var omegaStatus by remember {
         mutableStateOf(
-            UiOmegaDefenseStatus("", "", emptyList(), emptyList(), emptyList(), emptyList(), false, false, false, false, 0, 0, 0)
+            UiOmegaDefenseStatus("", "", emptyList(), emptyList(), emptyList(), emptyList(), false, false, false, false, 0, 0, false, 0)
         )
     }
     var threatReport by remember { mutableStateOf<DeviceThreatReport?>(null) }
@@ -386,6 +386,25 @@ fun ShadowAppRoot(
         val extracted = SecureMediaAndNfcManager.extractPairingUri(rawUri) ?: rawUri.trim()
         val kind = SecureMediaAndNfcManager.classifyPairingUri(extracted)
         scope.launch {
+            if (kind == SecureMediaAndNfcManager.PairingUriKind.AIRGAP_DROPLET) {
+                val r = withContext(ShadowDispatchers.CryptoIo) {
+                    ShadowCoreBridge.ingestAirGapQrDroplet(extracted)
+                }
+                if (r.optString("status") == "ok") {
+                    val d = r.optJSONObject("data")
+                    val complete = d?.optBoolean("complete", false) ?: false
+                    val collected = d?.optInt("collected_rank", 0) ?: 0
+                    val needed = d?.optInt("needed_k", 1) ?: 1
+                    showUserToast(
+                        if (complete) trEnNow("✓ Air-Gap QR paketi birleştirildi ve işlendi!", "✓ Air-Gap QR bundle reconstructed & processed!")
+                        else trEnNow("Air-Gap QR karesi alındı ($collected/$needed) — kalan kareleri tarayın.", "Air-Gap QR droplet received ($collected/$needed) — scan remaining frames.")
+                    )
+                    if (complete) launchCryptoRefresh()
+                } else {
+                    showUserToast(trEnNow("Air-Gap QR hatası: ${r.optString("message")}", "Air-Gap QR error: ${r.optString("message")}"))
+                }
+                return@launch
+            }
             val resp = withContext(ShadowDispatchers.CryptoIo) {
                 when (kind) {
                     SecureMediaAndNfcManager.PairingUriKind.GROUP_COMPACT,
@@ -484,7 +503,11 @@ fun ShadowAppRoot(
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         val spoolPath = File(vaultDir, "spool.enc").absolutePath
-        val netCacheDir = File(context.filesDir, "public_net_cache").absolutePath
+        // Store Arti Tor consensus/guard cache inside `vaultDir/public_net_cache` so:
+        // 1. Re-unlocking after lock reuses the EXACT same warm Tor consensus cache (`service.rs:from_vault`)
+        //    instead of triggering a cold 30-60s Tor bootstrap on every unlock!
+        // 2. Emergency Panic Wipe (`vaultDir.deleteRecursively()`) cleanly shreds all Tor cache files too!
+        val netCacheDir = File(vaultDir, "public_net_cache").absolutePath
         withContext(ShadowDispatchers.CryptoIo) {
             val rnd = ByteArray(64)
             SecureRandom().nextBytes(rnd)
@@ -493,7 +516,7 @@ fun ShadowAppRoot(
             ShadowCoreBridge.drainLockedSpooler(spoolPath)
             val prof = ShadowCoreBridge.getSelfProfile()
             val omega = ShadowCoreBridge.fetchOmegaDefenseStatus()
-            if (!prof.globalZeroServerEnabled && !omega.isLiveNetwork) {
+            if (!prof.globalZeroServerEnabled && !omega.isLiveNetwork && omega.isolationRole != "OfflineAirGappedVault") {
                 ShadowCoreBridge.enableGlobalZeroServerNet(
                     profile = "tor_only",
                     pluggableTransport = "direct",
@@ -776,13 +799,28 @@ fun ShadowAppRoot(
                                         fastKdfDev = false,
                                     )
                                     if (initResp.optString("status") == "ok") {
-                                        if (!profileDraft.restoreShdwB64.isNullOrBlank() &&
+                                        if (!profileDraft.restoreRecoveryBundleB64.isNullOrBlank() &&
+                                            profileDraft.restoreRecoveryShares.size >= 2
+                                        ) {
+                                            val recResp = ShadowCoreBridge.importFromRecoveryShares(
+                                                profileDraft.restoreRecoveryBundleB64,
+                                                profileDraft.restoreRecoveryShares,
+                                            )
+                                            if (recResp.optString("status") != "ok") {
+                                                ShadowCoreBridge.lockAndZeroizeNative()
+                                                return@runCatching recResp
+                                            }
+                                        } else if (!profileDraft.restoreShdwB64.isNullOrBlank() &&
                                             !profileDraft.restoreShdwPassphrase.isNullOrBlank()
                                         ) {
-                                            ShadowCoreBridge.importBackupShdw(
+                                            val impResp = ShadowCoreBridge.importBackupShdw(
                                                 profileDraft.restoreShdwB64,
                                                 profileDraft.restoreShdwPassphrase,
                                             )
+                                            if (impResp.optString("status") != "ok") {
+                                                ShadowCoreBridge.lockAndZeroizeNative()
+                                                return@runCatching impResp
+                                            }
                                         } else {
                                             ShadowCoreBridge.updateSelfProfile(
                                                 displayName = profileDraft.displayName,
@@ -889,6 +927,7 @@ fun ShadowAppRoot(
                 val callerName = caller?.displayName ?: trEnNow("Gelen Arama", "Incoming Call")
                 IncomingCallOverlay(
                     callerName = callerName,
+                    callVibrationEnabled = selfProfile.callVibrationEnabled,
                     onAccept = {
                         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                             callAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -942,7 +981,14 @@ fun ShadowAppRoot(
                         activeCall = curCall.copy(speakerOn = next)
                         AudioCbrEngine.setSpeakerphone(context, next)
                     },
-                    onTogglePttMode = { activeCall = curCall.copy(pttMode = !curCall.pttMode) },
+                    onTogglePttMode = {
+                        val nextPtt = !curCall.pttMode
+                        activeCallPttTx = false
+                        activeCall = curCall.copy(pttMode = nextPtt)
+                        scope.launch(ShadowDispatchers.CryptoIo) {
+                            ShadowCoreBridge.setCallPttTransmitting(curCall.callIdHex, false)
+                        }
+                    },
                     onPttTransmittingChanged = { tx ->
                         activeCallPttTx = tx
                         scope.launch(ShadowDispatchers.CryptoIo) {
@@ -1005,6 +1051,8 @@ fun ShadowAppRoot(
                             OmegaDefenseScreen(
                                 status = omegaStatus,
                                 isGlobalZeroServer = selfProfile.globalZeroServerEnabled,
+                                initialGlobalNetProfile = selfProfile.globalNetProfile,
+                                initialGlobalPtMode = selfProfile.globalPluggableTransport,
                                 onSelectIsolationRole = { role ->
                                     launchCryptoRefresh { ShadowCoreBridge.setAirGapRole(role) }
                                 },
@@ -1101,11 +1149,11 @@ fun ShadowAppRoot(
                             launchCryptoRefresh { ShadowCoreBridge.updateGroupInfo(it, title, desc) }
                         }
                     },
-                    onCreateGroupJoinBundle = {
+                    onCreateGroupJoinBundle = { reuseExisting ->
                         val gid = currentConv.groupIdHex
                         if (gid == null) null
                         else withContext(ShadowDispatchers.CryptoIo) {
-                            ShadowCoreBridge.createGroupJoinLinkBundle(gid, 86_400L, 25)
+                            ShadowCoreBridge.createGroupJoinLinkBundle(gid, 86_400L, 25, reuseExisting = reuseExisting)
                         }
                     },
                     onRemoveGroupMember = { leafIdx ->
@@ -1206,9 +1254,27 @@ fun ShadowAppRoot(
                     onSendGroupPttPcm = { pcm ->
                         currentConv.groupIdHex?.let { gid ->
                             scope.launch(ShadowDispatchers.CryptoIo) {
-                                ShadowCoreBridge.sendGroupPttFrame(gid, pcm)
+                                try {
+                                    if (pcm == null || pcm.isEmpty()) {
+                                        ShadowCoreBridge.sendGroupPttFrame(gid, null)
+                                    } else {
+                                        var off = 0
+                                        while (off < pcm.size) {
+                                            val end = (off + 6400).coerceAtMost(pcm.size)
+                                            val chunk = pcm.copyOfRange(off, end)
+                                            try {
+                                                ShadowCoreBridge.sendGroupPttFrame(gid, chunk)
+                                            } finally {
+                                                chunk.fill(0)
+                                            }
+                                            off = end
+                                        }
+                                    }
+                                } finally {
+                                    pcm?.fill(0)
+                                }
                             }
-                        }
+                        } ?: pcm?.fill(0)
                     },
                     onGenerateShareInviteUri = {
                         withContext(ShadowDispatchers.CryptoIo) {
@@ -1238,7 +1304,21 @@ fun ShadowAppRoot(
                         launchCryptoRefresh { ShadowCoreBridge.editMessage(currentConv.idHex, msgId, newText) }
                     },
                     onSendVoiceNote = { pcm, anon ->
-                        launchCryptoRefresh { ShadowCoreBridge.sendVoiceNote(currentConv.idHex, pcm, anon) }
+                        launchCryptoRefresh {
+                            try {
+                                val r = ShadowCoreBridge.sendVoiceNote(currentConv.idHex, pcm, anon)
+                                if (r.optString("status") == "error") {
+                                    showUserToast(
+                                        trEnNow(
+                                            "Sesli mesaj gönderilemedi: ${r.optString("message", "Ağ hatası")}",
+                                            "Failed to send voice note: ${r.optString("message", "Network error")}"
+                                        )
+                                    )
+                                }
+                            } finally {
+                                pcm.fill(0)
+                            }
+                        }
                     },
                     onSendFileBytes = { bytes, filename, caption ->
                         scope.launch {
@@ -1501,7 +1581,10 @@ fun ShadowAppRoot(
                                     selectedTab = 3
                                     openAddContactSheetTrigger = true
                                 },
-                                onOpenCreateGroup = { showCreateGroupDialog = true },
+                                onOpenCreateGroup = {
+                                    lastCreatedGroupJoinBundle = null
+                                    showCreateGroupDialog = true
+                                },
                                 onOpenCameraStory = { selectedTab = 1 },
                             )
 
@@ -1509,23 +1592,11 @@ fun ShadowAppRoot(
                                 selfProfile = selfProfile,
                                 stories = stories,
                                 onPostStory = { text, palette, photoBytes ->
-                                    scope.launch {
-                                        val cleanPhoto = if (photoBytes != null) {
-                                            val sanitized = IsolatedCdrService.sanitizeInIsolatedSandbox(context, photoBytes, "story.png")
-                                            photoBytes.fill(0)
-                                            if (sanitized == null || sanitized.isEmpty()) {
-                                                android.widget.Toast.makeText(
-                                                    context,
-                                                    trEnNow("Hikaye fotoğrafı CDR güvenlik taramasından geçemedi", "Story photo failed isolated CDR security check"),
-                                                    android.widget.Toast.LENGTH_LONG
-                                                ).show()
-                                                return@launch
-                                            }
-                                            sanitized
-                                        } else null
-                                        launchCryptoRefresh {
-                                            ShadowCoreBridge.postStory(text, palette, cleanPhoto)
-                                            cleanPhoto?.fill(0)
+                                    launchCryptoRefresh {
+                                        try {
+                                            ShadowCoreBridge.postStory(text, palette, photoBytes)
+                                        } finally {
+                                            photoBytes?.fill(0)
                                         }
                                     }
                                 },
@@ -1539,6 +1610,8 @@ fun ShadowAppRoot(
                                     val dmConv = conversations.firstOrNull { it.contactIdHex == authorCid }
                                     if (dmConv != null) {
                                         launchCryptoRefresh { ShadowCoreBridge.sendText(dmConv.idHex, replyText) }
+                                    } else {
+                                        showUserToast(trEnNow("Bu kişiyle aktif bir sohbet bulunamadı.", "No active chat found with this contact."))
                                     }
                                 },
                             )
@@ -1576,6 +1649,8 @@ fun ShadowAppRoot(
                                         showingChatInfo = false
                                         loadedMsgLimit = 50
                                         launchCryptoRefresh()
+                                    } else {
+                                        showUserToast(trEnNow("Bu kişiyle sohbet bulunamadı.", "Chat not found for this contact."))
                                     }
                                 },
                                 onOpenContactInfo = { contact ->
@@ -1584,6 +1659,8 @@ fun ShadowAppRoot(
                                         openConv = dm
                                         showingChatInfo = true
                                         launchCryptoRefresh()
+                                    } else {
+                                        showUserToast(trEnNow("Kişi bilgisi bulunamadı.", "Contact info not found."))
                                     }
                                 },
                                 onStartVoiceCall = { cid ->
@@ -1668,6 +1745,7 @@ fun ShadowAppRoot(
                                 },
                                 onOpenExpertNetworkSettings = { expertOverlay = ExpertOverlay.NetworkSettings },
                                 onOpenExpertOmegaShield = { expertOverlay = ExpertOverlay.OmegaShield },
+                                onRefreshAppState = { launchCryptoRefresh() },
                                 onLockAppNow = { VaultSessionManager.lockAndZeroizeImmediately(context) },
                                 onEmergencyResetConfirmed = {
                                     VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
@@ -1719,7 +1797,10 @@ fun ShadowAppRoot(
                     onJoinGroupViaLink = { uri ->
                         handleAcceptPairingUri(uri, null, qrVerified = false)
                     },
-                    onDismiss = { showCreateGroupDialog = false },
+                    onDismiss = {
+                        showCreateGroupDialog = false
+                        lastCreatedGroupJoinBundle = null
+                    },
                 )
             }
         }

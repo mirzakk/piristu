@@ -173,13 +173,13 @@ fun CreateOrJoinGroupDialog(
         return
     }
 
-    if (showShareQr && lastCreatedJoinBundle != null) {
+    if (showShareQr) {
         QrProfileCardDialog(
             title = trEnNow("Grup Davet Kartı", "Group Invite Card"),
             subtitle = trEnNow("Katılmasını istediğiniz kişilere bu sabit QR kodu gösterin veya kısa bağlantıyı paylaşın.", "Show this static QR code or share the short invite link so others can join."),
-            payloadUri = lastCreatedJoinBundle.uri,
-            offlineCardUri = lastCreatedJoinBundle.offlineUri,
-            ownerName = lastCreatedJoinBundle.displayName.ifBlank { null },
+            payloadUri = lastCreatedJoinBundle?.uri ?: "",
+            offlineCardUri = lastCreatedJoinBundle?.offlineUri,
+            ownerName = lastCreatedJoinBundle?.displayName?.ifBlank { title.trim().ifBlank { null } },
             onDismiss = {
                 showShareQr = false
                 onDismiss()
@@ -337,7 +337,7 @@ fun CreateOrJoinGroupDialog(
                 onClick = {
                     if (mode == 0 && title.trim().isNotEmpty()) {
                         onCreateGroup(title.trim(), description.trim())
-                        onDismiss()
+                        showShareQr = true
                     } else if (mode == 1 && joinLink.trim().isNotEmpty()) {
                         val extracted = SecureMediaAndNfcManager.extractPairingUri(joinLink) ?: joinLink.trim()
                         onJoinGroupViaLink(extracted)

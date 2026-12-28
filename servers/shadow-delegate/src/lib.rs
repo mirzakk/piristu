@@ -494,6 +494,12 @@ impl ObliviousDelegateEngine {
         }
         st.share_eviction_order.push_back(client_epoch);
         st.total_shares += 1;
+        // Prevent unbounded eviction-order queue growth under single-epoch overwrite floods!
+        if st.share_eviction_order.len() > DELEGATE_MAX_THRESHOLD_SHARES * 2 {
+            let live_keys: std::collections::HashSet<BlindedEpochId> =
+                st.threshold_shares.keys().copied().collect();
+            st.share_eviction_order.retain(|k| live_keys.contains(k));
+        }
         Ok(())
     }
 

@@ -108,6 +108,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -396,19 +397,25 @@ fun ConversationScreen(
         val target = pendingSaveFileMsg
         pendingSaveFileMsg = null
         if (destUri != null && target != null) {
-            scope.launch(ShadowDispatchers.CryptoIo) {
-                val bytes = ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, target.idHex)
-                if (bytes != null) {
-                    try {
-                        runCatching {
-                            context.contentResolver.openOutputStream(destUri)?.use { out ->
-                                out.write(bytes)
-                            }
+            scope.launch {
+                val ok = withContext(ShadowDispatchers.CryptoIo) {
+                    val bytes = ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, target.idHex)
+                    if (bytes != null) {
+                        try {
+                            runCatching {
+                                context.contentResolver.openOutputStream(destUri)?.use { out ->
+                                    out.write(bytes)
+                                } != null
+                            }.getOrDefault(false)
+                        } finally {
+                            bytes.fill(0)
                         }
-                    } finally {
-                        bytes.fill(0)
-                    }
+                    } else false
                 }
+                snackbarHostState.showSnackbar(
+                    if (ok) trEnLang(currentLang, "✓ Dosya kaydedildi.", "✓ File saved.")
+                    else trEnLang(currentLang, "Dosya çözülemedi veya kaydedilemedi.", "File could not be decrypted or saved.")
+                )
             }
         }
     }
@@ -563,6 +570,10 @@ fun ConversationScreen(
                         if (!conversation.isSavedMessages) {
                             if (conversation.isGroup) {
                                 IconButton(onClick = {
+                                    if (!groupPttActive && !hasAudioPerm) {
+                                        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        return@IconButton
+                                    }
                                     groupPttActive = !groupPttActive
                                     if (groupPttActive) onStartGroupPtt()
                                 }) {
@@ -869,6 +880,8 @@ fun ConversationScreen(
                                                 scope = scope,
                                                 maxSeconds = 60,
                                                 onComplete = { pcm ->
+                                                    isRecordingVoice = false
+                                                    voiceCaptureHandle = null
                                                     if (pcm.isNotEmpty()) {
                                                         onSendVoiceNote(pcm, anonymizeVoiceNote)
                                                     }
@@ -1050,7 +1063,7 @@ fun ConversationScreen(
                                         snackbarHostState.showSnackbar(
                                             trEnLang(
                                                 currentLang,
-                                                trEnNow("Sesli mesaj indirilemedi veya çözülemedi.", "Could not download or decrypt voice message."),
+                                                "Sesli mesaj indirilemedi veya çözülemedi.",
                                                 "Voice note could not be downloaded or decoded."
                                             )
                                         )
@@ -1062,6 +1075,7 @@ fun ConversationScreen(
                                         speedMultiplier = playbackSpeed,
                                         onProgress = { p -> playbackProgress = p },
                                         onCompleted = {
+                                            realPcm.fill(0)
                                             playingMsgId = null
                                             playbackProgress = 0f
                                         },
@@ -1101,7 +1115,7 @@ fun ConversationScreen(
                                             } else {
                                                 trEnLang(
                                                     currentLang,
-                                                    trEnNow("🛡️ Sıfır-Dışa-Aktarım Koruması Aktif\n\nDosya: $fname (${formatReadableBytes(bytes.size.toLong())})\nBu dosya yalnızca şifreli kasa belleğinde doğrulandı (BLAKE3 Merkle ✓). Dışa aktarma (/Downloads) güvenlik amacıyla varsayılan olarak kilitlidir; gerekirse Ayarlar > Gizlilik bölümünden açabilirsiniz.", "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified strictly in encrypted vault RAM (BLAKE3 Merkle ✓). Exporting to /Downloads is locked by default for forensic safety; you can override this in Settings > Privacy."),
+                                                    "🛡️ Sıfır-Dışa-Aktarım Koruması Aktif\n\nDosya: $fname (${formatReadableBytes(bytes.size.toLong())})\nBu dosya yalnızca şifreli kasa belleğinde doğrulandı (BLAKE3 Merkle ✓). Dışa aktarma (/Downloads) güvenlik amacıyla varsayılan olarak kilitlidir; gerekirse Ayarlar > Gizlilik bölümünden açabilirsiniz.",
                                                     "🛡️ Zero-Export Protection Active\n\nFile: $fname (${formatReadableBytes(bytes.size.toLong())})\nVerified in volatile vault RAM (BLAKE3 Merkle ✓). Plaintext /Downloads export is locked by default; unlock in Settings > Privacy if needed."
                                                 )
                                             }
@@ -1119,7 +1133,8 @@ fun ConversationScreen(
                             if (idx >= 0) scope.launch { listState.animateScrollToItem(idx) }
                         },
                         onToggleReactionPill = { emoji ->
-                            onReactMessage(msg.idHex, emoji, true)
+                            val selfAlreadyReacted = emoji in msg.selfReactions
+                            onReactMessage(msg.idHex, emoji, selfAlreadyReacted)
                         },
                         onVotePollOption = { optIdx ->
                             val current = localPollSelections[msg.idHex] ?: pollTally?.selfSelected.orEmpty()
@@ -1156,7 +1171,7 @@ fun ConversationScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     QuickEmojis.forEach { emoji ->
-                        val alreadyHas = emoji in target.reactions
+                        val alreadyHas = emoji in target.selfReactions
                         Surface(
                             shape = CircleShape,
                             color = if (alreadyHas) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
@@ -1329,19 +1344,21 @@ fun ConversationScreen(
         }
     }
 
-    // Poll Builder Dialog
+    // Poll Builder Dialog (supports 2..6 dynamic options with live validation!)
     if (showPollBuilder) {
         var q by remember { mutableStateOf("") }
-        var opt1 by remember { mutableStateOf("") }
-        var opt2 by remember { mutableStateOf("") }
-        var opt3 by remember { mutableStateOf("") }
+        val optionsList = remember { mutableStateListOf("", "", "") }
         var multi by remember { mutableStateOf(false) }
+        val validOpts = optionsList.map { it.trim() }.filter { it.isNotEmpty() }
 
         AlertDialog(
             onDismissRequest = { showPollBuilder = false },
             title = { Text(trEnNow("Yeni Anket", "New Poll"), fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     OutlinedTextField(
                         value = q,
                         onValueChange = { q = it },
@@ -1349,24 +1366,30 @@ fun ConversationScreen(
                         placeholder = { Text(trEnNow("Örn. Akşam nerede buluşalım?", "e.g., Where should we meet tonight?")) },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = opt1,
-                        onValueChange = { opt1 = it },
-                        label = { Text(trEnNow("1. Seçenek", "Option 1")) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = opt2,
-                        onValueChange = { opt2 = it },
-                        label = { Text(trEnNow("2. Seçenek", "Option 2")) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = opt3,
-                        onValueChange = { opt3 = it },
-                        label = { Text(trEnNow("3. Seçenek (İsteğe bağlı)", "Option 3 (Optional)")) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    optionsList.forEachIndexed { idx, value ->
+                        OutlinedTextField(
+                            value = value,
+                            onValueChange = { optionsList[idx] = it },
+                            label = {
+                                Text(
+                                    if (idx < 2) trEnNow("${idx + 1}. Seçenek", "Option ${idx + 1}")
+                                    else trEnNow("${idx + 1}. Seçenek (İsteğe bağlı)", "Option ${idx + 1} (Optional)")
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (optionsList.size < 6) {
+                        TextButton(
+                            onClick = { optionsList.add("") },
+                            modifier = Modifier.align(Alignment.Start),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(trEnNow("Seçenek Ekle (${optionsList.size}/6)", "Add Option (${optionsList.size}/6)"))
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1379,12 +1402,10 @@ fun ConversationScreen(
             },
             confirmButton = {
                 Button(
+                    enabled = q.trim().isNotEmpty() && validOpts.size >= 2,
                     onClick = {
-                        val opts = listOf(opt1, opt2, opt3).map { it.trim() }.filter { it.isNotEmpty() }
-                        if (q.trim().isNotEmpty() && opts.size >= 2) {
-                            onSendPoll(q.trim(), opts, multi)
-                            showPollBuilder = false
-                        }
+                        onSendPoll(q.trim(), validOpts, multi)
+                        showPollBuilder = false
                     },
                 ) { Text(trEnNow("Anketi Gönder", "Send Poll")) }
             },
@@ -1645,7 +1666,7 @@ fun ConversationScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         trEn(
-                            trEnNow("Göndermek üzere olduğunuz metinde kimlik/konum ifşa edebilecek öğeler algılandı:", "Potential identity or location leaks were detected in your message:"),
+                            "Göndermek üzere olduğunuz metinde kimlik/konum ifşa edebilecek öğeler algılandı:",
                             "Potential identity/location leaks detected in your draft before sending:"
                         ),
                         style = MaterialTheme.typography.bodySmall,
@@ -2078,9 +2099,12 @@ private fun readBoundedAttachmentBytes(stream: java.io.InputStream, maxBytes: In
 
 private fun resolveDisplayFilename(context: Context, uri: android.net.Uri): String? {
     return runCatching {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        val cursor = context.contentResolver.query(uri, null, null, null, null) ?: return@runCatching null
+        try {
             val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        } finally {
+            cursor.close()
         }
     }.getOrNull()
 }

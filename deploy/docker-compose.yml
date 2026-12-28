@@ -15,11 +15,13 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-mixnode
-    image: piristu-mixnode:1.1.0
+    image: piristu-mixnode:1.2.0
     container_name: piristu-mixnode
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
+    mem_limit: 512m
+    pids_limit: 128
     cap_drop:
       - ALL
     cap_add:
@@ -56,11 +58,13 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-box
-    image: piristu-box:1.1.0
+    image: piristu-box:1.2.0
     container_name: piristu-box
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
+    mem_limit: 512m
+    pids_limit: 128
     cap_drop:
       - ALL
     cap_add:
@@ -96,11 +100,13 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.shadow-delegate
-    image: piristu-delegate:1.1.0
+    image: piristu-delegate:1.2.0
     container_name: piristu-delegate
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
+    mem_limit: 256m
+    pids_limit: 128
     cap_drop:
       - ALL
     cap_add:

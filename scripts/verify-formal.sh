@@ -13,7 +13,7 @@ while IFS= read -r -d '' f; do
   if [[ "$f" == *"shadow-memlock"* || "$f" == *"shadow-ffi"* ]]; then
     echo "OK (exempt=true)  :: $f"
   else
-    if ! grep -q 'forbid(unsafe_code)' "$f"; then
+    if ! grep -Eq '^[[:space:]]*#!\[forbid\(unsafe_code\)\]' "$f"; then
       echo "ERROR: MISSING #![forbid(unsafe_code)] in $f" >&2
       exit 1
     fi
@@ -36,7 +36,7 @@ cargo test --workspace --all-targets --locked -j 4
 CARGO_PROFILE_RELEASE_LTO=thin cargo test --workspace --release --locked -j 4
 
 echo "=== 5. Verify All 30 LibFuzzer Targets Compile Cleanly ==="
-cargo check --manifest-path fuzz/Cargo.toml
+cargo check --manifest-path fuzz/Cargo.toml --locked
 
 echo "=== 6. ProVerif Formal Verification (Strict Fail on 'is false' OR 'cannot be proved') ==="
 if command -v proverif >/dev/null 2>&1; then
@@ -47,6 +47,10 @@ if command -v proverif >/dev/null 2>&1; then
     echo "Running ProVerif on $pv..."
     out="$(proverif "$pv" 2>&1)"
     printf '%s\n' "$out"
+    if ! printf '%s\n' "$out" | grep -qE 'RESULT .* is true'; then
+      echo "ERROR: ProVerif produced zero verified TRUE results on $pv!" >&2
+      exit 1
+    fi
     if printf '%s\n' "$out" | grep -qE 'is false|cannot be proved'; then
       echo "ERROR: ProVerif proof failed or inconclusive on $pv!" >&2
       exit 1

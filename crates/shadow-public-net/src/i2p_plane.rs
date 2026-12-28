@@ -315,8 +315,9 @@ impl I2pHiddenPlane {
         Ok(body)
     }
 
-    /// Transition Plane 2 to `Ready` after verifying Tor-proxied reseed routers & constructing
-    /// the Hidden-Mode `emissary-core` configuration!
+    /// Validate Tor-proxied reseed routers & construct Hidden-Mode `emissary-core` configuration.
+    /// Honest maturity reporting: only transitions to `Ready` in `local_simulation_only` mode;
+    /// in live WAN mode reports `Degraded` until background `emissary_core::Router` tunnel dispatch ships!
     pub fn mark_reseeded_and_ready(&self, router_infos: Vec<Vec<u8>>) {
         #[cfg(feature = "embedded-i2p")]
         {
@@ -325,9 +326,15 @@ impl I2pHiddenPlane {
         #[cfg(not(feature = "embedded-i2p"))]
         let _ = router_infos;
 
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Ready {
-            circuit_hops: 3,
-            rtt_ms: 240,
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = if self.local_simulation_only {
+            PlaneBootstrapState::Ready {
+                circuit_hops: 3,
+                rtt_ms: 18,
+            }
+        } else {
+            PlaneBootstrapState::Degraded {
+                reason: "I2P .su3 Tor-proxied reseed verified; live emissary-core Router tunnel share dispatch planned for v1.3".into(),
+            }
         };
     }
 

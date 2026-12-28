@@ -1012,6 +1012,8 @@ pub struct SelfProfileView {
     #[serde(default, deserialize_with = "deserialize_string_max::<_, 16>")]
     pub language_code: String,
     #[serde(default)]
+    pub usb_wipe_when_locked: bool,
+    #[serde(default)]
     pub deadman_inactivity_ttl_secs: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_string_max::<_, 32>")]
     pub voice_codec_mode: String,

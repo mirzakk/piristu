@@ -49,6 +49,7 @@ data class UiMessage(
     val groupInviteTitle: String? = null,
     val groupInviteUri: String? = null,
     val reactions: List<String> = emptyList(),
+    val selfReactions: Set<String> = emptySet(),
     val replyToIdHex: String? = null,
     val replyPreview: String? = null,
     val edited: Boolean = false,
@@ -243,6 +244,7 @@ data class UiOmegaDefenseStatus(
     val dcnetUnconditionalRingReady: Boolean,
     val totalOtpRemainingBytes: Long,
     val watermarksNeutralizedCount: Long,
+    val timezoneFlatteningEnabled: Boolean = false,
     val timezoneFlattenerQueued: Long,
     val isLiveNetwork: Boolean = false,
     val configuredEndpoints: List<String> = emptyList(),
@@ -581,7 +583,10 @@ object ShadowCoreBridge {
         val resp = dispatchRaw(JSONObject().put("cmd", "get_memlock_status"))
         val d = resp.optJSONObject("data") ?: return UiMemlockStatus()
         return UiMemlockStatus(
-            mlockallLocked = d.optBoolean("mlockall_locked", d.optLong("currently_locked_pages", 0L) > 0L),
+            mlockallLocked = d.optBoolean(
+                "mlockall_locked",
+                d.optBoolean("per_secret_mlock_active", d.optLong("currently_locked_pages", 0L) > 0L)
+            ),
             dumpableDisabled = d.optBoolean("dumpable_disabled", d.optBoolean("process_hardened", false)),
             lockedBytes = d.optLong("locked_bytes", 0L),
             guardPagedSecrets = d.optLong("guard_paged_secrets", 0L),
@@ -740,10 +745,16 @@ object ShadowCoreBridge {
             for (o in 0 until optsArr.length()) pollOptions.add(optsArr.optString(o, ""))
         }
         val reacts = mutableListOf<String>()
+        val selfReacts = mutableSetOf<String>()
         val reactArr = obj.optJSONArray("reactions")
         if (reactArr != null) {
             for (r in 0 until reactArr.length()) {
-                reactArr.optJSONObject(r)?.optString("emoji")?.let { reacts.add(it) }
+                val rObj = reactArr.optJSONObject(r) ?: continue
+                val emoji = rObj.optString("emoji").takeIf { it.isNotBlank() } ?: continue
+                reacts.add(emoji)
+                val tagHex = byteArrayJsonToHex(rObj.opt("sender_tag"))
+                val isSelfTag = tagHex.isNotBlank() && tagHex.all { it == '0' }
+                if (isSelfTag) selfReacts.add(emoji)
             }
         }
         val replyToRaw = textObj?.opt("reply_to")?.takeIf { it != JSONObject.NULL }
@@ -770,6 +781,7 @@ object ShadowCoreBridge {
             groupInviteTitle = groupInvObj?.optString("group_title_preview"),
             groupInviteUri = groupInvObj?.optString("group_join_uri"),
             reactions = reacts,
+            selfReactions = selfReacts,
             replyToIdHex = replyToHex,
             edited = !obj.isNull("edited_at_unix"),
             pinned = obj.optBoolean("pinned", false),
@@ -1145,17 +1157,28 @@ object ShadowCoreBridge {
     fun deleteContact(contactIdHex: String): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "delete_contact").put("contact_id_hex", contactIdHex))
 
-    fun createGroupJoinLink(groupIdHex: String, ttlSecs: Long, maxUses: Int): JSONObject =
+    fun createGroupJoinLink(
+        groupIdHex: String,
+        ttlSecs: Long,
+        maxUses: Int,
+        reuseExisting: Boolean = true,
+    ): JSONObject =
         dispatchRaw(
             JSONObject()
                 .put("cmd", "create_group_join_link")
                 .put("group_id_hex", groupIdHex)
                 .put("ttl_secs", ttlSecs)
                 .put("max_uses", maxUses)
+                .put("reuse_existing", reuseExisting)
         )
 
-    fun createGroupJoinLinkBundle(groupIdHex: String, ttlSecs: Long, maxUses: Int): UiInviteBundle? {
-        val resp = createGroupJoinLink(groupIdHex, ttlSecs, maxUses)
+    fun createGroupJoinLinkBundle(
+        groupIdHex: String,
+        ttlSecs: Long,
+        maxUses: Int,
+        reuseExisting: Boolean = true,
+    ): UiInviteBundle? {
+        val resp = createGroupJoinLink(groupIdHex, ttlSecs, maxUses, reuseExisting)
         if (resp.optString("status") != "ok") return null
         val d = resp.optJSONObject("data") ?: return null
         val uri = d.optString("uri", "")
@@ -1932,6 +1955,7 @@ object ShadowCoreBridge {
         callVibrationEnabled = d.optBoolean("call_vibration_enabled", true),
         autoLockTimeoutSecs = d.optLong("auto_lock_timeout_secs", 60L),
         languageCode = d.optString("language_code", org.shadow.app.ui.defaultDeviceLang()).ifBlank { org.shadow.app.ui.defaultDeviceLang() },
+        usbWipeWhenLocked = d.optBoolean("usb_wipe_when_locked", false),
         deadmanInactivityTtlSecs = if (d.isNull("deadman_inactivity_ttl_secs")) null else d.optLong("deadman_inactivity_ttl_secs"),
         voiceCodecMode = d.optString("voice_codec_mode", "codec2_700c").ifBlank { "codec2_700c" },
         useSecureKeyboardDefault = d.optBoolean("use_secure_keyboard_default", true),
@@ -1983,6 +2007,7 @@ object ShadowCoreBridge {
             dcnetUnconditionalRingReady = data?.optBoolean("dcnet_unconditional_ring_ready", false) ?: false,
             totalOtpRemainingBytes = data?.optLong("total_otp_remaining_bytes", 0L) ?: 0L,
             watermarksNeutralizedCount = data?.optLong("watermarks_neutralized_count", 0L) ?: 0L,
+            timezoneFlatteningEnabled = data?.optBoolean("timezone_flattening_enabled", false) ?: false,
             timezoneFlattenerQueued = data?.optLong("timezone_flattener_queued", 0L) ?: 0L,
             isLiveNetwork = data?.optBoolean("is_live_network", false) ?: false,
             configuredEndpoints = parseList("configured_endpoints"),

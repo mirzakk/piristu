@@ -6,6 +6,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -213,6 +214,7 @@ fun ChatsTabScreen(
                         IconButton(onClick = {
                             searchOpen = false
                             searchQuery = ""
+                            onSearchQuery("")
                         }) {
                             Icon(Icons.Rounded.Close, contentDescription = trEnNow("Aramayı kapat", "Close search"))
                         }
@@ -460,7 +462,11 @@ fun ChatsTabScreen(
             onDismissRequest = { showNewChatSheet = false },
             sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
-            Column(modifier = Modifier.padding(bottom = 24.dp)) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp),
+            ) {
                 Text(
                     text = trEnNow("Yeni Sohbet", "New Chat"),
                     style = MaterialTheme.typography.titleMedium,
@@ -497,7 +503,7 @@ fun ChatsTabScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     )
-                    contacts.filter { !it.blocked }.take(8).forEach { contact ->
+                    contacts.filter { !it.blocked }.forEach { contact ->
                         ListItem(
                             headlineContent = { Text(contact.displayName, fontWeight = FontWeight.Medium) },
                             supportingContent = { Text(contact.bio.ifBlank { trEnNow("Müsait", "Available") }, maxLines = 1) },
@@ -577,7 +583,7 @@ private fun ConversationRowItem(
             ) {
                 val preview = when {
                     !conv.draftText.isNullOrBlank() -> "${trEnNow("Taslak", "Draft")}: ${conv.draftText}"
-                    conv.lastPreview.isNotBlank() -> conv.lastPreview
+                    conv.lastPreview.isNotBlank() -> localizeConversationPreview(conv.lastPreview)
                     conv.isSavedMessages -> trEnNow("Kişisel şifreli notlarınız ve dosyalarınız", "Your personal encrypted notes and files")
                     conv.isGroup -> trEnNow("Grup sohbeti", "Group chat")
                     else -> trEnNow("Sohbete başlamak için dokunun", "Tap to start chatting")
@@ -631,4 +637,16 @@ private fun ConversationRowItem(
             }
         }
     }
+}
+
+private fun localizeConversationPreview(raw: String): String = when {
+    raw.startsWith("Anket: ") -> "${trEnNow("Anket", "Poll")}: ${raw.removePrefix("Anket: ")}"
+    raw.startsWith("Dosya: ") -> "${trEnNow("Dosya", "File")}: ${raw.removePrefix("Dosya: ")}"
+    raw.startsWith("Grup daveti: ") -> "${trEnNow("Grup daveti", "Group invite")}: ${raw.removePrefix("Grup daveti: ")}"
+    raw.startsWith("Kişi: ") -> "${trEnNow("Kişi", "Contact")}: ${raw.removePrefix("Kişi: ")}"
+    raw.startsWith("Sesli mesaj (") && raw.endsWith(" sn)") ->
+        "${trEnNow("Sesli mesaj", "Voice note")} (${raw.removePrefix("Sesli mesaj (").removeSuffix(" sn)")} ${trEnNow("sn", "s")})"
+    raw == "Durum güncellendi" -> trEnNow("Durum güncellendi", "Status updated")
+    raw == "[Güncelleme]" -> trEnNow("[Güncelleme]", "[Update]")
+    else -> raw
 }

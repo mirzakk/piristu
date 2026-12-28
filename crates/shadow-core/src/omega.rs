@@ -68,6 +68,8 @@ pub struct OmegaDefenseStatusSnapshot {
     pub real_mixnet_hops: usize,
     pub active_planes: usize,
     pub pir_omr_enabled: bool,
+    #[serde(default)]
+    pub timezone_flattening_enabled: bool,
 }
 
 /// Directional `(tx, rx)` Shannon OTP pools negotiated for both peers in a mutual commit-reveal sync.
@@ -575,6 +577,7 @@ impl OmegaSubsystem {
         real_mixnet_hops: usize,
         active_planes: usize,
         pir_omr_enabled: bool,
+        timezone_flattening_enabled: bool,
     ) -> OmegaDefenseStatusSnapshot {
         let mut healthy = Vec::new();
         let mut attacked = Vec::new();
@@ -638,6 +641,7 @@ impl OmegaSubsystem {
             real_mixnet_hops,
             active_planes,
             pir_omr_enabled,
+            timezone_flattening_enabled,
         }
     }
 }

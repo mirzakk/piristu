@@ -204,8 +204,16 @@ impl AsyncPoissonDriver {
                             } else {
                                 bg_stats.cover_emitted.fetch_add(1, Ordering::Relaxed);
                             }
+                            // TIMING SIDE-CHANNEL FIX (HIGH-1): Feed Maybenot strictly from `pad_mid`
+                            // (whether this tick was a Maybenot padding cell or a base Poisson tick) —
+                            // NEVER branch on `is_real`! Emission timing is therefore 100% statistically
+                            // independent of whether a real user message or cover packet was transmitted.
                             if let Some(ref mut ctrl) = maybenot_ctrl {
-                                ctrl.record_wire_emission_for_machine(is_real, pad_mid, Instant::now());
+                                ctrl.record_wire_emission_for_machine(
+                                    pad_mid.is_none(),
+                                    pad_mid,
+                                    Instant::now(),
+                                );
                             }
                             let send_done = loop {
                                 tokio::select! {

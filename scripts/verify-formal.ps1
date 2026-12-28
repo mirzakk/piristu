@@ -13,7 +13,7 @@ Write-Host "=== 2. #![forbid(unsafe_code)] Boundary Audit (All 21 Crates & Serve
 $roots = Get-ChildItem -Path crates,servers -Recurse -Include lib.rs,main.rs
 foreach ($f in $roots) {
     $isExempt = ($f.FullName -like "*shadow-memlock*") -or ($f.FullName -like "*shadow-ffi*")
-    $hasForbid = Select-String -Path $f.FullName -Pattern 'forbid\(unsafe_code\)' -Quiet
+    $hasForbid = Select-String -Path $f.FullName -Pattern '^\s*#!\[forbid\(unsafe_code\)\]' -Quiet
     if (-not $isExempt -and -not $hasForbid) {
         Write-Error "MISSING #![forbid(unsafe_code)] in $($f.FullName)"
         exit 1
@@ -44,7 +44,7 @@ Remove-Item Env:CARGO_PROFILE_RELEASE_LTO -ErrorAction SilentlyContinue
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "=== 5. Verify All 30 LibFuzzer Targets Compile Cleanly ===" -ForegroundColor Cyan
-cargo check --manifest-path fuzz/Cargo.toml
+cargo check --manifest-path fuzz/Cargo.toml --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "=== 6. ProVerif Formal Verification (Strict Fail on 'is false' OR 'cannot be proved') ===" -ForegroundColor Cyan
@@ -53,7 +53,7 @@ if (Get-Command proverif -ErrorAction SilentlyContinue) {
         Write-Host "Running ProVerif on $pv..." -ForegroundColor Cyan
         $out = & proverif $pv 2>&1 | Out-String
         Write-Host $out
-        if ($LASTEXITCODE -ne 0 -or $out -match "is false" -or $out -match "cannot be proved") {
+        if ($LASTEXITCODE -ne 0 -or ($out -notmatch "RESULT .* is true") -or ($out -match "is false") -or ($out -match "cannot be proved")) {
             Write-Error "ProVerif proof failed or inconclusive on $pv!"
             exit 1
         }

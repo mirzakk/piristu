@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -56,9 +57,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -213,7 +219,8 @@ fun ContactsScreen(
                     SecureMediaAndNfcManager.PairingUriKind.CONTACT_COMPACT,
                     SecureMediaAndNfcManager.PairingUriKind.CONTACT_FULL,
                     SecureMediaAndNfcManager.PairingUriKind.GROUP_COMPACT,
-                    SecureMediaAndNfcManager.PairingUriKind.GROUP_FULL -> {
+                    SecureMediaAndNfcManager.PairingUriKind.GROUP_FULL,
+                    SecureMediaAndNfcManager.PairingUriKind.AIRGAP_DROPLET -> {
                         onAcceptInvite(extracted, "", true)
                     }
                     else -> {
@@ -477,7 +484,7 @@ fun ContactsScreen(
         QrProfileCardDialog(
             title = trEnNow("Kişisel Davet Kartım", "My Personal Invite Card"),
             subtitle = trEnNow("Bu sabit QR kodu arkadaşınıza okutun veya kısa bağlantıyı paylaşın.", "Let your friend scan this static QR code or share the short invite link."),
-            payloadUri = generatedInviteBundle?.uri ?: "shadow://invite/hazirlaniyor",
+            payloadUri = generatedInviteBundle?.uri ?: "",
             offlineCardUri = generatedInviteBundle?.offlineUri,
             ownerName = selfDisplayName.ifBlank { generatedInviteBundle?.displayName },
             onScanCode = {
@@ -649,13 +656,34 @@ fun ContactsScreen(
     }
 
     if (nfcInfoVisible) {
-        val nfcAdapter = remember(context) { runCatching { NfcAdapter.getDefaultAdapter(context) }.getOrNull() }
-        val nfcEnabled = nfcAdapter?.isEnabled == true
-        val activeUri = generatedInviteBundle?.uri
-        LaunchedEffect(activeUri, nfcInfoVisible) {
-            if (nfcInfoVisible && !activeUri.isNullOrBlank()) {
-                ShadowHcePairingService.activePairingUri = activeUri
+        val lifecycleOwner = LocalLifecycleOwner.current
+        var resumeTick by remember { mutableIntStateOf(0) }
+        DisposableEffect(lifecycleOwner) {
+            val obs = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) resumeTick++
             }
+            lifecycleOwner.lifecycle.addObserver(obs)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+        }
+        val nfcAdapter = remember(context, resumeTick) { runCatching { NfcAdapter.getDefaultAdapter(context) }.getOrNull() }
+        val nfcEnabled = nfcAdapter?.isEnabled == true
+        var isSenderBroadcastMode by remember { mutableStateOf(true) }
+        val activeUri = generatedInviteBundle?.uri
+
+        // Fix Android NFC HCE vs ReaderMode hardware deadlock:
+        // Sender disables polling-only ReaderMode so HCE card emulation responds; Receiver keeps ReaderMode!
+        LaunchedEffect(activeUri, nfcInfoVisible, isSenderBroadcastMode) {
+            if (nfcInfoVisible) {
+                if (isSenderBroadcastMode && !activeUri.isNullOrBlank()) {
+                    ShadowHcePairingService.activePairingUri = activeUri
+                    VaultSessionManager.setHceBroadcastMode(true)
+                } else {
+                    VaultSessionManager.setHceBroadcastMode(false)
+                }
+            }
+        }
+        DisposableEffect(Unit) {
+            onDispose { VaultSessionManager.setHceBroadcastMode(false) }
         }
         AlertDialog(
             onDismissRequest = { nfcInfoVisible = false },
@@ -690,16 +718,33 @@ fun ContactsScreen(
                             }
                         }
                         else -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = isSenderBroadcastMode,
+                                    onClick = { isSenderBroadcastMode = true },
+                                    label = { Text(trEnNow("Gönder (HCE)", "Send (HCE)")) },
+                                )
+                                FilterChip(
+                                    selected = !isSenderBroadcastMode,
+                                    onClick = { isSenderBroadcastMode = false },
+                                    label = { Text(trEnNow("Al (Okuyucu)", "Receive (Reader)")) },
+                                )
+                            }
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = ext.verifiedGreen.copy(alpha = 0.14f),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    text = if (!activeUri.isNullOrBlank()) {
+                                    text = if (!isSenderBroadcastMode) {
                                         trEnNow(
-                                            "✓ NFC HCE Hazır (${activeUri.length} B · 90 sn pencere)\nİki telefonu arka arkaya yaklaştırın!",
-                                            "✓ NFC HCE Armed (${activeUri.length} B · 90s window)\nHold two phones back-to-back!"
+                                            "✓ NFC Alıcı Modu Aktif\nGönderici telefonun arkasını bu telefona yaklaştırın!",
+                                            "✓ NFC Reader Mode Active\nHold the sender phone back-to-back against this device!"
+                                        )
+                                    } else if (!activeUri.isNullOrBlank()) {
+                                        trEnNow(
+                                            "✓ NFC HCE Gönderici Hazır (${activeUri.length} B · 90 sn)\nAlıcı telefonu arka arkaya yaklaştırın!",
+                                            "✓ NFC HCE Sender Armed (${activeUri.length} B · 90s)\nHold the receiving phone back-to-back!"
                                         )
                                     } else {
                                         trEnNow("⏳ Davet anahtarı hazırlanıyor...", "⏳ Preparing invite key...")
@@ -712,8 +757,8 @@ fun ContactsScreen(
                             }
                             Text(
                                 trEnNow(
-                                    "Karşı cihaz Piristu açıkken arkaya dokunduğunda Post-Kuantum davet otomatik ve yüz yüze doğrulanmış olarak aktarılır.",
-                                    "When the other device touches back-to-back with Piristu open, your Post-Quantum invite transfers automatically as verified."
+                                    "İki telefon eşleşirken biri Gönder (HCE), diğeri Al (Okuyucu) modunda olmalıdır; davet otomatik ve yüz yüze doğrulanmış olarak aktarılır.",
+                                    "When pairing two phones, set one to Send (HCE) and the other to Receive (Reader); your Post-Quantum invite transfers automatically as verified."
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

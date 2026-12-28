@@ -35,7 +35,7 @@ fn is_emergency_wipe_or_lock_cmd(cmd_json: &str) -> bool {
     };
     matches!(
         v.get("cmd").and_then(|c| c.as_str()),
-        Some("panic_wipe_now" | "trigger_locked_panic_wipe" | "lock_vault" | "lock_and_zeroize")
+        Some("panic_wipe_now" | "trigger_locked_panic_wipe" | "lock_and_zeroize")
     )
 }
 

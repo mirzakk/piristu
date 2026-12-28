@@ -35,7 +35,7 @@ android {
             if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
                 storeFile = file(ksPath)
                 storePassword = System.getenv("SHADOW_KEYSTORE_PASS") ?: ""
-                keyAlias = System.getenv("SHADOW_KEY_ALIAS") ?: "shadow_release"
+                keyAlias = System.getenv("SHADOW_KEY_ALIAS") ?: "piristu_release"
                 keyPassword = System.getenv("SHADOW_KEY_PASS") ?: ""
             }
         }
@@ -70,17 +70,13 @@ android {
     lint {
         abortOnError = true
         warningsAsErrors = true
-        // Dependencies are audited and pinned for reproducible Zero-GMS builds (bumped via Dependabot).
-        disable += setOf("GradleDependency")
+        // Dependencies & targetSdk 36 are audited and pinned for reproducible Zero-GMS CI builds.
+        disable += setOf("GradleDependency", "OldTargetApi")
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
-    }
-
-    kotlinOptions {
-        jvmTarget = "21"
     }
 
     packaging {
@@ -95,19 +91,26 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+    }
+}
+
 dependencies {
     // STRICT SECURITY AUDIT RULE: ZERO com.google.android.gms.*, ZERO com.google.firebase.*
-    implementation("androidx.core:core-ktx:1.15.0")
+    // Pinned to 1.16.0 (latest API-36/AGP-8.13 compatible release; 1.17+/1.20 requires compileSdk 37 & AGP 9.1+)
+    implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
     // Zero-GMS Pure-Java ISO-18004 QR Code Encoding & Decoding (Contacts, Groups, Air-Gap Fountain-QR)
-    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.zxing:core:3.6.0")
 
     // Zero-GMS AndroidX CameraX for RAM-only Camera Redaction & Live QR Scanning
     val cameraXVersion = "1.4.1"

@@ -2,8 +2,10 @@ package org.shadow.app.ui.settings
 
 import org.shadow.app.ui.trEnNow
 
+import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -56,7 +58,6 @@ import org.shadow.app.ui.LocalShadowLang
 import org.shadow.app.ui.theme.ShadowColors
 import org.shadow.app.ui.trEn
 import org.shadow.app.ui.trEnLang
-import java.io.File
 
 /**
  * Full Production Expert Network, 5-Hop Mixnode Cluster, Multi-Replica `shadow-box`,
@@ -74,11 +75,18 @@ fun ParanoiaSettingsScreen(
     val scope = rememberCoroutineScope()
     val lang = LocalShadowLang.current
 
-    var selectedDpi by remember(hud.dpiMode) { mutableStateOf(hud.dpiMode.ifBlank { "AmneziaWg" }) }
+    var selectedDpi by remember(hud.dpiMode) {
+        val raw = hud.dpiMode.trim()
+        mutableStateOf(
+            if (raw.isBlank() || raw.equals("UNAVAILABLE", ignoreCase = true)) "AmneziaWg" else raw
+        )
+    }
     var latencyProfile by remember { mutableStateOf("Terrestrial") }
     var selectedCamo by remember { mutableStateOf(AppCamouflageManager.currentMode(context)) }
     var calcTrigger by remember { mutableStateOf(AppCamouflageManager.getCalcTrigger(context)) }
     var notesTrigger by remember { mutableStateOf(AppCamouflageManager.getNotesTrigger(context)) }
+    var camoStatus by remember { mutableStateOf<String?>(null) }
+    var camoIsError by remember { mutableStateOf(false) }
     var usbWipeLocked by remember { mutableStateOf(DeviceSecurityShield.isUsbWipeWhenLockedEnabled(context)) }
     var memlockStatus by remember { mutableStateOf(UiMemlockStatus()) }
 
@@ -99,6 +107,90 @@ fun ParanoiaSettingsScreen(
     var backupStatus by remember { mutableStateOf<String?>(null) }
     var backupIsError by remember { mutableStateOf(false) }
     var showConfirmPanicDialog by remember { mutableStateOf(false) }
+
+    val shdwExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        VaultSessionManager.markSystemPickerFinished()
+        if (uri != null && backupPassphrase.length >= 6) {
+            val pass = backupPassphrase
+            backupPassphrase = ""
+            scope.launch {
+                val resp = withContext(ShadowDispatchers.CryptoIo) {
+                    ShadowCoreBridge.exportBackupShdw(pass)
+                }
+                val b64 = resp.optJSONObject("data")?.optString("backup_b64").orEmpty()
+                if (resp.optString("status") == "ok" && b64.isNotBlank()) {
+                    val saved = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val decoded = Base64.decode(b64, Base64.DEFAULT)
+                            try {
+                                context.contentResolver.openOutputStream(uri)?.use { it.write(decoded) } != null
+                            } finally {
+                                decoded.fill(0)
+                            }
+                        }.getOrDefault(false)
+                    }
+                    backupIsError = !saved
+                    backupStatus = if (saved) trEnLang(lang, "Şifreli .shdw yedeği kaydedildi.", "Encrypted .shdw backup saved.")
+                    else trEnLang(lang, "Yedek dosyası yazılamadı.", "Could not write backup file.")
+                } else {
+                    backupIsError = true
+                    backupStatus = resp.optString("message", "Export error")
+                }
+            }
+        }
+    }
+
+    val shdwImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        VaultSessionManager.markSystemPickerFinished()
+        if (uri != null && backupPassphrase.length >= 6) {
+            val pass = backupPassphrase
+            backupPassphrase = ""
+            scope.launch {
+                val contentB64 = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(16_384)
+                            var total = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > 64 * 1024 * 1024) return@use null
+                                out.write(buf, 0, n)
+                            }
+                            val raw = out.toByteArray()
+                            try {
+                                Base64.encodeToString(raw, Base64.NO_WRAP)
+                            } finally {
+                                raw.fill(0)
+                            }
+                        }
+                    }.getOrNull()
+                }
+                if (contentB64.isNullOrBlank()) {
+                    backupIsError = true
+                    backupStatus = trEnLang(lang, "Yedek dosyası okunamadı veya 64 MB sınırını aşıyor.", "Backup file could not be read or exceeds 64 MB limit.")
+                } else {
+                    val resp = withContext(ShadowDispatchers.CryptoIo) {
+                        ShadowCoreBridge.importBackupShdw(contentB64, pass)
+                    }
+                    if (resp.optString("status") == "ok") {
+                        backupIsError = false
+                        backupStatus = trEnLang(lang, "Yedek doğrulandı ve geri yüklendi!", "Backup verified & restored!")
+                        onNetworkConfigChanged()
+                    } else {
+                        backupIsError = true
+                        backupStatus = resp.optString("message", "Import failed")
+                    }
+                }
+            }
+        }
+    }
 
     val clusterManifestPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -214,11 +306,15 @@ fun ParanoiaSettingsScreen(
         Card(colors = CardDefaults.cardColors(containerColor = ShadowColors.SurfaceCard)) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(trEn("Anti-DPI & Uydu (LEO/NTN) Profili", "Anti-DPI & Satellite (LEO/NTN) Profile"), color = ShadowColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     listOf(
                         "AmneziaWg" to "amnezia",
                         "QuicMasque" to "quic",
                         "WebTunnel" to "webtunnel",
+                        "XtlsReality" to "reality",
                         "Snowflake" to "snowflake",
                     ).forEach { (label, wire) ->
                         FilterChip(
@@ -398,6 +494,12 @@ fun ParanoiaSettingsScreen(
                             onClick = {
                                 selectedCamo = mode
                                 AppCamouflageManager.applyCamouflage(context, mode)
+                                scope.launch {
+                                    withContext(ShadowDispatchers.CryptoIo) {
+                                        ShadowCoreBridge.updateSelfProfile(camouflageMode = mode.name)
+                                    }
+                                    onNetworkConfigChanged()
+                                }
                             },
                             label = { Text(mode.label, fontSize = 11.sp) }
                         )
@@ -421,13 +523,35 @@ fun ParanoiaSettingsScreen(
                 }
                 OutlinedButton(
                     onClick = {
-                        AppCamouflageManager.saveCustomTriggers(context, calcTrigger, notesTrigger)
-                        scope.launch(ShadowDispatchers.CryptoIo) {
-                            ShadowCoreBridge.setCamouflageTriggers(calcTrigger, notesTrigger)
+                        val cTrim = calcTrigger.trim()
+                        val nTrim = notesTrigger.trim()
+                        if (cTrim.length < 4 || !cTrim.endsWith("=") || nTrim.length < 3) {
+                            camoIsError = true
+                            camoStatus = trEnLang(
+                                lang,
+                                "Hesap makinesi kodu en az 4 karakter olmalı ve '=' ile bitmelidir; not kodu en az 3 karakter olmalıdır.",
+                                "Calculator trigger must be at least 4 chars ending with '='; notes phrase at least 3 chars."
+                            )
+                            return@OutlinedButton
+                        }
+                        AppCamouflageManager.saveCustomTriggers(context, cTrim, nTrim)
+                        scope.launch {
+                            val r = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.setCamouflageTriggers(cTrim, nTrim)
+                            }
+                            camoIsError = r.optString("status") != "ok"
+                            camoStatus = if (!camoIsError) {
+                                trEnLang(lang, "✓ Özel kamuflaj tetikleyicileri kaydedildi.", "✓ Custom camouflage triggers saved.")
+                            } else {
+                                r.optString("message", "Error")
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text(trEn("Özel Kamuflaj Tetikleyicilerini Kaydet", "Save Custom Camouflage Triggers"), fontSize = 11.sp) }
+                camoStatus?.let {
+                    Text(it, color = if (camoIsError) ShadowColors.PanicCrimson else ShadowColors.VerifiedEmerald, fontSize = 11.sp)
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -468,33 +592,8 @@ fun ParanoiaSettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
-                            val pass = backupPassphrase
-                            backupPassphrase = ""
-                            scope.launch {
-                                val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                    ShadowCoreBridge.exportBackupShdw(pass)
-                                }
-                                val b64 = resp.optJSONObject("data")?.optString("backup_b64").orEmpty()
-                                if (resp.optString("status") == "ok" && b64.isNotBlank()) {
-                                    val saved = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            val outFile = File(context.filesDir, "shadow_airgap_export.shdw.b64")
-                                            outFile.writeText(b64)
-                                            true
-                                        }.getOrDefault(false)
-                                    }
-                                    if (saved) {
-                                        backupIsError = false
-                                        backupStatus = trEnLang(lang, "Yedek kaydedildi (${b64.length} B).", "Backup saved (${b64.length} B).")
-                                    } else {
-                                        backupIsError = true
-                                        backupStatus = trEnLang(lang, "Yedek dosyası yazılamadı.", "Could not write backup file.")
-                                    }
-                                } else {
-                                    backupIsError = true
-                                    backupStatus = resp.optString("message", "Export error")
-                                }
-                            }
+                            VaultSessionManager.markSystemPickerLaunched()
+                            shdwExportLauncher.launch("piristu-backup.shdw")
                         },
                         enabled = backupPassphrase.length >= 6,
                         modifier = Modifier.weight(1f)
@@ -502,31 +601,8 @@ fun ParanoiaSettingsScreen(
 
                     OutlinedButton(
                         onClick = {
-                            val pass = backupPassphrase
-                            backupPassphrase = ""
-                            scope.launch {
-                                val content = withContext(Dispatchers.IO) {
-                                    val inFile = File(context.filesDir, "shadow_airgap_export.shdw.b64")
-                                    if (!inFile.exists() || inFile.length() > 64L * 1024L * 1024L) null
-                                    else runCatching { inFile.readText() }.getOrNull()
-                                }
-                                if (content == null) {
-                                    backupIsError = true
-                                    backupStatus = trEnLang(lang, "Yedek dosyası bulunamadı veya çok büyük.", "Backup file not found or too large.")
-                                } else {
-                                    val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                        ShadowCoreBridge.importBackupShdw(content, pass)
-                                    }
-                                    if (resp.optString("status") == "ok") {
-                                        backupIsError = false
-                                        backupStatus = trEnLang(lang, "Yedek doğrulandı ve geri yüklendi!", "Backup verified & restored!")
-                                        onNetworkConfigChanged()
-                                    } else {
-                                        backupIsError = true
-                                        backupStatus = resp.optString("message", "Import failed")
-                                    }
-                                }
-                            }
+                            VaultSessionManager.markSystemPickerLaunched()
+                            shdwImportLauncher.launch(arrayOf("*/*"))
                         },
                         enabled = backupPassphrase.length >= 6,
                         modifier = Modifier.weight(1f)
@@ -555,12 +631,12 @@ fun ParanoiaSettingsScreen(
             onDismissRequest = { showConfirmPanicDialog = false },
             title = { Text(trEn("Kalıcı StrongBox + Disk İmhası?", "Irreversible StrongBox + Disk Wipe?"), fontWeight = FontWeight.Bold) },
             text = {
-                Text(
-                    trEn(
-                        trEnNow("Bu işlem Android StrongBox donanım anahtarını ve tüm yerel kasayı geri dönülemez şekilde imha eder.", "This irreversibly destroys the Android StrongBox hardware key and the entire local vault."),
-                        "This permanently destroys the Android StrongBox hardware key and shreds the entire local vault."
+                    Text(
+                        trEn(
+                            "Bu işlem Android StrongBox donanım anahtarını ve tüm yerel kasayı geri dönülemez şekilde imha eder.",
+                            "This permanently destroys the Android StrongBox hardware key and shreds the entire local vault."
+                        )
                     )
-                )
             },
             confirmButton = {
                 Button(

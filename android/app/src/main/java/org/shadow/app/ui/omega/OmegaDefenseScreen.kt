@@ -2,12 +2,16 @@ package org.shadow.app.ui.omega
 
 import org.shadow.app.ui.trEnNow
 
+import android.app.Activity
+import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,10 +26,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,12 +51,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.bridge.UiOmegaDefenseStatus
 import org.shadow.app.hardware.SecureMediaAndNfcManager
+import org.shadow.app.security.ClipboardGuard
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.ui.components.QrCodeScannerOverlay
 
@@ -58,6 +66,8 @@ import org.shadow.app.ui.components.QrCodeScannerOverlay
 fun OmegaDefenseScreen(
     status: UiOmegaDefenseStatus,
     isGlobalZeroServer: Boolean = false,
+    initialGlobalNetProfile: String = "tor_only",
+    initialGlobalPtMode: String = "direct",
     onSelectIsolationRole: (String) -> Unit,
     onToggleTimezoneFlattening: (Boolean) -> Unit = {},
     onToggleFivePlaneAont: (Boolean) -> Unit = {},
@@ -69,29 +79,66 @@ fun OmegaDefenseScreen(
     var fountainFrames by remember { mutableStateOf<List<String>>(emptyList()) }
     var animIndex by remember { mutableIntStateOf(0) }
     var fountainPaused by remember { mutableStateOf(false) }
-    var fountainDelayMs by remember { mutableLongStateOf(450L) }
-    var tzFlatteningEnabled by remember { mutableStateOf(false) }
+    var fountainDelayMs by remember { mutableLongStateOf(900L) }
+    var fountainQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var tzFlatteningEnabled by remember(status.timezoneFlatteningEnabled) { mutableStateOf(status.timezoneFlatteningEnabled) }
     var fivePlaneEnabled by remember(status.fivePlaneAontEnabled) { mutableStateOf(status.fivePlaneAontEnabled) }
     var showAirGapScanner by remember { mutableStateOf(false) }
     var scanProgressText by remember { mutableStateOf(trEnNow("Air-Gap QR akışına kamerayı tutun...", "Point camera at the Air-Gap QR stream...")) }
     var liveActionResult by remember { mutableStateOf<String?>(null) }
 
-    // Serverless Global Multi-Network Hub state (FAZ 2 + FAZ 6!)
-    var globalNetProfile by remember { mutableStateOf("tor_only") }
-    var globalPtMode by remember { mutableStateOf("direct") }
+    // Serverless Global Multi-Network Hub state
+    var globalNetProfile by remember(initialGlobalNetProfile) { mutableStateOf(initialGlobalNetProfile.ifBlank { "tor_only" }) }
+    var globalPtMode by remember(initialGlobalPtMode) { mutableStateOf(initialGlobalPtMode.ifBlank { "direct" }) }
     var bridgeLineInput by remember { mutableStateOf("") }
     var globalNetStatusText by remember { mutableStateOf<String?>(null) }
-    // Dual-Device Air-Gap Pairwise MAC Key & Remote Kill-Pill Guardian Manager (FAZ 5 + FAZ 6!)
+    // Dual-Device Air-Gap Pairwise MAC Key & Remote Kill-Pill Guardian Manager
     var airGapMacKeyHex by remember { mutableStateOf("") }
     var killPillStatusText by remember { mutableStateOf<String?>(null) }
+    var killPillFullDigest by remember { mutableStateOf<String?>(null) }
+    var killPillFullVkB64 by remember { mutableStateOf<String?>(null) }
     var killPillGuardianInput by remember { mutableStateOf("") }
     var killPillThresholdInput by remember { mutableStateOf("2") }
 
-    // Smooth camera-friendly Air-Gap QR fountain cadence (default 2.2 FPS = 450ms, pauseable!)
+    // Smooth camera-friendly Air-Gap QR fountain cadence (default 900ms, pauseable + manual step!)
     LaunchedEffect(fountainFrames, fountainPaused, fountainDelayMs) {
-        while (fountainFrames.isNotEmpty() && !fountainPaused) {
+        while (fountainFrames.size > 1 && !fountainPaused) {
             delay(fountainDelayMs)
             animIndex = (animIndex + 1) % fountainFrames.size
+        }
+    }
+
+    // Async off-main-thread QR rendering (ZERO main-thread stall, ZERO RenderThread recycle crash!)
+    val activeFountainUri = if (fountainFrames.isNotEmpty()) fountainFrames[animIndex % fountainFrames.size] else null
+    LaunchedEffect(activeFountainUri) {
+        if (activeFountainUri.isNullOrBlank()) {
+            fountainQrBitmap = null
+        } else {
+            fountainQrBitmap = withContext(Dispatchers.Default) {
+                SecureMediaAndNfcManager.renderQrBitmap(activeFountainUri, 720)
+            }
+        }
+    }
+
+    // Gentle brightness boost (0.74f) while displaying Air-Gap QR fountain stream
+    DisposableEffect(fountainFrames.isNotEmpty()) {
+        val act = context as? Activity
+        val prevBrightness = act?.window?.attributes?.screenBrightness ?: -1f
+        if (fountainFrames.isNotEmpty() && act != null && prevBrightness < 0.74f) {
+            runCatching {
+                val lp = act.window.attributes
+                lp.screenBrightness = 0.74f
+                act.window.attributes = lp
+            }
+        }
+        onDispose {
+            if (act != null) {
+                runCatching {
+                    val lp = act.window.attributes
+                    lp.screenBrightness = prevBrightness
+                    act.window.attributes = lp
+                }
+            }
         }
     }
 
@@ -204,7 +251,8 @@ fun OmegaDefenseScreen(
                         onClick = {
                             scope.launch {
                                 val bridges = bridgeLineInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                                val netCacheDir = File(context.cacheDir, "shadow_net").absolutePath
+                                // Unified persistent Tor/network cache directory matching ShadowAppRoot!
+                                val netCacheDir = File(context.filesDir, "public_net_cache").absolutePath
                                 val resp = withContext(ShadowDispatchers.CryptoIo) {
                                     ShadowCoreBridge.enableGlobalZeroServerNet(
                                         profile = globalNetProfile,
@@ -256,7 +304,12 @@ fun OmegaDefenseScreen(
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(trEnNow("1. Çift-Yönlü Air-Gapped Optik Fountain-QR İzolasyonu", "1. Bidirectional Air-Gapped Optical Fountain-QR Isolation"), fontWeight = FontWeight.Bold)
-                Text(trEnNow("Aktif Mod: ${status.isolationRole}", "Active Mode: ${status.isolationRole}"), style = MaterialTheme.typography.bodySmall)
+                val friendlyRole = when (status.isolationRole) {
+                    "OfflineAirGappedVault" -> trEnNow("Çevrimdışı Air-Gap Kasa", "Offline Air-Gap Vault")
+                    "UntrustedOnlineCarrier" -> trEnNow("Online Taşıyıcı Röle", "Online Relay Carrier")
+                    else -> trEnNow("Tek Cihaz (Standart)", "Single Device (Standard)")
+                }
+                Text(trEnNow("Aktif Mod: $friendlyRole", "Active Mode: $friendlyRole"), style = MaterialTheme.typography.bodySmall)
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -276,19 +329,25 @@ fun OmegaDefenseScreen(
                     Button(
                         onClick = {
                             scope.launch {
-                                fountainFrames = withContext(ShadowDispatchers.CryptoIo) {
+                                val frames = withContext(ShadowDispatchers.CryptoIo) {
                                     ShadowCoreBridge.exportOfflineAirGapBundleKeepOutbox()
                                 }
+                                fountainFrames = frames
                                 animIndex = 0
-                                liveActionResult = trEnNow("Korumalı Air-Gap paketi üretildi (onaylanana kadar outbox silinmez).", "Protected Air-Gap bundle generated (outbox preserved until acknowledged).")
+                                fountainPaused = false
+                                liveActionResult = if (frames.isEmpty()) {
+                                    trEnNow("Air-Gap giden kutusu boş — önce çevrimdışı modda mesaj gönderin.", "Air-Gap outbox is empty — queue an offline message first.")
+                                } else {
+                                    trEnNow("✓ ${frames.size} karelik korumalı Air-Gap QR akışı hazır.", "✓ Protected ${frames.size}-frame Air-Gap QR stream ready.")
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text(trEnNow("QR Akışı Yay", "Broadcast QR Stream")) }
+                    ) { Text(trEnNow("QR Yay", "Emit QR"), maxLines = 1) }
                     OutlinedButton(
                         onClick = { showAirGapScanner = true },
                         modifier = Modifier.weight(1f),
-                    ) { Text(trEnNow("QR Akışı Tara", "Scan QR Stream")) }
+                    ) { Text(trEnNow("QR Tara", "Scan QR"), maxLines = 1) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
@@ -332,43 +391,83 @@ fun OmegaDefenseScreen(
                     ) { Text(trEnNow("MAC Anahtarını İçe Aktar (Carrier)", "Import MAC Key (Carrier)")) }
                 }
 
-                if (fountainFrames.isNotEmpty()) {
-                    val activeUri = fountainFrames[animIndex % fountainFrames.size]
-                    val qrBmp = remember(activeUri) {
-                        SecureMediaAndNfcManager.renderQrBitmap(activeUri, 640)
-                    }
-                    DisposableEffect(qrBmp) {
-                        onDispose { runCatching { if (!qrBmp.isRecycled) qrBmp.recycle() } }
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Image(
-                            bitmap = qrBmp.asImageBitmap(),
-                            contentDescription = trEnNow("Air-Gap QR Damlacığı", "Air-Gap QR Droplet"),
-                            contentScale = ContentScale.Fit,
-                            filterQuality = FilterQuality.None,
-                            modifier = Modifier.size(220.dp),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (fountainFrames.isNotEmpty() && activeFountainUri != null) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color.White,
+                            shadowElevation = 4.dp,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(244.dp)
+                                    .padding(10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                val bmp = fountainQrBitmap
+                                if (bmp != null && !bmp.isRecycled) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = trEnNow("Air-Gap QR Damlacığı", "Air-Gap QR Droplet"),
+                                        contentScale = ContentScale.Fit,
+                                        filterQuality = FilterQuality.None,
+                                        modifier = Modifier.size(224.dp),
+                                    )
+                                } else {
+                                    CircularProgressIndicator(modifier = Modifier.size(32.dp))
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    fountainPaused = true
+                                    animIndex = (animIndex - 1 + fountainFrames.size) % fountainFrames.size
+                                },
+                                label = { Text(trEnNow("◀ Önceki", "◀ Prev"), style = MaterialTheme.typography.labelSmall) },
+                            )
                             FilterChip(
                                 selected = fountainPaused,
                                 onClick = { fountainPaused = !fountainPaused },
-                                label = { Text(if (fountainPaused) trEnNow("Devam", "Resume") else trEnNow("Duraklat", "Pause"), style = MaterialTheme.typography.labelSmall) },
+                                label = { Text(if (fountainPaused) trEnNow("▶ Devam", "▶ Play") else trEnNow("⏸ Durdur", "⏸ Pause"), style = MaterialTheme.typography.labelSmall) },
                             )
                             FilterChip(
-                                selected = fountainDelayMs == 700L,
-                                onClick = { fountainDelayMs = 700L },
-                                label = { Text(trEnNow("Yavaş", "Slow"), style = MaterialTheme.typography.labelSmall) },
+                                selected = false,
+                                onClick = {
+                                    fountainPaused = true
+                                    animIndex = (animIndex + 1) % fountainFrames.size
+                                },
+                                label = { Text(trEnNow("Sonraki ▶", "Next ▶"), style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = fountainDelayMs == 1400L,
+                                onClick = { fountainDelayMs = 1400L },
+                                label = { Text(trEnNow("Yavaş (1.4s)", "Slow (1.4s)"), style = MaterialTheme.typography.labelSmall) },
                             )
                             FilterChip(
-                                selected = fountainDelayMs == 450L,
-                                onClick = { fountainDelayMs = 450L },
-                                label = { Text(trEnNow("Normal", "Normal"), style = MaterialTheme.typography.labelSmall) },
+                                selected = fountainDelayMs == 900L,
+                                onClick = { fountainDelayMs = 900L },
+                                label = { Text(trEnNow("Standart (0.9s)", "Standard (0.9s)"), style = MaterialTheme.typography.labelSmall) },
+                            )
+                            FilterChip(
+                                selected = fountainDelayMs == 650L,
+                                onClick = { fountainDelayMs = 650L },
+                                label = { Text(trEnNow("Hızlı (0.65s)", "Fast (0.65s)"), style = MaterialTheme.typography.labelSmall) },
                             )
                         }
                         Text(
                             text = trEnNow(
-                                "Kare ${animIndex + 1}/${fountainFrames.size}: ${activeUri.take(44)}...",
-                                "Frame ${animIndex + 1}/${fountainFrames.size}: ${activeUri.take(44)}..."
+                                "Kare ${animIndex + 1}/${fountainFrames.size} · ${if (fountainPaused) "Duraklatıldı" else "${fountainDelayMs}ms"}",
+                                "Frame ${animIndex + 1}/${fountainFrames.size} · ${if (fountainPaused) "Paused" else "${fountainDelayMs}ms"}"
                             ),
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelSmall
@@ -499,10 +598,17 @@ fun OmegaDefenseScreen(
                         scope.launch {
                             val r = withContext(ShadowDispatchers.CryptoIo) { ShadowCoreBridge.getRemoteKillPillStatus() }
                             val d = r.optJSONObject("data")
-                            killPillStatusText = if (d != null) {
-                                trEnNow("Hedef Özet: ${d.optString("target_digest_hex").take(24)}...\nKendi Vasi Anahtarınız (Base64): ${d.optString("self_dual_vk_b64").take(36)}...\nAktif Vasi: ${d.optInt("guardian_count")} (Eşik k=${d.optInt("threshold_k")})", "Target Digest: ${d.optString("target_digest_hex").take(24)}...\nYour Guardian Key (Base64): ${d.optString("self_dual_vk_b64").take(36)}...\nActive Guardians: ${d.optInt("guardian_count")} (Threshold k=${d.optInt("threshold_k")})")
+                            if (d != null) {
+                                val fullDigest = d.optString("target_digest_hex")
+                                val fullVk = d.optString("self_dual_vk_b64")
+                                killPillFullDigest = fullDigest.takeIf { it.isNotBlank() }
+                                killPillFullVkB64 = fullVk.takeIf { it.isNotBlank() }
+                                killPillStatusText = trEnNow(
+                                    "Hedef Özet: ${fullDigest.take(24)}…\nKendi Vasi Anahtarınız: ${fullVk.take(36)}…\nAktif Vasi: ${d.optInt("guardian_count")} (Eşik k=${d.optInt("threshold_k")})",
+                                    "Target Digest: ${fullDigest.take(24)}…\nYour Guardian Key: ${fullVk.take(36)}…\nActive Guardians: ${d.optInt("guardian_count")} (Threshold k=${d.optInt("threshold_k")})"
+                                )
                             } else {
-                                trEnNow("Durum alınamadı: ${r.optString("message")}", "Could not fetch status: ${r.optString("message")}")
+                                killPillStatusText = trEnNow("Durum alınamadı: ${r.optString("message")}", "Could not fetch status: ${r.optString("message")}")
                             }
                         }
                     },
@@ -510,6 +616,28 @@ fun OmegaDefenseScreen(
                 ) { Text(trEnNow("Ölüm Kapsülü Hedef Özeti & Vasi Durumunu Göster", "Show Kill-Pill Digest & Guardian Status")) }
                 killPillStatusText?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                }
+                if (killPillFullDigest != null || killPillFullVkB64 != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        killPillFullDigest?.let { dig ->
+                            OutlinedButton(
+                                onClick = {
+                                    ClipboardGuard.copySensitive(context, "killpill_digest", dig)
+                                    killPillStatusText = trEnNow("✓ Tam hedef özeti panoya kopyalandı (30 sn).", "✓ Full target digest copied (auto-clears in 30s).")
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("Özeti Kopyala", "Copy Digest"), maxLines = 1) }
+                        }
+                        killPillFullVkB64?.let { vk ->
+                            OutlinedButton(
+                                onClick = {
+                                    ClipboardGuard.copySensitive(context, "killpill_vk", vk)
+                                    killPillStatusText = trEnNow("✓ Tam Vasi DualVerifyingKey (Base64) kopyalandı (30 sn).", "✓ Full Guardian Key (Base64) copied (auto-clears in 30s).")
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("Vasi Anahtarı", "Copy Key"), maxLines = 1) }
+                        }
+                    }
                 }
                 OutlinedTextField(
                     value = killPillGuardianInput,

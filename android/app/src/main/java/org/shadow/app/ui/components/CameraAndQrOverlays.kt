@@ -42,12 +42,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BrightnessMedium
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -140,10 +143,14 @@ fun QrCodeScannerOverlay(
         )
     }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        VaultSessionManager.markSystemPickerFinished()
         hasCameraPermission = it
     }
     LaunchedEffect(Unit) {
-        if (!hasCameraPermission) permLauncher.launch(Manifest.permission.CAMERA)
+        if (!hasCameraPermission) {
+            VaultSessionManager.markSystemPickerLaunched()
+            permLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
@@ -161,6 +168,7 @@ fun QrCodeScannerOverlay(
     var scanLocked by remember { mutableStateOf(false) }
     var torchEnabled by remember { mutableStateOf(false) }
     var hasFlash by remember { mutableStateOf(false) }
+    var screenGlareMode by remember { mutableStateOf(false) }
     var zoomStep by remember { mutableIntStateOf(0) } // 0 = 1.0x, 1 = 1.6x, 2 = 2.2x
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
 
@@ -178,18 +186,32 @@ fun QrCodeScannerOverlay(
                     }.getOrNull()
                 }
                 if (!decoded.isNullOrBlank()) {
-                    val extracted = SecureMediaAndNfcManager.extractPairingUri(decoded)
-                    if (extracted != null) {
-                        scanLocked = true
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (deliveredOnce.compareAndSet(false, true)) {
-                            onQrScanned(extracted)
+                    if (decoded.startsWith("shadow-qr-part://") || decoded.startsWith("piristu-qr-part://")) {
+                        val assembled = multipartAssembler.ingest(decoded)
+                        val (got, total) = multipartAssembler.progress()
+                        if (assembled != null) {
+                            scanLocked = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (deliveredOnce.compareAndSet(false, true)) {
+                                onQrScanned(assembled)
+                            }
+                        } else {
+                            multipartStatus = trEnNow("Çoklu QR: $got / $total kare okundu", "Multi-part QR: $got / $total scanned")
                         }
                     } else {
-                        feedbackBanner = trEnNow(
-                            "Görseldeki QR kod geçerli bir Piristu daveti değil.",
-                            "The QR code in this image is not a valid Piristu invite."
-                        )
+                        val extracted = SecureMediaAndNfcManager.extractPairingUri(decoded)
+                        if (extracted != null) {
+                            scanLocked = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (deliveredOnce.compareAndSet(false, true)) {
+                                onQrScanned(extracted)
+                            }
+                        } else {
+                            feedbackBanner = trEnNow(
+                                "Görseldeki QR kod geçerli bir Piristu daveti değil.",
+                                "The QR code in this image is not a valid Piristu invite."
+                            )
+                        }
                     }
                 } else {
                     feedbackBanner = trEnNow(
@@ -201,24 +223,9 @@ fun QrCodeScannerOverlay(
         }
     }
 
-    // Periodic gentle center autofocus refresh so phone cameras stay tack-sharp on glossy screens
-    LaunchedEffect(hasCameraPermission) {
-        if (!hasCameraPermission) return@LaunchedEffect
-        while (!disposed.get()) {
-            delay(3500L)
-            val cam = cameraRef.get()
-            val pv = previewViewRef.get()
-            if (cam != null && pv != null && pv.width > 0 && pv.height > 0 && !scanLocked) {
-                runCatching {
-                    val pt = pv.meteringPointFactory.createPoint(pv.width / 2f, pv.height / 2f)
-                    val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
-                        .build()
-                    cam.cameraControl.startFocusAndMetering(action)
-                }
-            }
-        }
-    }
+    // NOTE: Deliberately NO periodic AF/AE reset loop! Continuous Picture AF (`CONTINUOUS_PICTURE`)
+    // stays tack-sharp without causing 3.5-second lens focus-hunting or exposure glare pumps.
+    // Users can tap anywhere on the preview for instant spot focus + AE metering.
 
     LaunchedEffect(focusTapOffset) {
         if (focusTapOffset != null) {
@@ -393,6 +400,21 @@ fun QrCodeScannerOverlay(
                             )
                             cameraRef.set(cam)
                             hasFlash = cam.cameraInfo.hasFlashUnit()
+                            // Single gentle initial center AF lock without periodic hunting!
+                            previewView.post {
+                                if (previewView.width > 0 && previewView.height > 0) {
+                                    runCatching {
+                                        val pt = previewView.meteringPointFactory.createPoint(
+                                            previewView.width / 2f,
+                                            previewView.height / 2f,
+                                        )
+                                        val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF)
+                                            .setAutoCancelDuration(5, TimeUnit.SECONDS)
+                                            .build()
+                                        cam.cameraControl.startFocusAndMetering(action)
+                                    }
+                                }
+                            }
                         }
                     }, ContextCompat.getMainExecutor(ctx))
                     previewView
@@ -491,12 +513,13 @@ fun QrCodeScannerOverlay(
             }
         }
 
-        // Top Bar Overlay (Title + Flashlight Toggle + Close)
+        // Top Bar Overlay (Title + Flashlight Toggle + Close — edge-to-edge safe!)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.62f))
-                .padding(horizontal = 12.dp, vertical = 16.dp),
+                .background(Color.Black.copy(alpha = 0.68f))
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -526,12 +549,13 @@ fun QrCodeScannerOverlay(
             }
         }
 
-        // Bottom Controls (Feedback Toast + Zoom 1x/2x + Gallery QR Picker)
+        // Bottom Controls (Feedback Toast + Zoom 1x/2x + Glare EV-1 + Gallery + Paste — edge-to-edge safe!)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 28.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -551,7 +575,7 @@ fun QrCodeScannerOverlay(
             }
             if (hasCameraPermission) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Surface(
@@ -573,11 +597,11 @@ fun QrCodeScannerOverlay(
                         },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(Icons.Rounded.ZoomIn, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.ZoomIn, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
                             Text(
                                 when (zoomStep) {
                                     1 -> "1.6×"
@@ -586,8 +610,31 @@ fun QrCodeScannerOverlay(
                                 },
                                 color = Color.White,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                             )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = if (screenGlareMode) Color(0xFF0284C7) else Color.Black.copy(alpha = 0.65f),
+                        onClick = {
+                            val next = !screenGlareMode
+                            screenGlareMode = next
+                            runCatching {
+                                val cam = cameraRef.get() ?: return@runCatching
+                                val range = cam.cameraInfo.exposureState.exposureCompensationRange
+                                val targetEv = if (next) (-2).coerceIn(range.lower, range.upper) else 0
+                                cam.cameraControl.setExposureCompensationIndex(targetEv)
+                            }
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.BrightnessMedium, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
+                            Text(trEnNow("Ekran", "Screen"), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                         }
                     }
                     if (allowGalleryImport) {
@@ -652,10 +699,14 @@ fun RamCameraRedactionOverlay(
         )
     }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        VaultSessionManager.markSystemPickerFinished()
         hasCameraPermission = it
     }
     LaunchedEffect(Unit) {
-        if (!hasCameraPermission) permLauncher.launch(Manifest.permission.CAMERA)
+        if (!hasCameraPermission) {
+            VaultSessionManager.markSystemPickerLaunched()
+            permLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
     var capturedBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -757,11 +808,7 @@ fun RamCameraRedactionOverlay(
                                                     if (disposed.get()) {
                                                         runCatching { if (!finalBmp.isRecycled) finalBmp.recycle() }
                                                     } else {
-                                                        val old = capturedBitmap
                                                         capturedBitmap = finalBmp
-                                                        if (old != null && old !== finalBmp) {
-                                                            runCatching { if (!old.isRecycled) old.recycle() }
-                                                        }
                                                     }
                                                 }
                                             }
@@ -771,77 +818,115 @@ fun RamCameraRedactionOverlay(
                                     }
                                 }
 
-                                override fun onError(exception: ImageCaptureException) {}
+                                override fun onError(exception: ImageCaptureException) {
+                                    ContextCompat.getMainExecutor(context).execute {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            trEnNow("Fotoğraf çekilemedi: ${exception.message ?: "Kamera hatası"}", "Capture failed: ${exception.message ?: "Camera error"}"),
+                                            android.widget.Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
                             }
                         )
                     },
                     shape = CircleShape,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
                         .padding(bottom = 36.dp)
                         .size(72.dp),
                 ) {
                     Icon(Icons.Rounded.CameraAlt, contentDescription = trEnNow("Çek", "Capture"), modifier = Modifier.size(32.dp))
                 }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(trEnNow("Kamera izni gerekli", "Camera permission required"), color = Color.White, fontWeight = FontWeight.Bold)
+                    Button(onClick = {
+                        VaultSessionManager.markSystemPickerLaunched()
+                        permLauncher.launch(Manifest.permission.CAMERA)
+                    }) {
+                        Text(trEnNow("Kamera İzni Ver", "Grant Camera Permission"))
+                    }
+                }
             }
         } else {
-            // Interactive Redaction Brush Canvas over RAM Bitmap
-            Box(
+            // Interactive Redaction Brush Canvas over RAM Bitmap (aspect-ratio preserving!)
+            val imgAspect = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()).coerceIn(0.35f, 3.0f)
+            androidx.compose.foundation.layout.BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 64.dp, bottom = 96.dp)
-                    .onSizeChanged { canvasSize = it }
-                    .pointerInput(Unit) {
-                        detectDragGestures(
-                            onDragStart = { start ->
-                                activeDragStart = start
-                                activeDragEnd = start
-                            },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                activeDragEnd = change.position
-                            },
-                            onDragEnd = {
-                                val s = activeDragStart
-                                val e = activeDragEnd
-                                if (s != null && e != null && canvasSize.width > 0 && canvasSize.height > 0) {
-                                    redactionBoxes.add(
-                                        floatArrayOf(
-                                            s.x / canvasSize.width,
-                                            s.y / canvasSize.height,
-                                            e.x / canvasSize.width,
-                                            e.y / canvasSize.height,
-                                        )
-                                    )
-                                }
-                                activeDragStart = null
-                                activeDragEnd = null
-                            },
-                        )
-                    },
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(top = 64.dp, bottom = 96.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = trEnNow("Sansürlenecek fotoğraf", "Photo to redact"),
-                    contentScale = ContentScale.FillBounds,
-                    modifier = Modifier.fillMaxSize(),
-                )
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    for (box in redactionBoxes) {
-                        val x0 = minOf(box[0], box[2]) * size.width
-                        val y0 = minOf(box[1], box[3]) * size.height
-                        val x1 = maxOf(box[0], box[2]) * size.width
-                        val y1 = maxOf(box[1], box[3]) * size.height
-                        drawRect(Color.Black, Offset(x0, y0), Size(x1 - x0, y1 - y0))
-                    }
-                    val s = activeDragStart
-                    val e = activeDragEnd
-                    if (s != null && e != null) {
-                        drawRect(
-                            Color.Black.copy(alpha = 0.7f),
-                            Offset(minOf(s.x, e.x), minOf(s.y, e.y)),
-                            Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
-                        )
+                val maxW = maxWidth
+                val maxH = maxHeight
+                val boxW = if (maxW / maxH > imgAspect) maxH * imgAspect else maxW
+                val boxH = boxW / imgAspect
+                Box(
+                    modifier = Modifier
+                        .size(width = boxW, height = boxH)
+                        .onSizeChanged { canvasSize = it }
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    activeDragStart = start
+                                    activeDragEnd = start
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    activeDragEnd = change.position
+                                },
+                                onDragEnd = {
+                                    val s = activeDragStart
+                                    val e = activeDragEnd
+                                    if (s != null && e != null && canvasSize.width > 0 && canvasSize.height > 0) {
+                                        redactionBoxes.add(
+                                            floatArrayOf(
+                                                s.x / canvasSize.width,
+                                                s.y / canvasSize.height,
+                                                e.x / canvasSize.width,
+                                                e.y / canvasSize.height,
+                                            )
+                                        )
+                                    }
+                                    activeDragStart = null
+                                    activeDragEnd = null
+                                },
+                            )
+                        },
+                ) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = trEnNow("Sansürlenecek fotoğraf", "Photo to redact"),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        for (box in redactionBoxes) {
+                            val x0 = minOf(box[0], box[2]) * size.width
+                            val y0 = minOf(box[1], box[3]) * size.height
+                            val x1 = maxOf(box[0], box[2]) * size.width
+                            val y1 = maxOf(box[1], box[3]) * size.height
+                            drawRect(Color.Black, Offset(x0, y0), Size(x1 - x0, y1 - y0))
+                        }
+                        val s = activeDragStart
+                        val e = activeDragEnd
+                        if (s != null && e != null) {
+                            drawRect(
+                                Color.Black.copy(alpha = 0.7f),
+                                Offset(minOf(s.x, e.x), minOf(s.y, e.y)),
+                                Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
+                            )
+                        }
                     }
                 }
             }
@@ -851,7 +936,8 @@ fun RamCameraRedactionOverlay(
                 color = Color.Black.copy(alpha = 0.78f),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
             ) {
                 Row(
                     modifier = Modifier
@@ -862,13 +948,7 @@ fun RamCameraRedactionOverlay(
                 ) {
                     OutlinedButton(onClick = {
                         redactionBoxes.clear()
-                        val old = capturedBitmap
                         capturedBitmap = null
-                        if (old != null) {
-                            ContextCompat.getMainExecutor(context).execute {
-                                runCatching { if (!old.isRecycled) old.recycle() }
-                            }
-                        }
                     }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
@@ -881,7 +961,7 @@ fun RamCameraRedactionOverlay(
                                 val rawPng = withContext(Dispatchers.Default) {
                                     SecureMediaAndNfcManager.redactAndExportRamPng(bmp, boxesCopy)
                                 }
-                                // FAIL-CLOSED ISOLATED CDR (FAZ 4): NEVER fall back to raw unsanitized PNG!
+                                // FAIL-CLOSED ISOLATED CDR: NEVER fall back to raw unsanitized PNG!
                                 val cleanPng = IsolatedCdrService.sanitizeInIsolatedSandbox(
                                     context,
                                     rawPng,
@@ -913,8 +993,9 @@ fun RamCameraRedactionOverlay(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.6f))
-                .padding(horizontal = 12.dp, vertical = 16.dp),
+                .background(Color.Black.copy(alpha = 0.68f))
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {

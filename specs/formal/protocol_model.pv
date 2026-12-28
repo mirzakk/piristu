@@ -70,7 +70,7 @@ fun mceliece_ss(kem_pk, nonce): key.
 reduc forall sk: kem_sk, r: nonce;
   mceliece_decap(mceliece_encap(mceliece_pk(sk), r), sk) = mceliece_ss(mceliece_pk(sk), r).
 
-(* Dual-PRF Combiner (BLAKE3 XOR SHA3-256) *)
+(* Dual-PRF Combiner (domain-separated BLAKE3 + SHA3-256) *)
 fun dual_prf5(key, key, key, key, otp_pad): key.
 fun dual_prf3(key, key, key): key.
 fun kdf_epoch(key, bitstring): key.
@@ -198,6 +198,8 @@ query sid: nonce, m: bitstring;
   inj-event(BobAcceptedSpqrHealed(sid, m)) ==> inj-event(AliceSentSpqrHealed(sid, m)).
 query m: bitstring;
   event(MemberAcceptedGroupMsg(m)) ==> event(GroupAdminCommittedKick(m)).
+query sid: bitstring;
+  event(SmpBobVerified(sid)) ==> event(SmpAliceVerified(sid)).
 query rid: nonce, j: bitstring;
   inj-event(DcNetBlameAccepted(rid, j)) ==> inj-event(DcNetBlameCommitted(rid, j)).
 
@@ -276,13 +278,13 @@ let SpqrPcsBob(
   let m2 = triple_open(ct2, root2, (bob_chal, 2)) in
   event BobAcceptedSpqrHealed(bob_chal, m2).
 
-(* Process 3: Non-Vacuous Phase-1 Forward Secrecy (Long-term Ed25519 + SLH-DSA leaked in phase 1) *)
-let ForwardSecrecyAlice(alice_ed: skey, alice_slh: skey) =
+(* Process 3: Non-Vacuous Phase-1 Forward Secrecy (Long-term Ed25519 + SLH-DSA of BOTH Alice & Bob leaked in phase 1) *)
+let ForwardSecrecyAlice(alice_ed: skey, alice_slh: skey, bob_ed_pk: pkey, bob_slh_pk: pkey) =
   new eph_ml_sk: kem_sk;
   new r_fs: nonce;
   let eph_pk = mlkem_pk(eph_ml_sk) in
   let eph_ct = mlkem_encap(eph_pk, r_fs) in
-  let sig = dual_sign((eph_pk, eph_ct), alice_ed, alice_slh) in
+  let sig = dual_sign((eph_pk, eph_ct, bob_ed_pk, bob_slh_pk), alice_ed, alice_slh) in
   let k_fs = kdf_epoch(mlkem_ss(eph_pk, r_fs), (77, 1)) in
   let ct_fs = triple_seal(secret_dm_fs_past, k_fs, (77, 1)) in
   out(c_mix_echomix, (eph_pk, eph_ct, sig, ct_fs)).
@@ -324,8 +326,8 @@ let SmpAlice(session_id: bitstring) =
   in(c_smp, (in_ped_b: point, in_zkp_b: bitstring));
   if smp_zkp_verify(in_zkp_b, in_ped_b, g) = true then
   let tag_a = smp_step3_tag(x_a, r_a, in_ped_b) in
-  out(c_smp, tag_a);
-  event SmpAliceVerified(session_id).
+  event SmpAliceVerified(session_id);
+  out(c_smp, tag_a).
 
 let SmpBob(session_id: bitstring) =
   new r_b: scalar;
@@ -373,6 +375,8 @@ process
   new alice_spqr_slh: skey;
   new alice_fs_ed: skey;
   new alice_fs_slh: skey;
+  new bob_fs_ed: skey;
+  new bob_fs_slh: skey;
   new bob_x_sk: kem_sk;
   new bob_ml_sk: kem_sk;
   new bob_hqc_sk: kem_sk;
@@ -393,6 +397,7 @@ process
     pk_sig(bob_ed_sk), pk_sig(bob_slh_sk),
     pk_sig(alice_spqr_ed), pk_sig(alice_spqr_slh),
     pk_sig(alice_fs_ed), pk_sig(alice_fs_slh),
+    pk_sig(bob_fs_ed), pk_sig(bob_fs_slh),
     x25519_pk(bob_x_sk), mlkem_pk(bob_ml_sk), hqc_pk(bob_hqc_sk), mceliece_pk(bob_mc_sk),
     mlkem_pk(bob_spqr_ml_sk), hqc_pk(bob_spqr_hqc_sk),
     bob_x_sk, bob_ml_sk
@@ -405,12 +410,12 @@ process
     )
     | !SpqrPcsAlice(leaked_root0, alice_spqr_ed, alice_spqr_slh, mlkem_pk(bob_spqr_ml_sk), hqc_pk(bob_spqr_hqc_sk))
     | !SpqrPcsBob(leaked_root0, pk_sig(alice_spqr_ed), pk_sig(alice_spqr_slh), bob_spqr_ml_sk, bob_spqr_hqc_sk)
-    | ForwardSecrecyAlice(alice_fs_ed, alice_fs_slh)
+    | ForwardSecrecyAlice(alice_fs_ed, alice_fs_slh, pk_sig(bob_fs_ed), pk_sig(bob_fs_slh))
     | !TreeKemAdminKick(bob_ed_sk, bob_slh_sk, mlkem_pk(bob_leaf_sk), kicked_charlie_sk)
     | !TreeKemMemberBob(pk_sig(bob_ed_sk), pk_sig(bob_slh_sk), bob_leaf_sk)
     | !SmpAlice(smp_sid)
     | !SmpBob(smp_sid)
     | !DcNetBlameSender(dc_ed_sk, dc_slh_sk)
     | !DcNetBlameVerifier(pk_sig(dc_ed_sk), pk_sig(dc_slh_sk))
-    | (phase 1; out(c_mix_echomix, (alice_fs_ed, alice_fs_slh)))
+    | (phase 1; out(c_mix_echomix, (alice_fs_ed, alice_fs_slh, bob_fs_ed, bob_fs_slh)))
   )

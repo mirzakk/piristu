@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Schedule
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.shadow.app.hardware.SecureMediaAndNfcManager
+import org.shadow.app.hardware.ShadowHcePairingService
 import org.shadow.app.security.ClipboardGuard
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.theme.LocalShadowColors
@@ -208,6 +210,7 @@ fun DeliveryTickIcon(
         "sent", "senttomixnet" -> Icons.Rounded.Check to tintDefault.copy(alpha = 0.8f)
         "delivered" -> Icons.Rounded.DoneAll to tintDefault.copy(alpha = 0.85f)
         "read" -> Icons.Rounded.DoneAll to ext.verifiedGreen
+        "failed" -> Icons.Rounded.ErrorOutline to ext.dangerRed
         else -> Icons.Rounded.Check to tintDefault.copy(alpha = 0.75f)
     }
     Icon(
@@ -243,14 +246,15 @@ fun QrProfileCardDialog(
     var frameIdx by remember(payloadUri) { mutableIntStateOf(0) }
     var actionNote by remember(payloadUri) { mutableStateOf<String?>(null) }
 
-    // Boost screen brightness cleanly while QR code is displayed (restored automatically on dismiss!)
+    // Gently elevate screen brightness cleanly to 0.74f (avoids OLED 90% white-bloom glare on
+    // receiving cameras while keeping dim screens crisp!) and restore automatically on dismiss!
     DisposableEffect(Unit) {
         val act = context as? Activity
         val prevBrightness = act?.window?.attributes?.screenBrightness ?: -1f
-        if (act != null) {
+        if (act != null && prevBrightness < 0.74f) {
             runCatching {
                 val lp = act.window.attributes
-                lp.screenBrightness = 0.90f
+                lp.screenBrightness = 0.74f
                 act.window.attributes = lp
             }
         }
@@ -262,6 +266,13 @@ fun QrProfileCardDialog(
                     act.window.attributes = lp
                 }
             }
+        }
+    }
+
+    // Arm HCE pairing URI whenever a ready invite QR card is visible
+    LaunchedEffect(payloadUri, isReady) {
+        if (isReady && payloadUri.length <= 1400) {
+            ShadowHcePairingService.activePairingUri = payloadUri
         }
     }
 
@@ -279,23 +290,14 @@ fun QrProfileCardDialog(
     val currentFramePayload = frames.getOrElse(frameIdx) { "" }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(currentFramePayload, isReady) {
-        val old = qrBitmap
         if (!isReady || currentFramePayload.isBlank()) {
             qrBitmap = null
-            if (old != null && !old.isRecycled) old.recycle()
         } else {
-            val fresh = withContext(Dispatchers.Default) {
+            // Let GC collect detached bitmaps safely — NEVER synchronously recycle while Skia
+            // RenderThread may still hold the previous frame's draw list!
+            qrBitmap = withContext(Dispatchers.Default) {
                 SecureMediaAndNfcManager.renderQrBitmap(currentFramePayload, 880)
             }
-            qrBitmap = fresh
-            if (old != null && old !== fresh && !old.isRecycled) old.recycle()
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose {
-            val old = qrBitmap
-            qrBitmap = null
-            if (old != null && !old.isRecycled) runCatching { old.recycle() }
         }
     }
 

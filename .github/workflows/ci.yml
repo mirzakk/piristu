@@ -41,7 +41,7 @@ jobs:
             if [[ "$f" == *"shadow-memlock"* || "$f" == *"shadow-ffi"* ]]; then
               continue
             fi
-            if ! grep -q 'forbid(unsafe_code)' "$f"; then
+            if ! grep -Eq '^[[:space:]]*#!\[forbid\(unsafe_code\)\]' "$f"; then
               echo "MISSING #![forbid(unsafe_code)] in $f"
               exit 1
             fi
@@ -64,7 +64,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo check --manifest-path fuzz/Cargo.toml
+          cargo check --manifest-path fuzz/Cargo.toml --locked
 
   supply-chain-deny:
     name: Supply-Chain Audit (cargo-deny)
@@ -101,6 +101,10 @@ jobs:
           for pv in specs/formal/protocol_model.pv specs/formal/pake_weaksecret_model.pv specs/formal/anonymity_diff_model.pv; do
             echo "=== ProVerif: $pv ==="
             "$PROVERIF" "$pv" | tee proverif_out.txt
+            if ! grep -qE "RESULT .* is true" proverif_out.txt; then
+              echo "PROVERIF PRODUCED ZERO VERIFIED TRUE RESULTS ON $pv!"
+              exit 1
+            fi
             if grep -qE "RESULT .* (is false|cannot be proved)" proverif_out.txt; then
               echo "PROVERIF VERIFICATION FAILED OR INCONCLUSIVE ON $pv!"
               exit 1
@@ -141,6 +145,17 @@ jobs:
           fi
           chmod +x scripts/build-android-jni.sh
           ./scripts/build-android-jni.sh
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            SO="android/app/src/main/jniLibs/${abi}/libshadow_ffi.so"
+            echo "=== ELF Hardening Audit: ${SO} ==="
+            "${READELF}" -l "${SO}" | grep -q 'GNU_RELRO'
+            "${READELF}" -d "${SO}" | grep -q 'BIND_NOW'
+            if "${READELF}" -S "${SO}" | grep -qE '\.debug_info|\.comment|\.note\.gnu\.build-id'; then
+              echo "UNEXPECTED DEBUG/COMMENT/BUILD-ID SECTION IN ${SO}!"
+              exit 1
+            fi
+          done
 
       - name: Verify Zero-GMS Dependency Tree, Unit Tests, Debug & R8 Release APKs & Lint
         working-directory: android

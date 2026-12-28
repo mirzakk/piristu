@@ -685,6 +685,11 @@ impl LocalMessengerStore {
             .iter()
             .any(|r| r.sender_tag == sender_tag && r.emoji == emoji)
         {
+            // CRITICAL-4 FIX: Enforce `deserialize_vec_max::<_, ReactionEntry, 256>` cap so
+            // vault deserialization can NEVER brick on unlock!
+            while msg.reactions.len() >= 256 {
+                msg.reactions.remove(0);
+            }
             msg.reactions.push(ReactionEntry { sender_tag, emoji });
         }
         Ok(())
@@ -705,9 +710,18 @@ impl LocalMessengerStore {
             .iter_mut()
             .find(|m| m.id == target_msg)
             .ok_or_else(|| ShadowError::NotFound("message".into()))?;
-        if let MessageBody::Text { text, .. } = &mut msg.body {
-            *text = new_text;
-            msg.edited_at_unix = Some(edited_at_unix);
+        match &mut msg.body {
+            MessageBody::Text { text, .. } => {
+                *text = new_text;
+                msg.edited_at_unix = Some(edited_at_unix);
+            }
+            MessageBody::BundledWithControl { primary, .. } => {
+                if let shadow_types::model::FlatMessageBody::Text { text, .. } = primary.as_mut() {
+                    *text = new_text;
+                    msg.edited_at_unix = Some(edited_at_unix);
+                }
+            }
+            _ => {}
         }
         // Forensic preview hygiene: recompute `conv.last_preview` immediately!
         self.recompute_conversation_preview(conv_id);

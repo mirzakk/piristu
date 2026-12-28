@@ -1,5 +1,8 @@
 package org.shadow.app.ui.stories
 
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.input.pointer.pointerInput
 import org.shadow.app.ui.trEnNow
 
 import android.graphics.Bitmap
@@ -197,7 +200,7 @@ fun StoriesScreen(
     // Full-screen Story Viewer Overlay
     if (viewerList.isNotEmpty()) {
         val current = viewerList[viewerIdx.coerceIn(0, viewerList.lastIndex)]
-        val bg = StoryBgPalettes[current.bgPalette % StoryBgPalettes.size]
+        val bg = StoryBgPalettes[Math.floorMod(current.bgPalette, StoryBgPalettes.size)]
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -266,17 +269,26 @@ fun StoriesScreen(
                     }
                 }
 
-                // Story Content (tap left/right to navigate)
+                // Story Content (tap left 1/3 for previous, right 2/3 for next)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clickable {
-                            if (viewerIdx + 1 < viewerList.size) {
-                                viewerIdx += 1
-                                onMarkViewed(viewerList[viewerIdx].storyIdHex)
-                            } else {
-                                viewerList = emptyList()
+                        .pointerInput(viewerList, viewerIdx) {
+                            detectTapGestures { offset ->
+                                if (offset.x < size.width / 3f) {
+                                    if (viewerIdx > 0) {
+                                        viewerIdx -= 1
+                                        onMarkViewed(viewerList[viewerIdx].storyIdHex)
+                                    }
+                                } else {
+                                    if (viewerIdx + 1 < viewerList.size) {
+                                        viewerIdx += 1
+                                        onMarkViewed(viewerList[viewerIdx].storyIdHex)
+                                    } else {
+                                        viewerList = emptyList()
+                                    }
+                                }
                             }
                         },
                     contentAlignment = Alignment.Center,
@@ -355,6 +367,13 @@ fun StoriesScreen(
                                 onValueChange = { replyInput = it },
                                 placeholder = { Text(trEnNow("Yanıt yaz...", "Write a reply..."), color = Color.White.copy(alpha = 0.7f)) },
                                 singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    cursorColor = Color.White,
+                                    focusedBorderColor = Color.White,
+                                    unfocusedBorderColor = Color.White.copy(alpha = 0.6f),
+                                ),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f),
                             )

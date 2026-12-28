@@ -31,7 +31,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 docker compose -f deploy/docker-compose.yml ps
 ```
 
-To expose ports publicly behind a TLS 1.3 WebTunnel reverse proxy, keep `MIXNODE_BIND_HOST=127.0.0.1` and place **Caddy** (`deploy/caddy-webtunnel.Caddyfile`) or **Nginx** (`deploy/nginx-webtunnel.conf`) on port `443`.
+To expose ports publicly behind a TLS 1.3 WebTunnel reverse proxy, keep `MIXNODE_BIND_HOST=127.0.0.1`, set `SHADOW_MIXNODE_DPI_MODE=webtunnel` (so the mixnode speaks WebTunnel framing behind the reverse proxy), and place **Caddy** (`deploy/caddy-webtunnel.Caddyfile`) or **Nginx** (`deploy/nginx-webtunnel.conf`) on port `443`.
 
 ### Multi-Node 5-Hop Cluster Topology
 
@@ -39,6 +39,7 @@ A single node cannot provide mixnet anonymity. For real 5-hop PQ-Sphinx mixing:
 1. Deploy **at least 5 `shadow-mixnode` hosts** across independent autonomous systems (ASNs), hosting providers, and jurisdictions.
 2. Deploy **at least 3 `shadow-box` replicas** so clients can verify multi-replica quorums and 2-server XOR-PIR.
 3. Export each node's generated public key (`/var/lib/shadow-mixnode/identity.pub` and `/var/lib/shadow-box/identity.pub`) and configure `SHADOW_MIXNODE_PEERS`, `SHADOW_MIXNODE_BOX_PEERS`, and `SHADOW_BOX_REPLICA_PEERS`.
+4. To enable real upstream cover-packet emission on `shadow-delegate`, configure `SHADOW_DELEGATE_UPSTREAM_ADDR` (and optional `SHADOW_DELEGATE_UPSTREAM_PUB_B64` for PQ-Noise authenticated forwarding to an entry mixnode or `shadow-box`).
 
 ---
 

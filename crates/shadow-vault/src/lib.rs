@@ -359,7 +359,22 @@ impl ForensicVaultSession {
         config: PoolConfig,
         creds: &VaultCredentials<'_>,
     ) -> Result<Self, ShadowError> {
+        Self::open_directory_with_destructor(dir, config, creds, None)
+    }
+
+    /// Open an existing vault directory with an optional StrongBox `HardwareKeyDestructor` attached
+    /// BEFORE `pool.authenticate(creds)` so Panic PIN, max-failed-attempts, and Dead-Man auto-shred
+    /// ALWAYS synchronously destroy the hardware keystore entry too (`HIGH-2` FIX)!
+    pub fn open_directory_with_destructor(
+        dir: &Path,
+        config: PoolConfig,
+        creds: &VaultCredentials<'_>,
+        hw_destructor: Option<HardwareKeyDestructor>,
+    ) -> Result<Self, ShadowError> {
         let mut pool = UnifiedExtentPool::open_on_disk(dir, config)?;
+        if let Some(hook) = hw_destructor {
+            pool.set_hardware_key_destructor(hook);
+        }
         let handle = pool.authenticate(creds)?;
         let (store, commit_tracker) = load_sharded_store(&pool, &handle)?;
         let search_index = match handle.read_stream_bytes(&pool, b"search:v2:index")? {
@@ -482,12 +497,63 @@ impl ForensicVaultSession {
             &mut self.handle,
         )?;
         let mut new_search = EncryptedSearchIndex::new(self.handle.search_subkey());
+        let mut new_blob_ids = BTreeSet::new();
+        if let Some(aid) = new_store.settings.self_avatar_blob_id {
+            new_blob_ids.insert(aid);
+        }
+        for s in &new_store.stories {
+            if let Some(ref m) = s.media_manifest {
+                new_blob_ids.insert(m.attachment_id);
+            }
+        }
         for (&conv_id, list) in &new_store.messages_by_conv {
             for msg in list {
-                if let MessageBody::Text { ref text, .. } = msg.body {
-                    new_search.index_message(conv_id, msg.id, text);
+                let effective = match &msg.body {
+                    MessageBody::BundledWithControl { primary, .. } => primary.to_message_body(),
+                    other => other.clone(),
+                };
+                match &effective {
+                    MessageBody::Text { text, .. } => {
+                        new_search.index_message(conv_id, msg.id, text);
+                    }
+                    MessageBody::Poll { question, .. } => {
+                        new_search.index_message(conv_id, msg.id, question);
+                    }
+                    MessageBody::FileAttachment { manifest, .. }
+                    | MessageBody::VoiceNote { manifest, .. } => {
+                        new_blob_ids.insert(manifest.attachment_id);
+                    }
+                    _ => {}
                 }
             }
+        }
+        // Collect pre-existing blob IDs absent from the restored archive so we shred them cleanly!
+        let mut old_blob_ids = BTreeSet::new();
+        if let Some(aid) = self.store.settings.self_avatar_blob_id {
+            old_blob_ids.insert(aid);
+        }
+        for s in &self.store.stories {
+            if let Some(ref m) = s.media_manifest {
+                old_blob_ids.insert(m.attachment_id);
+            }
+        }
+        for list in self.store.messages_by_conv.values() {
+            for msg in list {
+                let effective = match &msg.body {
+                    MessageBody::BundledWithControl { primary, .. } => primary.to_message_body(),
+                    other => other.clone(),
+                };
+                match &effective {
+                    MessageBody::FileAttachment { manifest, .. }
+                    | MessageBody::VoiceNote { manifest, .. } => {
+                        old_blob_ids.insert(manifest.attachment_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for orphan_blob in old_blob_ids.difference(&new_blob_ids) {
+            let _ = EncryptedBlobStore::shred(&mut self.pool, &mut self.handle, *orphan_blob);
         }
         // Preserve old stream keys with zeroed hashes so `save_sharded_store_and_index`
         // rewrites ALL new streams AND physically shreds every obsolete old page/ratchet/MLS stream!

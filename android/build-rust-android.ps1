@@ -34,7 +34,7 @@ function Resolve-NdkBin {
             $cand = Join-Path $pinned "toolchains\llvm\prebuilt\windows-x86_64\bin"
             if (Test-Path $cand) { return $cand }
         }
-        $latest = Get-ChildItem $ndkBase -Directory | Sort-Object Name -Descending | Select-Object -First 1
+        $latest = Get-ChildItem $ndkBase -Directory | Sort-Object { try { [version]$_.Name } catch { [version]"0.0.0.0" } } -Descending | Select-Object -First 1
         if ($latest) {
             $cand = Join-Path $latest.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin"
             if (Test-Path $cand) { return $cand }
@@ -48,6 +48,9 @@ try {
     $ndkBin = Resolve-NdkBin
     $stripExe = Join-Path $ndkBin "llvm-strip.exe"
     $objcopyExe = Join-Path $ndkBin "llvm-objcopy.exe"
+    if (-not (Test-Path $stripExe)) {
+        throw "Required llvm-strip.exe not found at $stripExe"
+    }
     Write-Host "Using Android NDK LLVM toolchain at $ndkBin" -ForegroundColor Cyan
 
     # Reproducible build environment: deterministic timestamps & stripped host filesystem paths
@@ -67,17 +70,23 @@ try {
         $clangxx = Join-Path $ndkBin "$($meta.ClangPrefix)-clang++.cmd"
         $ar = Join-Path $ndkBin "llvm-ar.exe"
 
+        $abiFlags = if ($meta.Abi -in @("arm64-v8a", "x86_64")) {
+            "$baseFlags -C link-arg=-Wl,-z,max-page-size=16384"
+        } else {
+            $baseFlags
+        }
         Set-Item -Path "Env:CARGO_TARGET_${targetUpper}_LINKER" -Value $clang
         Set-Item -Path "Env:CC_${targetUnderscore}" -Value $clang
         Set-Item -Path "Env:CXX_${targetUnderscore}" -Value $clangxx
         Set-Item -Path "Env:AR_${targetUnderscore}" -Value $ar
-        Set-Item -Path "Env:CARGO_TARGET_${targetUpper}_RUSTFLAGS" -Value $baseFlags
+        Set-Item -Path "Env:CARGO_TARGET_${targetUpper}_RUSTFLAGS" -Value $abiFlags
 
         Write-Host "Building reproducible libshadow_ffi.so for $t ($($meta.Abi))..." -ForegroundColor Cyan
         cargo build --release --locked -p shadow-ffi --target $t
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-        $srcSo = Join-Path $RepoRoot "target\$t\release\libshadow_ffi.so"
+        $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+        $srcSo = Join-Path $targetBase "$t\release\libshadow_ffi.so"
         $destDir = Join-Path $JniLibs $meta.Abi
         New-Item -ItemType Directory -Force -Path $destDir | Out-Null
         $destSo = Join-Path $destDir "libshadow_ffi.so"

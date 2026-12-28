@@ -91,34 +91,39 @@ object SecureMediaAndNfcManager {
     )
 
     /**
-     * Extract a Piristu/Shadow pairing URI even when embedded inside chat prose
-     * (e.g. `"Add me on Piristu:\npiristu://i/Aw... merhaba"`) or hard-wrapped across lines.
-     * - Strictly ASCII base64url characters (`A-Za-z0-9-_=`, plus `/` only for `*-qr://` / `*-qr-part://`).
+     * Extract a Piristu/Shadow pairing URI even when embedded inside surrounding chat prose
+     * (including Turkish text with `'İ'`/`'ı'`!) or hard-wrapped across lines.
+     * - Searches directly on `raw` with `ignoreCase = true` (NEVER `raw.lowercase()` which shifts
+     *   UTF-16 indices on Turkish `'İ'` -> `"i\u0307"`!).
+     * - Strictly ASCII base64url characters (`A-Za-z0-9-_=`, plus `/` and `:` for `*-qr-part://`
+     *   multipart frames carrying `shadow://invite/...` inner prefixes!).
      * - NEVER bridges spaces (`' '`) or tabs (`'\t'`), preventing trailing chat words from corrupting URIs.
      * - Only bridges CR/LF when the next line starts with >= 32 unbroken ASCII base64url chars.
      */
     fun extractPairingUri(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
-        val lower = raw.lowercase()
         var bestPos = Int.MAX_VALUE
         var bestPrefix: String? = null
         for (pfx in PAIRING_PREFIXES) {
-            val pos = lower.indexOf(pfx)
+            val pos = raw.indexOf(pfx, ignoreCase = true)
             if (pos >= 0 && pos < bestPos) {
                 bestPos = pos
                 bestPrefix = pfx
             }
         }
         val matchedPrefix = bestPrefix ?: return null
-        val allowSlash = matchedPrefix.contains("-qr://") || matchedPrefix.contains("-qr-part://")
+        val isMultipart = matchedPrefix.contains("-qr-part://")
+        val allowSlash = matchedPrefix.contains("-qr://") || isMultipart
         fun isAsciiB64Char(ch: Char): Boolean =
             ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
                 ch == '-' || ch == '_' || ch == '=' ||
-                (allowSlash && (ch == '/' || ch == '+'))
+                (allowSlash && (ch == '/' || ch == '+')) ||
+                (isMultipart && ch == ':')
         fun isAsciiB64Unpadded(ch: Char): Boolean =
             ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
                 ch == '-' || ch == '_' ||
-                (allowSlash && (ch == '/' || ch == '+'))
+                (allowSlash && (ch == '/' || ch == '+')) ||
+                (isMultipart && ch == ':')
 
         val rest = raw.substring(bestPos + matchedPrefix.length)
         val sb = StringBuilder(rest.length.coerceAtMost(2048))
@@ -177,7 +182,23 @@ object SecureMediaAndNfcManager {
         redactionBoxesNormalized: List<FloatArray>,
     ): ByteArray {
         if (source.isRecycled) return ByteArray(0)
-        val mutable = source.copy(Bitmap.Config.ARGB_8888, true) ?: return ByteArray(0)
+        // Downscale > 4096px phone camera captures cleanly so Rust StrictCdrGuard (4096x4096 cap)
+        // ALWAYS accepts real flagship camera photos!
+        val maxEdge = maxOf(source.width, source.height)
+        val workingSrc = if (maxEdge > 3840) {
+            val scale = 3840f / maxEdge.toFloat()
+            source.scale(
+                (source.width * scale).toInt().coerceAtLeast(1),
+                (source.height * scale).toInt().coerceAtLeast(1),
+            )
+        } else {
+            source
+        }
+        val mutable = workingSrc.copy(Bitmap.Config.ARGB_8888, true) ?: run {
+            if (workingSrc !== source && !workingSrc.isRecycled) workingSrc.recycle()
+            return ByteArray(0)
+        }
+        if (workingSrc !== source && !workingSrc.isRecycled) workingSrc.recycle()
         try {
             val canvas = Canvas(mutable)
             val paint = Paint().apply {
@@ -388,10 +409,148 @@ object SecureMediaAndNfcManager {
     }
 
     /**
-     * Multi-pass OEM-safe QR decoder from CameraX Y-plane luminance bytes:
-     * 1. Tightly packs `rowStride`/`pixelStride` rows (eliminates Samsung/Xiaomi/Pixel buffer skew!).
-     * 2. Pass 1 & 2: Center 68% square viewfinder ROI (`HybridBinarizer` -> `GlobalHistogramBinarizer`).
-     * 3. Pass 3 & 4: Full frame (`HybridBinarizer` -> `GlobalHistogramBinarizer` + inverted luminance).
+     * 2x2 box-filter luminance downsampler:
+     * - Eliminates OLED/LCD subpixel RGB moiré stripes & high-frequency sensor noise!
+     * - Cuts ZXing decode time ~4x and dramatically improves close-up large-module QR locks!
+     */
+    private fun downsampleLuma2x(
+        src: ByteArray,
+        srcW: Int,
+        srcH: Int,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int,
+    ): Pair<ByteArray, Pair<Int, Int>> {
+        val outW = (cropW / 2).coerceAtLeast(1)
+        val outH = (cropH / 2).coerceAtLeast(1)
+        val out = ByteArray(outW * outH)
+        var dst = 0
+        for (oy in 0 until outH) {
+            val r0 = (cropY + oy * 2).coerceAtMost(srcH - 1) * srcW + cropX
+            val r1 = (cropY + oy * 2 + 1).coerceAtMost(srcH - 1) * srcW + cropX
+            for (ox in 0 until outW) {
+                val c0 = ox * 2
+                val c1 = (c0 + 1).coerceAtMost(cropW - 1)
+                val sum = (src[r0 + c0].toInt() and 0xFF) +
+                    (src[r0 + c1].toInt() and 0xFF) +
+                    (src[r1 + c0].toInt() and 0xFF) +
+                    (src[r1 + c1].toInt() and 0xFF)
+                out[dst++] = (sum ushr 2).toByte()
+            }
+        }
+        return out to (outW to outH)
+    }
+
+    /**
+     * Glare-resistant percentile (`p5..p95`) contrast normalizer:
+     * Unlike naive min/max stretch (which breaks when a ceiling lamp creates a `255` glare spot),
+     * clamping to the 5th..95th luminance percentiles ignores specular reflections and rescues
+     * washed-out / dimmed / angled phone screens!
+     */
+    private fun percentileStretchLuma(src: ByteArray): ByteArray? {
+        val hist = IntArray(256)
+        for (b in src) {
+            hist[b.toInt() and 0xFF]++
+        }
+        val total = src.size
+        val lowTarget = (total * 5) / 100
+        val highTarget = (total * 95) / 100
+        var acc = 0
+        var pLow = 0
+        var pHigh = 255
+        for (i in 0..255) {
+            acc += hist[i]
+            if (acc >= lowTarget) {
+                pLow = i
+                break
+            }
+        }
+        acc = 0
+        for (i in 0..255) {
+            acc += hist[i]
+            if (acc >= highTarget) {
+                pHigh = i
+                break
+            }
+        }
+        val span = pHigh - pLow
+        if (span < 16 || (pLow <= 8 && pHigh >= 247)) return null
+        val out = ByteArray(total)
+        for (i in src.indices) {
+            val v = src[i].toInt() and 0xFF
+            out[i] = (((v - pLow) * 255) / span).coerceIn(0, 255).toByte()
+        }
+        return out
+    }
+
+    /**
+     * Mild 3x3 unsharp mask (`2 * center - box_avg`) to recover slightly defocused/soft camera frames.
+     */
+    private fun unsharpLuma(src: ByteArray, w: Int, h: Int): ByteArray {
+        val out = ByteArray(src.size)
+        System.arraycopy(src, 0, out, 0, src.size)
+        for (y in 1 until h - 1) {
+            val rowPrev = (y - 1) * w
+            val rowCurr = y * w
+            val rowNext = (y + 1) * w
+            for (x in 1 until w - 1) {
+                val center = src[rowCurr + x].toInt() and 0xFF
+                val avg = (
+                    (src[rowPrev + x - 1].toInt() and 0xFF) +
+                        (src[rowPrev + x].toInt() and 0xFF) +
+                        (src[rowPrev + x + 1].toInt() and 0xFF) +
+                        (src[rowCurr + x - 1].toInt() and 0xFF) +
+                        center +
+                        (src[rowCurr + x + 1].toInt() and 0xFF) +
+                        (src[rowNext + x - 1].toInt() and 0xFF) +
+                        (src[rowNext + x].toInt() and 0xFF) +
+                        (src[rowNext + x + 1].toInt() and 0xFF)
+                    ) / 9
+                out[rowCurr + x] = (center + ((center - avg) * 3) / 2).coerceIn(0, 255).toByte()
+            }
+        }
+        return out
+    }
+
+    /**
+     * Fast nearest-neighbor luma rotation around the center by `angleDeg`.
+     * Rescues compound handheld camera tilt (`yaw + pitch + roll`) where ZXing's grid sampler
+     * throws `ChecksumException` until roll is brought close to 0°.
+     */
+    private fun rotateLuma(src: ByteArray, w: Int, h: Int, angleDeg: Double): ByteArray {
+        val out = ByteArray(w * h) { 128.toByte() }
+        val rad = Math.toRadians(angleDeg)
+        val cosA = kotlin.math.cos(rad)
+        val sinA = kotlin.math.sin(rad)
+        val cx = w / 2.0
+        val cy = h / 2.0
+        for (y in 0 until h) {
+            val dy = y - cy
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val dx = x - cx
+                val sx = (cx + dx * cosA + dy * sinA).toInt()
+                val sy = (cy - dx * sinA + dy * cosA).toInt()
+                if (sx in 0 until w && sy in 0 until h) {
+                    out[rowOff + x] = src[sy * w + sx]
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Flagship 8-Stage Physical-World QR Decoder from CameraX Y-plane luminance bytes:
+     * - Tight OEM-safe `rowStride`/`pixelStride` packing (eliminates Samsung/Xiaomi/Pixel skew).
+     * - **Stage 1 (Fastest + OLED Moiré Killer):** 2× box-downsampled center 86% ROI.
+     * - **Stage 2:** Native-res center 72% square viewfinder ROI.
+     * - **Stage 3:** 2× box-downsampled full frame (+ inverted for dark-mode/inverted screens).
+     * - **Stage 4:** Native-res full frame (+ inverted).
+     * - **Stage 5:** Tight 50% center ROI (locks onto small/distant QRs on laptops/monitors).
+     * - **Stage 6:** Glare-immune `p5..p95` percentile contrast stretch (+ inverted) on 2× center ROI.
+     * - **Stage 7:** 3×3 unsharp mask (glare-normalized & direct) on 2× center ROI (defocused lenses).
+     * - **Stage 8:** Compound tilt & oblique perspective rescue (`±15°` de-rotation + `1.20×` axis foreshortening stretch).
      */
     @Synchronized
     fun decodeQrFromLumaBytes(
@@ -429,71 +588,148 @@ object SecureMediaAndNfcManager {
         }
 
         try {
-            // Fast Pass 1-2: Center 72% square ROI (matches viewfinder, eliminates glare/edges!)
-            val roiSide = (minOf(width, height) * 72) / 100
-            if (roiSide >= 120) {
-                val left = (width - roiSide) / 2
-                val top = (height - roiSide) / 2
-                val roiSource = PlanarYUVLuminanceSource(
-                    packed, width, height, left, top, roiSide, roiSide, false
-                )
-                tryDecodeLuminance(roiSource)?.let { return it }
+            val roiSide = (minOf(width, height) * 86) / 100
+            val roiLeft = (width - roiSide) / 2
+            val roiTop = (height - roiSide) / 2
+
+            // Stage 1: Fast 2x box-downsampled center 86% ROI (kills OLED moiré & preserves rotated corners!)
+            var dsRoiBytes: ByteArray? = null
+            var dsW = 0
+            var dsH = 0
+            if (roiSide >= 240) {
+                val (ds, dims) = downsampleLuma2x(packed, width, height, roiLeft, roiTop, roiSide, roiSide)
+                dsRoiBytes = ds
+                dsW = dims.first
+                dsH = dims.second
+                val dsSrc = PlanarYUVLuminanceSource(ds, dsW, dsH, 0, 0, dsW, dsH, false)
+                tryDecodeLuminance(dsSrc)?.let { return it }
             }
 
-            // Pass 3-4: Full frame + inverted (catches off-center, tilted, or dark-mode inverted QR!)
-            val fullSource = PlanarYUVLuminanceSource(
-                packed, width, height, 0, 0, width, height, false
-            )
-            tryDecodeLuminance(fullSource)?.let { return it }
-            tryDecodeLuminance(fullSource.invert())?.let { return it }
+            try {
+                // Stage 2: Native-resolution center 72% square ROI
+                val natSide = (minOf(width, height) * 72) / 100
+                if (natSide >= 100) {
+                    val left = (width - natSide) / 2
+                    val top = (height - natSide) / 2
+                    val roiSource = PlanarYUVLuminanceSource(
+                        packed, width, height, left, top, natSide, natSide, false
+                    )
+                    tryDecodeLuminance(roiSource)?.let { return it }
+                }
 
-            // Pass 5: Tight 50% center ROI (helps lock onto small/distant QR codes on monitors!)
-            val tightSide = (minOf(width, height) * 50) / 100
-            if (tightSide >= 100) {
-                val tLeft = (width - tightSide) / 2
-                val tTop = (height - tightSide) / 2
-                val tightSource = PlanarYUVLuminanceSource(
-                    packed, width, height, tLeft, tTop, tightSide, tightSide, false
-                )
-                tryDecodeLuminance(tightSource)?.let { return it }
-            }
-
-            // Pass 6: Contrast-stretched center ROI (recovers dim/washed-out backlit phone screens!)
-            if (roiSide >= 120) {
-                val left = (width - roiSide) / 2
-                val top = (height - roiSide) / 2
-                val stretched = ByteArray(roiSide * roiSide)
-                try {
-                    var minL = 255
-                    var maxL = 0
-                    for (r in 0 until roiSide) {
-                        val rowBase = (top + r) * width + left
-                        for (c in 0 until roiSide) {
-                            val v = packed[rowBase + c].toInt() and 0xFF
-                            if (v < minL) minL = v
-                            if (v > maxL) maxL = v
-                        }
+                // Stage 3: 2x box-downsampled full frame + inverted
+                if (width >= 320 && height >= 320) {
+                    val (dsFull, dims) = downsampleLuma2x(packed, width, height, 0, 0, width, height)
+                    try {
+                        val dsFullSrc = PlanarYUVLuminanceSource(
+                            dsFull, dims.first, dims.second, 0, 0, dims.first, dims.second, false
+                        )
+                        tryDecodeLuminance(dsFullSrc)?.let { return it }
+                        tryDecodeLuminance(dsFullSrc.invert())?.let { return it }
+                    } finally {
+                        dsFull.fill(0)
                     }
-                    val span = (maxL - minL).coerceAtLeast(1)
-                    if (span in 20..220) {
-                        var dst = 0
-                        for (r in 0 until roiSide) {
-                            val rowBase = (top + r) * width + left
-                            for (c in 0 until roiSide) {
-                                val v = packed[rowBase + c].toInt() and 0xFF
-                                stretched[dst++] = (((v - minL) * 255) / span).coerceIn(0, 255).toByte()
-                            }
-                        }
+                }
+
+                // Stage 4: Full native frame + inverted (handles high-density / off-center QRs)
+                val fullSource = PlanarYUVLuminanceSource(
+                    packed, width, height, 0, 0, width, height, false
+                )
+                tryDecodeLuminance(fullSource)?.let { return it }
+                tryDecodeLuminance(fullSource.invert())?.let { return it }
+
+                // Stage 5: Tight 50% center ROI (distant/small QR codes on monitors or second phones)
+                val tightSide = (minOf(width, height) * 50) / 100
+                if (tightSide >= 96) {
+                    val tLeft = (width - tightSide) / 2
+                    val tTop = (height - tightSide) / 2
+                    val tightSource = PlanarYUVLuminanceSource(
+                        packed, width, height, tLeft, tTop, tightSide, tightSide, false
+                    )
+                    tryDecodeLuminance(tightSource)?.let { return it }
+                }
+
+                // Stage 6: Glare-immune p5..p95 percentile contrast stretch (rescues specular glare & dim screens!)
+                val workLuma = dsRoiBytes ?: packed
+                val workW = if (dsRoiBytes != null) dsW else width
+                val workH = if (dsRoiBytes != null) dsH else height
+                percentileStretchLuma(workLuma)?.let { stretched ->
+                    try {
                         val stretchSrc = PlanarYUVLuminanceSource(
-                            stretched, roiSide, roiSide, 0, 0, roiSide, roiSide, false
+                            stretched, workW, workH, 0, 0, workW, workH, false
                         )
                         tryDecodeLuminance(stretchSrc)?.let { return it }
+                        tryDecodeLuminance(stretchSrc.invert())?.let { return it }
+                        // Stage 7a: Unsharp mask on glare-normalized ROI (defocus + dim screen combined!)
+                        val sharpStretched = unsharpLuma(stretched, workW, workH)
+                        try {
+                            val ssSrc = PlanarYUVLuminanceSource(
+                                sharpStretched, workW, workH, 0, 0, workW, workH, false
+                            )
+                            tryDecodeLuminance(ssSrc)?.let { return it }
+                        } finally {
+                            sharpStretched.fill(0)
+                        }
+                    } finally {
+                        stretched.fill(0)
                     }
-                } finally {
-                    stretched.fill(0)
                 }
+
+                // Stage 7b: 3x3 unsharp mask directly on center ROI (recovers soft/out-of-focus lens blur!)
+                if (workW >= 96 && workH >= 96) {
+                    val sharp = unsharpLuma(workLuma, workW, workH)
+                    try {
+                        val sharpSrc = PlanarYUVLuminanceSource(
+                            sharp, workW, workH, 0, 0, workW, workH, false
+                        )
+                        tryDecodeLuminance(sharpSrc)?.let { return it }
+                    } finally {
+                        sharp.fill(0)
+                    }
+                    // Stage 8a: Compound roll+perspective rescue (+/-15 deg de-rotation on 2x center ROI)
+                    for (deg in doubleArrayOf(-15.0, 15.0)) {
+                        val rot = rotateLuma(workLuma, workW, workH, deg)
+                        try {
+                            val rotSrc = PlanarYUVLuminanceSource(rot, workW, workH, 0, 0, workW, workH, false)
+                            tryDecodeLuminance(rotSrc)?.let { return it }
+                        } finally {
+                            rot.fill(0)
+                        }
+                    }
+                    // Stage 8b: Oblique-angle foreshortening rescue (stretches narrow axis by 1.20x for steep 25-35 deg screen tilt!)
+                    val wideW = (workW * 6) / 5
+                    val wideLuma = ByteArray(wideW * workH)
+                    try {
+                        for (y in 0 until workH) {
+                            val srcRow = y * workW
+                            val dstRow = y * wideW
+                            for (x in 0 until wideW) {
+                                val sx = ((x * workW) / wideW).coerceIn(0, workW - 1)
+                                wideLuma[dstRow + x] = workLuma[srcRow + sx]
+                            }
+                        }
+                        val wideSrc = PlanarYUVLuminanceSource(wideLuma, wideW, workH, 0, 0, wideW, workH, false)
+                        tryDecodeLuminance(wideSrc)?.let { return it }
+                    } finally {
+                        wideLuma.fill(0)
+                    }
+                    val tallH = (workH * 6) / 5
+                    val tallLuma = ByteArray(workW * tallH)
+                    try {
+                        for (y in 0 until tallH) {
+                            val sy = ((y * workH) / tallH).coerceIn(0, workH - 1)
+                            System.arraycopy(workLuma, sy * workW, tallLuma, y * workW, workW)
+                        }
+                        val tallSrc = PlanarYUVLuminanceSource(tallLuma, workW, tallH, 0, 0, workW, tallH, false)
+                        tryDecodeLuminance(tallSrc)?.let { return it }
+                    } finally {
+                        tallLuma.fill(0)
+                    }
+                }
+                return null
+            } finally {
+                dsRoiBytes?.fill(0)
             }
-            return null
         } finally {
             if (packed !== yBytes) packed.fill(0)
             qrReader.reset()
@@ -501,34 +737,76 @@ object SecureMediaAndNfcManager {
     }
 
     /**
-     * Multi-pass QR decoder from an Android `Bitmap` (used by "Scan from Gallery Image" and tests!).
-     * Safely downscales oversized camera/screenshot bitmaps, runs `HybridBinarizer`,
-     * `GlobalHistogramBinarizer`, and inverted luminance passes.
+     * Flagship Multi-Pass Gallery / Screenshot QR Decoder from an Android `Bitmap`:
+     * 1. Adds a mandatory pure-white quiet-zone border (so tightly cropped QR screenshots NEVER fail!).
+     * 2. Tries sharp `RGBLuminanceSource` (`Hybrid` + `GlobalHistogram` + inverted).
+     * 3. Converts to packed luma and runs the full 8-stage physical-world pipeline (2× downsampling,
+     *    72% & 50% center crops for tall `1080×2400` phone screenshots, glare-immune `p5..p95` stretch,
+     *    3×3 unsharp mask for blurry photos, and `±15°` / `1.20×` handheld tilt recovery!).
      */
     @Synchronized
     fun decodeQrFromBitmap(sourceBitmap: Bitmap): String? {
         if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) return null
         val maxDim = maxOf(sourceBitmap.width, sourceBitmap.height)
-        val workBmp = if (maxDim > 1400) {
-            val scale = 1400f / maxDim.toFloat()
+        val scaledBmp = if (maxDim > 1440) {
+            val scale = 1440f / maxDim.toFloat()
             sourceBitmap.scale(
                 (sourceBitmap.width * scale).toInt().coerceAtLeast(1),
                 (sourceBitmap.height * scale).toInt().coerceAtLeast(1),
+                filter = false,
             )
         } else {
             sourceBitmap
         }
+        // Pad with a 24px pure-white quiet zone so zero-margin cropped QR screenshots ALWAYS decode!
+        val pad = 24
+        val paddedBmp = createBitmap(scaledBmp.width + pad * 2, scaledBmp.height + pad * 2)
         try {
-            val w = workBmp.width
-            val h = workBmp.height
+            val c = Canvas(paddedBmp)
+            c.drawColor(Color.WHITE)
+            c.drawBitmap(scaledBmp, pad.toFloat(), pad.toFloat(), Paint().apply { isFilterBitmap = false })
+
+            val w = paddedBmp.width
+            val h = paddedBmp.height
             val pixels = IntArray(w * h)
-            workBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            paddedBmp.getPixels(pixels, 0, w, 0, 0, w, h)
             val rgbSource = RGBLuminanceSource(w, h, pixels)
             tryDecodeLuminance(rgbSource)?.let { return it }
             tryDecodeLuminance(rgbSource.invert())?.let { return it }
+
+            // Convert ARGB pixels to luma and run our full 8-stage physical-world decoder
+            // (handles tall phone screenshots, blurry photos of screens, moiré, dim glare, and tilt!).
+            val luma = ByteArray(w * h)
+            try {
+                for (i in pixels.indices) {
+                    val px = pixels[i]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    luma[i] = ((77 * r + 150 * g + 29 * b) shr 8).toByte()
+                }
+                decodeQrFromLumaBytes(luma, w, h, w, 1)?.let { return it }
+
+                // Extra tall-screenshot scan: if aspect ratio is tall (phone screenshot of dialog),
+                // also test upper-center and middle-center square crops!
+                if (h > w * 13 / 10) {
+                    val side = (w * 88) / 100
+                    val cropX = (w - side) / 2
+                    for (fracNum in intArrayOf(22, 34, 46)) {
+                        val cropY = ((h - side) * fracNum) / 100
+                        if (cropY >= 0 && cropY + side <= h) {
+                            val subSrc = PlanarYUVLuminanceSource(luma, w, h, cropX, cropY, side, side, false)
+                            tryDecodeLuminance(subSrc)?.let { return it }
+                        }
+                    }
+                }
+            } finally {
+                luma.fill(0)
+            }
             return null
         } finally {
-            if (workBmp !== sourceBitmap) workBmp.recycle()
+            if (!paddedBmp.isRecycled) paddedBmp.recycle()
+            if (scaledBmp !== sourceBitmap && !scaledBmp.isRecycled) scaledBmp.recycle()
             qrReader.reset()
         }
     }

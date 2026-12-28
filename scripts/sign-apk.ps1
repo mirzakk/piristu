@@ -4,7 +4,7 @@
 #
 # Usage:
 #   .\scripts\sign-apk.ps1
-#   .\scripts\sign-apk.ps1 -InputApk .\piristu-v1.1.0-android-release-unsigned.apk -OutApk .\piristu-v1.1.0-android-release-signed.apk
+#   .\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.0-android-release-unsigned.apk -OutApk .\piristu-v1.2.0-android-release-signed.apk
 
 param(
     [string]$InputApk = "",
@@ -95,27 +95,27 @@ if ($StorePass.Length -lt 6) {
     throw "Keystore password must be at least 6 characters."
 }
 
-if (-not (Test-Path $KeystorePath)) {
-    if (-not $CreateKeystoreIfMissing) {
-        throw "Keystore does not exist at $KeystorePath"
-    }
-    Write-Host "Generating personal RSA-4096 Android signing keystore at $KeystorePath ..." -ForegroundColor Yellow
-    & $keytool -genkeypair -v `
-        -keystore $KeystorePath `
-        -storetype PKCS12 `
-        -alias $KeyAlias `
-        -keyalg RSA -keysize 4096 -validity 10000 `
-        -storepass $StorePass -keypass $KeyPass `
-        -dname "CN=Piristu Personal Release, OU=Local Signing, O=Piristu, C=XX"
-    if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
-}
-
 $alignedTmp = "$OutApk.aligned.tmp"
 $env:PIRISTU_KS_PASS = $StorePass
 $env:PIRISTU_KEY_PASS = $KeyPass
 try {
-    Write-Host "1/3 Aligning APK (4-byte zipalign, page-aligned native .so)..." -ForegroundColor Cyan
-    & $zipalign -p -f 4 $InputApk $alignedTmp
+    if (-not (Test-Path $KeystorePath)) {
+        if (-not $CreateKeystoreIfMissing) {
+            throw "Keystore does not exist at $KeystorePath"
+        }
+        Write-Host "Generating personal RSA-4096 Android signing keystore at $KeystorePath ..." -ForegroundColor Yellow
+        & $keytool -genkeypair -v `
+            -keystore $KeystorePath `
+            -storetype PKCS12 `
+            -alias $KeyAlias `
+            -keyalg RSA -keysize 4096 -validity 10000 `
+            -storepass:env PIRISTU_KS_PASS -keypass:env PIRISTU_KEY_PASS `
+            -dname "CN=Piristu Personal Release, OU=Local Signing, O=Piristu, C=XX"
+        if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
+    }
+
+    Write-Host "1/3 Aligning APK (16 KB page-aligned native .so for Android 15/16)..." -ForegroundColor Cyan
+    & $zipalign -P 16 -f 4 $InputApk $alignedTmp
     if ($LASTEXITCODE -ne 0) { throw "zipalign failed with exit code $LASTEXITCODE" }
 
     Write-Host "2/3 Signing APK with APK Signature Scheme v2 + v3 (minSdk 28)..." -ForegroundColor Cyan

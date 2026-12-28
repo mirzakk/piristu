@@ -34,7 +34,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 **Windows PowerShell:**
 ```powershell
-Get-FileHash .\piristu-v1.1.0-android-release-unsigned.apk -Algorithm SHA256
+Get-FileHash .\piristu-v1.2.0-android-release-unsigned.apk -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -48,12 +48,12 @@ Piristu includes cross-platform signing helpers that automatically locate Androi
 
 **Windows PowerShell:**
 ```powershell
-.\scripts\sign-apk.ps1 -InputApk .\piristu-v1.1.0-android-release-unsigned.apk
+.\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.0-android-release-unsigned.apk
 ```
 
 **Linux / macOS:**
 ```bash
-./scripts/sign-apk.sh ./piristu-v1.1.0-android-release-unsigned.apk
+./scripts/sign-apk.sh ./piristu-v1.2.0-android-release-unsigned.apk
 ```
 
 <details>
@@ -67,8 +67,8 @@ keytool -genkeypair -v \
   -alias piristu_release \
   -keyalg RSA -keysize 4096 -validity 10000
 
-# 2. Page-align native .so libraries and sign with APK Signature Scheme v2 + v3
-zipalign -p -f 4 piristu-v1.1.0-android-release-unsigned.apk piristu-aligned.apk
+# 2. 16 KB page-align native .so libraries (Android 15/16) and sign with APK Signature Scheme v2 + v3
+zipalign -P 16 -f 4 piristu-v1.2.0-android-release-unsigned.apk piristu-aligned.apk
 apksigner sign \
   --ks piristu-personal.jks \
   --ks-key-alias piristu_release \
@@ -85,7 +85,7 @@ apksigner verify --min-sdk-version 28 --verbose piristu-release-signed.apk
 
 </details>
 
-Then install on your device via USB (`adb install -r piristu-v1.1.0-android-release-signed.apk`) or transfer the signed APK offline and install from your device's file manager.
+Then install on your device via USB (`adb install -r piristu-v1.2.0-android-release-signed.apk`) or transfer the signed APK offline and install from your device's file manager.
 
 ---
 
@@ -94,7 +94,7 @@ Then install on your device via USB (`adb install -r piristu-v1.1.0-android-rele
 To independently confirm that the CI Release APK matches the public source tree bit-for-bit:
 
 ```bash
-git checkout v1.1.0
+git checkout v1.2.0
 export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
 export SOURCE_DATE_EPOCH=1735689600
 ./scripts/build-android-jni.sh
@@ -103,13 +103,13 @@ cd android
 sha256sum app/build/outputs/apk/release/app-release-unsigned.apk
 ```
 
-Compare your locally built SHA-256 against `piristu-v1.1.0-android-release-unsigned.apk` in `SHA256SUMS.txt`.
+Compare your locally built SHA-256 against `piristu-v1.2.0-android-release-unsigned.apk` in `SHA256SUMS.txt`.
 
 ---
 
 ## Recommended Hardened Device Settings
 
 1. **OS Platform:** GrapheneOS or de-Googled AOSP provides the strongest baseline (hardware-backed StrongBox keystore + no proprietary telemetry).
-2. **Unlock Secret:** Choose the **12+ character strong passphrase** option on initial onboarding (or 6+ digit PIN paired with a **CTAP2 NFC FIDO2** key) and configure separate **Duress Decoy**, **Hidden 3rd**, and **Panic Wipe** codes.
+2. **Unlock Secret:** Choose the **12+ character strong passphrase** option on initial onboarding (or `6–16` digit PIN paired with a **CTAP2 NFC FIDO2** key) and configure separate **Duress Decoy**, **Hidden 3rd**, and **Panic Wipe** codes.
 3. **Keyboard & Export Defaults:** Keep Piristu's **In-App Zero-Log QWERTY Keyboard** enabled and **Zero-Export (`/Downloads` lock)** enabled so neither third-party IMEs nor shared media storage observe plaintext.
 4. **Network Mode:** Enable **Zero-Server Global Multi-Net** (or configure your own `deploy/` 5-hop PQ-Sphinx cluster) under **Piristu Shield (`Ω`)**.

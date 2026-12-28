@@ -421,14 +421,28 @@ impl TorNostrDeadDropPlane {
         }
         #[cfg(feature = "embedded-tor")]
         {
+            // FAIL-CLOSED CENSORSHIP GUARD (CRITICAL-1): Never silently drop user-configured
+            // Pluggable Transports or custom bridges and dial public un-obfuscated Tor Guards!
+            if !matches!(
+                self.pluggable_transport,
+                PluggableTransportConfig::DirectTor
+            ) || !self.bridges.is_empty()
+            {
+                let reason = format!(
+                    "Fail-closed: Pluggable Transport ({:?}, {} bridges) requires an external managed PT binary (lyrebird/snowflake/webtunnel) which is not bundled; refusing un-obfuscated direct Tor fallback",
+                    self.pluggable_transport,
+                    self.bridges.len()
+                );
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    PlaneBootstrapState::Degraded {
+                        reason: reason.clone(),
+                    };
+                return Err(ShadowError::Transport(reason));
+            }
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
                 PlaneBootstrapState::Bootstrapping {
                     percent: 15,
-                    summary: format!(
-                        "Connecting embedded Arti Tor ({:?}, {} bridges)",
-                        self.pluggable_transport,
-                        self.bridges.len()
-                    ),
+                    summary: "Connecting embedded Arti Tor (Direct 3-Hop Circuit)".into(),
                 };
             let mut cfg_builder = arti_client::TorClientConfig::builder();
             if let Some(ref dir) = self.cache_dir {
@@ -740,7 +754,6 @@ impl TorNostrDeadDropPlane {
                 .map_err(|_| ShadowError::Transport("Tor relay WS publish timeout".into()))?
                 .map_err(|e| ShadowError::Transport(e.to_string()))?;
 
-                let mut rejected = false;
                 for _ in 0..6 {
                     match Self::read_ws_text_frame_with_timeout(
                         stream,
@@ -754,14 +767,11 @@ impl TorNostrDeadDropPlane {
                                     stream, relay_url, &challenge,
                                 )
                                 .await;
-                                rejected = true;
                                 break;
                             }
                             if let Some((_id, ok)) = Self::parse_nostr_ok_ack(&ack) {
                                 if ok {
                                     accepted_mask[idx] = true;
-                                } else {
-                                    rejected = true;
                                 }
                                 break;
                             }
@@ -769,15 +779,12 @@ impl TorNostrDeadDropPlane {
                         Ok(Some(_)) => continue,
                         Ok(None) => return Ok(accepted_mask),
                         Err(_) => {
-                            accepted_mask[idx] = true;
+                            // Do NOT falsely mark timed-out/unacknowledged writes as accepted!
                             break;
                         }
                     }
                 }
-                if accepted_mask[idx] || !rejected {
-                    if !rejected {
-                        accepted_mask[idx] = true;
-                    }
+                if accepted_mask[idx] {
                     break;
                 }
             }
@@ -865,7 +872,7 @@ impl TorNostrDeadDropPlane {
         loop {
             let batch: Vec<String> = {
                 let mut q = pending_q.lock().unwrap_or_else(|e| e.into_inner());
-                let take_n = q.len().min(32);
+                let take_n = q.len().min(48);
                 q.drain(..take_n).collect()
             };
             if batch.is_empty() {
@@ -1288,11 +1295,20 @@ impl TorNostrDeadDropPlane {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "embedded-tor")]
         {
-            if let Ok(mut guard) = self.arti_client.try_lock()
-                && let Some(ref client) = *guard
-            {
-                // Replace handle with a freshly isolated TorClient (new guard/circuit pool!)
-                *guard = Some(client.isolated_client());
+            if let Ok(mut guard) = self.arti_client.try_lock() {
+                if let Some(ref client) = *guard {
+                    // Replace handle with a freshly isolated TorClient (new guard/circuit pool!)
+                    *guard = Some(client.isolated_client());
+                }
+            } else if let Some(handle) = self.resolve_runtime_handle() {
+                // Lock contended during bootstrap/publish: schedule guaranteed async circuit isolation!
+                let arti = Arc::clone(&self.arti_client);
+                handle.spawn(async move {
+                    let mut guard = arti.lock().await;
+                    if let Some(ref client) = *guard {
+                        *guard = Some(client.isolated_client());
+                    }
+                });
             }
         }
     }
@@ -1340,7 +1356,7 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
         let drop_ev = EphemeralNostrDeadDrop::build(target_epoch, share, self.prefix_bits)?;
 
         // In live mode, coalesce multi-cell bursts (e.g. 17-cell PQ invite cards!) into a single
-        // serialized WebSocket batch per relay over Tor (4 streams instead of 68, zero rate-limits!).
+        // serialized WebSocket batch per relay over Tor (deduplicated to avoid bootstrap flood!).
         #[cfg(feature = "embedded-tor")]
         if !self.local_simulation_only && !self.relays.is_empty() {
             {
@@ -1348,10 +1364,12 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
                     .pending_live_publishes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if q.len() >= MAX_PENDING_LIVE_PUBLISHES {
-                    q.pop_front();
+                if !q.iter().any(|existing| existing == &drop_ev.event_json) {
+                    if q.len() >= MAX_PENDING_LIVE_PUBLISHES {
+                        q.pop_front();
+                    }
+                    q.push_back(drop_ev.event_json.clone());
                 }
-                q.push_back(drop_ev.event_json.clone());
             }
             if let Some(handle) = self.resolve_runtime_handle()
                 && !self.publish_worker_active.swap(true, Ordering::AcqRel)
