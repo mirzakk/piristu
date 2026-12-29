@@ -98,6 +98,8 @@ import org.shadow.app.security.AppCamouflageManager
 import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.DeviceSecurityShield
 import org.shadow.app.security.ShadowDispatchers
+import org.shadow.app.ui.camouflage.CamouflagePracticeDialog
+import org.shadow.app.ui.camouflage.CamouflageSetupWizardDialog
 import org.shadow.app.ui.trEn
 import org.shadow.app.security.VaultSessionManager
 import androidx.compose.runtime.rememberCoroutineScope
@@ -431,6 +433,15 @@ fun ProfileAndSettingsScreen(
 
         ProfileSubPage.PrivacyAndSecurity -> {
             var confirmResetDialog by remember { mutableStateOf(false) }
+            var camoWizardTarget by remember { mutableStateOf<CamouflageMode?>(null) }
+            var camoPracticeMode by remember { mutableStateOf<CamouflageMode?>(null) }
+            var camoStatusMsg by remember { mutableStateOf<String?>(null) }
+            var activeCamoMode by remember(selfProfile.camouflageLauncherMode) {
+                mutableStateOf(
+                    runCatching { CamouflageMode.valueOf(selfProfile.camouflageLauncherMode) }
+                        .getOrElse { AppCamouflageManager.currentMode(context) }
+                )
+            }
             SubPageScaffold(title = trEnNow("Gizlilik ve Güvenlik", "Privacy & Security"), onBack = { setSubPage(ProfileSubPage.Main) }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -667,7 +678,7 @@ fun ProfileAndSettingsScreen(
                     }
                 }
 
-                // App Launcher Camouflage (Friendly language)
+                // App Launcher Camouflage (3-Step Verified Interactive Enrollment — ZERO accidental lockout!)
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -679,7 +690,10 @@ fun ProfileAndSettingsScreen(
                             Text(trEnNow("Uygulama İkonunu Gizle", "App Icon Camouflage"), fontWeight = FontWeight.Bold)
                         }
                         Text(
-                            text = trEnNow("Ana ekranda uygulamayı Hesap Makinesi veya Not Defteri gibi gösterebilirsiniz. Hesap Makinesinde gizli kodu (1337*42=) yazdığınızda sohbetleriniz açılır.", "Disguise the app on your home screen as Calculator or Notes. Enter your secret trigger (default 1337*42=) in Calculator to reveal Piristu."),
+                            text = trEnNow(
+                                "Hesap Makinesi veya Notlar seçtiğinizde hemen yönlendirilmezsiniz; önce 3 aşamalı etkileşimli doğrulama ile gizli açılış anahtarınızı belirlersiniz.",
+                                "Selecting Calculator or Notes never traps you immediately — a 3-step interactive verification wizard guides you to enroll and confirm your secret unlock key first.",
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.mutedText,
                         )
@@ -690,16 +704,124 @@ fun ProfileAndSettingsScreen(
                                 Triple("NOTES", trEnNow("Notlar", "Notes"), CamouflageMode.NOTES),
                             ).forEach { (key, label, mode) ->
                                 FilterChip(
-                                    selected = selfProfile.camouflageLauncherMode == key,
+                                    selected = activeCamoMode == mode,
                                     onClick = {
-                                        AppCamouflageManager.applyCamouflage(context, mode)
-                                        onUpdateProfile(null, null, null, null, null, null, null, null, key, null, false, null)
+                                        if (mode == CamouflageMode.SHADOW) {
+                                            activeCamoMode = CamouflageMode.SHADOW
+                                            AppCamouflageManager.applyCamouflage(context, CamouflageMode.SHADOW)
+                                            onUpdateProfile(null, null, null, null, null, null, null, null, key, null, false, null)
+                                            camoStatusMsg = trEnNow("✓ Piristu normal görünümüne dönüldü.", "✓ Restored normal Piristu launcher appearance.")
+                                        } else {
+                                            camoWizardTarget = mode
+                                        }
                                     },
                                     label = { Text(label) },
                                 )
                             }
                         }
+                        if (activeCamoMode != CamouflageMode.SHADOW) {
+                            Text(
+                                text = if (activeCamoMode == CamouflageMode.CALCULATOR) {
+                                    trEnNow(
+                                        "✓ Aktif: Hesap Makinesi kamuflajı (gizli işlem donanım kasasıyla şifreli)",
+                                        "✓ Active: Calculator camouflage (secret operation sealed in HardwareKeystore)",
+                                    )
+                                } else {
+                                    trEnNow(
+                                        "✓ Aktif: Not Defteri kamuflajı (gizli başlık + içerik donanım kasasıyla şifreli)",
+                                        "✓ Active: Notes camouflage (secret Title + Content sealed in HardwareKeystore)",
+                                    )
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.verifiedGreen,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = { camoWizardTarget = activeCamoMode },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(trEnNow("Anahtarı Değiştir (3×)", "Change Key (3×)"), fontSize = 11.sp) }
+                                OutlinedButton(
+                                    onClick = { camoPracticeMode = activeCamoMode },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(trEnNow("Canlı Test Et", "Practice Unlock"), fontSize = 11.sp) }
+                            }
+                        }
+                        camoStatusMsg?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.verifiedGreen,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
+                }
+
+                camoWizardTarget?.let { target ->
+                    CamouflageSetupWizardDialog(
+                        targetMode = target,
+                        onDismiss = { camoWizardTarget = null },
+                        onCompleteCalculator = { calcSeq, lockNow ->
+                            camoWizardTarget = null
+                            activeCamoMode = CamouflageMode.CALCULATOR
+                            AppCamouflageManager.saveCalcTrigger(context, calcSeq)
+                            val existingNotes = AppCamouflageManager.getNotesTrigger(context)
+                            scope.launch {
+                                withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.setCamouflageTriggers(calcSeq, existingNotes)
+                                    ShadowCoreBridge.updateSelfProfile(camouflageMode = CamouflageMode.CALCULATOR.name)
+                                }
+                                AppCamouflageManager.applyCamouflage(context, CamouflageMode.CALCULATOR)
+                                camoStatusMsg = trEnNow(
+                                    "✓ Hesap Makinesi kamuflajı 3× doğrulama ile etkinleştirildi!",
+                                    "✓ Calculator camouflage enabled after 3× verification!",
+                                )
+                                if (lockNow) {
+                                    onLockAppNow()
+                                } else {
+                                    onRefreshAppState()
+                                }
+                            }
+                        },
+                        onCompleteNotes = { notesKey, lockNow ->
+                            camoWizardTarget = null
+                            activeCamoMode = CamouflageMode.NOTES
+                            AppCamouflageManager.saveNotesTrigger(context, notesKey.title, notesKey.body)
+                            val encodedNotes = AppCamouflageManager.encodeNotesKey(notesKey.title, notesKey.body)
+                            val existingCalc = AppCamouflageManager.getCalcTrigger(context)
+                            scope.launch {
+                                withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.setCamouflageTriggers(existingCalc, encodedNotes)
+                                    ShadowCoreBridge.updateSelfProfile(camouflageMode = CamouflageMode.NOTES.name)
+                                }
+                                AppCamouflageManager.applyCamouflage(context, CamouflageMode.NOTES)
+                                camoStatusMsg = trEnNow(
+                                    "✓ Not Defteri kamuflajı (Başlık + İçerik) 3× doğrulama ile etkinleştirildi!",
+                                    "✓ Notes camouflage (Title + Content) enabled after 3× verification!",
+                                )
+                                if (lockNow) {
+                                    onLockAppNow()
+                                } else {
+                                    onRefreshAppState()
+                                }
+                            }
+                        },
+                    )
+                }
+
+                camoPracticeMode?.let { pMode ->
+                    CamouflagePracticeDialog(
+                        mode = pMode,
+                        onDismiss = { camoPracticeMode = null },
+                        onSuccess = {
+                            camoPracticeMode = null
+                            camoStatusMsg = trEnNow(
+                                "✓ Test başarılı! Gerçek kilit ekranında aynı girişle Piristu açılacaktır.",
+                                "✓ Practice passed! The same input will unlock Piristu from the real decoy screen.",
+                            )
+                        },
+                    )
                 }
 
                 // Blocked Contacts

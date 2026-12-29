@@ -56,6 +56,8 @@ import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.LocalShadowLang
+import org.shadow.app.ui.camouflage.CamouflagePracticeDialog
+import org.shadow.app.ui.camouflage.CamouflageSetupWizardDialog
 import org.shadow.app.ui.theme.ShadowColors
 import org.shadow.app.ui.trEn
 import org.shadow.app.ui.trEnLang
@@ -84,8 +86,8 @@ fun ParanoiaSettingsScreen(
     }
     var latencyProfile by remember { mutableStateOf("Terrestrial") }
     var selectedCamo by remember { mutableStateOf(AppCamouflageManager.currentMode(context)) }
-    var calcTrigger by remember { mutableStateOf(AppCamouflageManager.getCalcTrigger(context)) }
-    var notesTrigger by remember { mutableStateOf(AppCamouflageManager.getNotesTrigger(context)) }
+    var camoWizardTarget by remember { mutableStateOf<CamouflageMode?>(null) }
+    var camoPracticeMode by remember { mutableStateOf<CamouflageMode?>(null) }
     var camoStatus by remember { mutableStateOf<String?>(null) }
     var camoIsError by remember { mutableStateOf(false) }
     var usbWipeLocked by remember { mutableStateOf(DeviceSecurityShield.isUsbWipeWhenLockedEnabled(context)) }
@@ -549,72 +551,54 @@ fun ParanoiaSettingsScreen(
             }
         }
 
-        // Custom Camouflage Triggers + Locked-USB Forensic Wipe (`PRT-18`, `VLN-72`)
+        // Custom Camouflage Triggers (3-Step Verified Interactive Wizard) + Locked-USB Forensic Wipe (`PRT-18`, `VLN-72`)
         Card(colors = CardDefaults.cardColors(containerColor = ShadowColors.SurfaceCard)) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(trEn("Uygulama Kamuflajı & Özel Tetikleyiciler", "App Camouflage & Custom Triggers"), color = ShadowColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(trEn("Uygulama Kamuflajı & 3× Doğrulamalı Anahtar", "App Camouflage & 3× Verified Key Setup"), color = ShadowColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(
+                    trEn(
+                        "Hesap Makinesi veya Notlar seçildiğinde önce 3 aşamalı etkileşimli anahtar kurulumu açılır; doğrulama tamamlanmadan kamuflaj etkinleşmez.",
+                        "Choosing Calculator or Notes launches the 3-step interactive key enrollment wizard so you can never lock yourself out.",
+                    ),
+                    color = ShadowColors.TextMuted,
+                    fontSize = 11.sp,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     CamouflageMode.entries.forEach { mode ->
                         FilterChip(
                             selected = selectedCamo == mode,
                             onClick = {
-                                selectedCamo = mode
-                                AppCamouflageManager.applyCamouflage(context, mode)
-                                scope.launch {
-                                    withContext(ShadowDispatchers.CryptoIo) {
-                                        ShadowCoreBridge.updateSelfProfile(camouflageMode = mode.name)
+                                if (mode == CamouflageMode.SHADOW) {
+                                    selectedCamo = CamouflageMode.SHADOW
+                                    AppCamouflageManager.applyCamouflage(context, CamouflageMode.SHADOW)
+                                    scope.launch {
+                                        withContext(ShadowDispatchers.CryptoIo) {
+                                            ShadowCoreBridge.updateSelfProfile(camouflageMode = CamouflageMode.SHADOW.name)
+                                        }
+                                        onNetworkConfigChanged()
                                     }
-                                    onNetworkConfigChanged()
+                                    camoIsError = false
+                                    camoStatus = trEnLang(lang, "✓ Piristu normal görünümüne dönüldü.", "✓ Restored normal Piristu launcher appearance.")
+                                } else {
+                                    camoWizardTarget = mode
                                 }
                             },
                             label = { Text(mode.label, fontSize = 11.sp) }
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = calcTrigger,
-                        onValueChange = { calcTrigger = it },
-                        label = { Text(trEn("Hesap Mak. Kodu", "Calc Formula")) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = notesTrigger,
-                        onValueChange = { notesTrigger = it },
-                        label = { Text(trEn("Notlar Kodu", "Notes Phrase")) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
+                if (selectedCamo != CamouflageMode.SHADOW) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { camoWizardTarget = selectedCamo },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(trEn("Anahtarı Değiştir (3×)", "Change Key (3×)"), fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = { camoPracticeMode = selectedCamo },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(trEn("Canlı Test Et", "Practice Unlock"), fontSize = 11.sp) }
+                    }
                 }
-                OutlinedButton(
-                    onClick = {
-                        val cTrim = calcTrigger.trim()
-                        val nTrim = notesTrigger.trim()
-                        if (cTrim.length < 4 || !cTrim.endsWith("=") || nTrim.length < 3) {
-                            camoIsError = true
-                            camoStatus = trEnLang(
-                                lang,
-                                "Hesap makinesi kodu en az 4 karakter olmalı ve '=' ile bitmelidir; not kodu en az 3 karakter olmalıdır.",
-                                "Calculator trigger must be at least 4 chars ending with '='; notes phrase at least 3 chars."
-                            )
-                            return@OutlinedButton
-                        }
-                        AppCamouflageManager.saveCustomTriggers(context, cTrim, nTrim)
-                        scope.launch {
-                            val r = withContext(ShadowDispatchers.CryptoIo) {
-                                ShadowCoreBridge.setCamouflageTriggers(cTrim, nTrim)
-                            }
-                            camoIsError = r.optString("status") != "ok"
-                            camoStatus = if (!camoIsError) {
-                                trEnLang(lang, "✓ Özel kamuflaj tetikleyicileri kaydedildi.", "✓ Custom camouflage triggers saved.")
-                            } else {
-                                r.optString("message", "Error")
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text(trEn("Özel Kamuflaj Tetikleyicilerini Kaydet", "Save Custom Camouflage Triggers"), fontSize = 11.sp) }
                 camoStatus?.let {
                     Text(it, color = if (camoIsError) ShadowColors.PanicCrimson else ShadowColors.VerifiedEmerald, fontSize = 11.sp)
                 }
@@ -689,6 +673,80 @@ fun ParanoiaSettingsScreen(
                 }
             }
         }
+    }
+
+    camoWizardTarget?.let { target ->
+        CamouflageSetupWizardDialog(
+            targetMode = target,
+            onDismiss = { camoWizardTarget = null },
+            onCompleteCalculator = { calcSeq, lockNow ->
+                camoWizardTarget = null
+                selectedCamo = CamouflageMode.CALCULATOR
+                AppCamouflageManager.saveCalcTrigger(context, calcSeq)
+                val existingNotes = AppCamouflageManager.getNotesTrigger(context)
+                scope.launch {
+                    val r = withContext(ShadowDispatchers.CryptoIo) {
+                        val trig = ShadowCoreBridge.setCamouflageTriggers(calcSeq, existingNotes)
+                        ShadowCoreBridge.updateSelfProfile(camouflageMode = CamouflageMode.CALCULATOR.name)
+                        trig
+                    }
+                    AppCamouflageManager.applyCamouflage(context, CamouflageMode.CALCULATOR)
+                    camoIsError = r.optString("status") != "ok"
+                    camoStatus = if (!camoIsError) {
+                        trEnLang(lang, "✓ Hesap Makinesi kamuflajı 3× doğrulama ile etkinleştirildi.", "✓ Calculator camouflage enabled after 3× verification.")
+                    } else {
+                        r.optString("message", "Error")
+                    }
+                    if (!camoIsError && lockNow) {
+                        onLockVaultNow()
+                    } else {
+                        onNetworkConfigChanged()
+                    }
+                }
+            },
+            onCompleteNotes = { notesKey, lockNow ->
+                camoWizardTarget = null
+                selectedCamo = CamouflageMode.NOTES
+                AppCamouflageManager.saveNotesTrigger(context, notesKey.title, notesKey.body)
+                val encodedNotes = AppCamouflageManager.encodeNotesKey(notesKey.title, notesKey.body)
+                val existingCalc = AppCamouflageManager.getCalcTrigger(context)
+                scope.launch {
+                    val r = withContext(ShadowDispatchers.CryptoIo) {
+                        val trig = ShadowCoreBridge.setCamouflageTriggers(existingCalc, encodedNotes)
+                        ShadowCoreBridge.updateSelfProfile(camouflageMode = CamouflageMode.NOTES.name)
+                        trig
+                    }
+                    AppCamouflageManager.applyCamouflage(context, CamouflageMode.NOTES)
+                    camoIsError = r.optString("status") != "ok"
+                    camoStatus = if (!camoIsError) {
+                        trEnLang(lang, "✓ Not Defteri kamuflajı (Başlık + İçerik) 3× doğrulama ile etkinleştirildi.", "✓ Notes camouflage (Title + Content) enabled after 3× verification.")
+                    } else {
+                        r.optString("message", "Error")
+                    }
+                    if (!camoIsError && lockNow) {
+                        onLockVaultNow()
+                    } else {
+                        onNetworkConfigChanged()
+                    }
+                }
+            },
+        )
+    }
+
+    camoPracticeMode?.let { pMode ->
+        CamouflagePracticeDialog(
+            mode = pMode,
+            onDismiss = { camoPracticeMode = null },
+            onSuccess = {
+                camoPracticeMode = null
+                camoIsError = false
+                camoStatus = trEnLang(
+                    lang,
+                    "✓ Test başarılı! Gerçek kilit ekranında aynı girişle Piristu açılacaktır.",
+                    "✓ Practice passed! The same input will unlock Piristu from the real decoy screen.",
+                )
+            },
+        )
     }
 
     // THT-26 FIX: Mandatory double-confirmation before irreversible Panic Wipe!

@@ -236,6 +236,7 @@ class MainActivity : ComponentActivity() {
         AudioCbrEngine.stopGroupPttPlayoutLoop()
         val armSpooler = AppCamouflageManager.currentMode(this) == CamouflageMode.SHADOW
         VaultSessionManager.lockAndZeroizeImmediately(this, armBackgroundSpooler = armSpooler)
+        AppCamouflageManager.flushPendingAliasDisable(this)
     }
 
     override fun onDestroy() {
