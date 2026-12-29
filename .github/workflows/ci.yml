@@ -193,10 +193,15 @@ jobs:
     name: Live LibFuzzer Execution Smoke (Stateful Ratchet, OMR, Wire, CDR, AONT, Vault)
     runs-on: ubuntu-latest
     env:
-      RUSTUP_TOOLCHAIN: nightly
+      # Pin a known-good nightly for cargo-fuzz/ASan so upstream floating nightly
+      # type-inference regressions (e.g. nightly-2026-12-29 breaking asn1-rs 0.7.2)
+      # never randomly break CI.
+      RUSTUP_TOOLCHAIN: nightly-2026-12-28
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-28
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: "fuzz -> fuzz/target"
@@ -220,5 +225,5 @@ jobs:
             fuzz_aont_combine \
             fuzz_vault_extent; do
             echo "=== Live LibFuzzer Run: $target ==="
-            cargo +nightly fuzz run "$target" -- -max_total_time=8 -max_len=4096
+            cargo +"${RUSTUP_TOOLCHAIN}" fuzz run "$target" -- -max_total_time=8 -max_len=4096
           done
