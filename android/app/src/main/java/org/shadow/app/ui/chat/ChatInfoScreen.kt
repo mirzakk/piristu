@@ -51,6 +51,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -76,6 +77,7 @@ import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.shadow.app.bridge.ShadowCoreBridge
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.ui.trEn
 import androidx.compose.ui.text.font.FontWeight
@@ -115,11 +117,17 @@ fun ChatInfoScreen(
     onToggleFavorite: (Boolean) -> Unit,
     onUpdateNicknameAndNotes: (nickname: String, notes: String) -> Unit,
     onSetDisappearingSecs: (Long?) -> Unit,
+    onSetEphemeralRamOnly: (Boolean) -> Unit = {},
+    onProvisionOtpPad: (padBytesB64: String, padIdHex: String) -> Unit = { _, _ -> },
+    onClearOtpPad: () -> Unit = {},
     onStartFriendlyVerification: (question: String, answer: String) -> Unit,
     onRespondFriendlyVerification: (answer: String) -> Unit = {},
     onUpdateGroupInfo: (title: String, description: String) -> Unit = { _, _ -> },
     onCreateGroupJoinBundle: suspend (reuseExisting: Boolean) -> UiInviteBundle?,
     onRemoveGroupMember: (leafIndex: Int) -> Unit,
+    onBanGroupMember: (leafIndex: Int) -> Unit = {},
+    onUnbanGroupMember: (verifyingKeyHex: String) -> Unit = {},
+    onRevokeGroupJoinLink: (tokenIdHex: String) -> Unit = {},
     onToggleGroupAdmin: (leafIndex: Int, makeAdmin: Boolean) -> Unit,
     onLeaveGroup: () -> Unit = {},
     onDeleteContact: () -> Unit = {},
@@ -137,6 +145,14 @@ fun ChatInfoScreen(
     var previewMediaItem by remember { mutableStateOf<UiConversationMedia?>(null) }
     var previewMediaBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var confirmAction by remember { mutableStateOf<String?>(null) } // "clear" | "leave" | "delete_contact" | "delete_conv"
+    var ephemeralRamOnly by remember(conversation.idHex, conversation.ephemeralRamOnly) {
+        mutableStateOf(conversation.ephemeralRamOnly)
+    }
+    var otpPadB64Input by remember { mutableStateOf("") }
+    var otpPadIdHexInput by remember { mutableStateOf("") }
+    var otpStatusText by remember { mutableStateOf<String?>(null) }
+    var manualUnbanVkHex by remember { mutableStateOf("") }
+    var manualRevokeTokenHex by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -160,7 +176,9 @@ fun ChatInfoScreen(
         val item = previewMediaItem
         if (item != null && item.kind == "image") {
             previewMediaBitmap = withContext(ShadowDispatchers.CryptoIo) {
-                ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, item.messageIdHex)?.let { bytes ->
+                val rawBytes = ShadowCoreBridge.downloadAttachmentByMessageIdBytes(conversation.idHex, item.messageIdHex)
+                    ?: item.manifestJson.takeIf { it.isNotBlank() }?.let { ShadowCoreBridge.downloadAttachmentBytes(it) }
+                rawBytes?.let { bytes ->
                     // FAIL-CLOSED ISOLATED CDR (FAZ 4): NEVER decode untrusted bytes in Skia directly!
                     val clean = org.shadow.app.service.IsolatedCdrService.sanitizeInIsolatedSandbox(
                         context,
@@ -345,9 +363,141 @@ fun ChatInfoScreen(
                         ).forEach { (secs, label) ->
                             FilterChip(
                                 selected = conversation.disappearingSecs == secs,
-                                onClick = { onSetDisappearingSecs(secs) },
+                                onClick = {
+                                    ShadowDebugTrace.ui("ChatInfoScreen", "disappearing_timer", "secs=$secs")
+                                    onSetDisappearingSecs(secs)
+                                },
                                 label = { Text(label) },
                             )
+                        }
+                    }
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(trEnNow("Sadece RAM (Disksiz) Sohbet", "RAM-Only Ephemeral Chat"), fontWeight = FontWeight.Medium)
+                            Text(
+                                trEnNow("Mesajlar yalnızca geçici bellekte tutulur, kasa kilidinde sıfırlanır", "Messages stay in volatile RAM only and vanish on lock"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.mutedText,
+                            )
+                        }
+                        Switch(
+                            checked = ephemeralRamOnly,
+                            onCheckedChange = { next ->
+                                ephemeralRamOnly = next
+                                ShadowDebugTrace.ui("ChatInfoScreen", "ephemeral_ram_only", "enabled=$next")
+                                onSetEphemeralRamOnly(next)
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Shannon One-Time Pad Provisioning Card (DM Contacts)
+            if (contact != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(trEnNow("Shannon Tek-Kullanımlık Pad (OTP) Kalkanı", "Shannon One-Time Pad (OTP) Shield"), fontWeight = FontWeight.SemiBold)
+                        Text(
+                            trEnNow(
+                                "Çift yönlü bilgi-teorik gizlilik için aynı Pad ID ve baytları HER İKİ cihaza (çevrimdışı) bağlayın.",
+                                "Attach the identical Pad ID & bytes on BOTH devices (out-of-band) for bidirectional information-theoretic secrecy."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.mutedText,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val rng = java.security.SecureRandom()
+                                    val padBytes = ByteArray(1024).also { rng.nextBytes(it) }
+                                    val idBytes = ByteArray(16).also { rng.nextBytes(it) }
+                                    otpPadB64Input = android.util.Base64.encodeToString(padBytes, android.util.Base64.NO_WRAP)
+                                    otpPadIdHexInput = idBytes.joinToString("") { "%02x".format(it) }
+                                    padBytes.fill(0)
+                                    ShadowDebugTrace.ui("ChatInfoScreen", "otp_generate_pad", "bytes=1024")
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("1 KB Pad Üret", "Gen 1 KB Pad"), fontSize = 11.sp) }
+                            OutlinedButton(
+                                enabled = otpPadB64Input.isNotBlank() && otpPadIdHexInput.trim().length == 32,
+                                onClick = {
+                                    org.shadow.app.security.ClipboardGuard.copySensitive(
+                                        context,
+                                        "Piristu OTP Pad",
+                                        "${otpPadIdHexInput.trim()}|${otpPadB64Input.trim()}"
+                                    )
+                                    otpStatusText = trEnNow("Pad çifti panoya kopyalandı (eşinize çevrimdışı aktarın).", "Pad pair copied (share with peer out-of-band).")
+                                    ShadowDebugTrace.ui("ChatInfoScreen", "otp_copy_pad_pair")
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("Pad Kopyala", "Copy Pad"), fontSize = 11.sp) }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                enabled = otpPadB64Input.isNotBlank() && otpPadIdHexInput.trim().length == 32,
+                                onClick = {
+                                    val b64 = otpPadB64Input.trim()
+                                    val pid = otpPadIdHexInput.trim()
+                                    otpPadB64Input = ""
+                                    otpPadIdHexInput = ""
+                                    ShadowDebugTrace.ui("ChatInfoScreen", "otp_provision_pad")
+                                    onProvisionOtpPad(b64, pid)
+                                    otpStatusText = trEnNow("✓ Shannon OTP pad kişiye bağlandı!", "✓ Shannon OTP pad provisioned for contact!")
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("Pad Bağla", "Attach Pad"), fontSize = 12.sp) }
+                            OutlinedButton(
+                                onClick = {
+                                    otpPadB64Input = ""
+                                    otpPadIdHexInput = ""
+                                    ShadowDebugTrace.ui("ChatInfoScreen", "otp_clear_pad")
+                                    onClearOtpPad()
+                                    otpStatusText = trEnNow("OTP pad temizlendi (yalnızca PQ-Ratchet + 3x-AEAD aktif).", "OTP pad cleared (PQ-Ratchet + 3x-AEAD active).")
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("OTP Temizle", "Clear OTP"), fontSize = 12.sp) }
+                        }
+                        OutlinedTextField(
+                            value = otpPadIdHexInput,
+                            onValueChange = { raw ->
+                                val parts = raw.trim().split("|", limit = 2)
+                                if (parts.size == 2 && parts[0].length == 32) {
+                                    otpPadIdHexInput = parts[0]
+                                    otpPadB64Input = parts[1]
+                                } else {
+                                    otpPadIdHexInput = raw
+                                }
+                            },
+                            label = { Text(trEnNow("Pad ID (32-hex) veya id|base64", "Pad ID (32-hex) or id|base64")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = otpPadB64Input,
+                            onValueChange = { raw ->
+                                val parts = raw.trim().split("|", limit = 2)
+                                if (parts.size == 2 && parts[0].length == 32) {
+                                    otpPadIdHexInput = parts[0]
+                                    otpPadB64Input = parts[1]
+                                } else {
+                                    otpPadB64Input = raw
+                                }
+                            },
+                            label = { Text(trEnNow("OTP Pad Baytları (Base64)", "OTP Pad Bytes (Base64)")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        otpStatusText?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }
@@ -479,14 +629,105 @@ fun ChatInfoScreen(
                                 }
                                 if (member.role != "Owner") {
                                     TextButton(onClick = {
+                                        ShadowDebugTrace.ui("ChatInfoScreen", "toggle_group_admin", "leaf=${member.leafIndex}")
                                         onToggleGroupAdmin(member.leafIndex, member.role != "Admin")
                                     }) {
                                         Text(if (member.role == "Admin") trEnNow("Üye Yap", "Make Member") else trEnNow("Yönetici Yap", "Make Admin"), fontSize = 12.sp)
                                     }
-                                    IconButton(onClick = { onRemoveGroupMember(member.leafIndex) }) {
+                                    IconButton(onClick = {
+                                        ShadowDebugTrace.ui("ChatInfoScreen", "remove_group_member", "leaf=${member.leafIndex}")
+                                        onRemoveGroupMember(member.leafIndex)
+                                    }) {
                                         Icon(Icons.Rounded.PersonRemove, contentDescription = trEnNow("Çıkar", "Remove"), tint = ext.dangerRed)
                                     }
+                                    IconButton(onClick = {
+                                        ShadowDebugTrace.ui("ChatInfoScreen", "ban_group_member", "leaf=${member.leafIndex}")
+                                        onBanGroupMember(member.leafIndex)
+                                    }) {
+                                        Icon(Icons.Rounded.Block, contentDescription = trEnNow("Yasakla", "Ban"), tint = ext.dangerRed)
+                                    }
                                 }
+                            }
+                        }
+
+                        // Banned Members & Unban Controls
+                        if (groupMeta.bannedVerifyingKeysHex.isNotEmpty()) {
+                            HorizontalDivider()
+                            Text(trEnNow("Yasaklı Üyeler (${groupMeta.bannedVerifyingKeysHex.size})", "Banned Members (${groupMeta.bannedVerifyingKeysHex.size})"), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            groupMeta.bannedVerifyingKeysHex.forEach { vkHex ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("${vkHex.take(16)}…${vkHex.takeLast(8)}", fontSize = 11.sp, color = ext.mutedText)
+                                    TextButton(onClick = {
+                                        ShadowDebugTrace.ui("ChatInfoScreen", "unban_group_member")
+                                        onUnbanGroupMember(vkHex)
+                                    }) { Text(trEnNow("Yasağı Kaldır", "Unban"), fontSize = 11.sp) }
+                                }
+                            }
+                        } else {
+                            HorizontalDivider()
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = manualUnbanVkHex,
+                                    onValueChange = { manualUnbanVkHex = it },
+                                    label = { Text(trEnNow("Yasak Kaldır (64-hex Anahtar)", "Unban Key (64-hex)")) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    enabled = manualUnbanVkHex.trim().length == 64,
+                                    onClick = {
+                                        val vk = manualUnbanVkHex.trim()
+                                        manualUnbanVkHex = ""
+                                        ShadowDebugTrace.ui("ChatInfoScreen", "unban_manual")
+                                        onUnbanGroupMember(vk)
+                                    },
+                                ) { Text(trEnNow("Kaldır", "Unban")) }
+                            }
+                        }
+
+                        // Active Group Join Links & Revocation
+                        val activeLinks = groupMeta.joinLinks.filter { !it.revoked }
+                        HorizontalDivider()
+                        Text(trEnNow("Aktif Davet Bağlantıları (${activeLinks.size})", "Active Invite Links (${activeLinks.size})"), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        activeLinks.forEach { link ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "${link.tokenIdHex.take(12)}… (${link.currentUses}/${link.maxUses})",
+                                    fontSize = 11.sp,
+                                    color = ext.mutedText,
+                                )
+                                TextButton(onClick = {
+                                    ShadowDebugTrace.ui("ChatInfoScreen", "revoke_group_join_link")
+                                    onRevokeGroupJoinLink(link.tokenIdHex)
+                                }) { Text(trEnNow("İptal Et", "Revoke"), color = ext.dangerRed, fontSize = 11.sp) }
+                            }
+                        }
+                        if (activeLinks.isEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = manualRevokeTokenHex,
+                                    onValueChange = { manualRevokeTokenHex = it },
+                                    label = { Text(trEnNow("Davet Token İptal (32-hex)", "Revoke Token (32-hex)")) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    enabled = manualRevokeTokenHex.trim().length == 32,
+                                    onClick = {
+                                        val tid = manualRevokeTokenHex.trim()
+                                        manualRevokeTokenHex = ""
+                                        ShadowDebugTrace.ui("ChatInfoScreen", "revoke_group_join_link_manual")
+                                        onRevokeGroupJoinLink(tid)
+                                    },
+                                ) { Text(trEnNow("İptal", "Revoke")) }
                             }
                         }
                     }

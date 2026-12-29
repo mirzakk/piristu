@@ -164,6 +164,8 @@ fn bep44_cell_epoch(epoch_id: &BlindedEpochId, cell_idx: u8) -> BlindedEpochId {
 /// Plane 4: BitTorrent Mainline DHT BEP-44 Decentralized Zero-Server Plane (`mainline` crate).
 pub struct Bep44MainlinePlane {
     bootstrap_nodes: Vec<String>,
+    cache_dir: Option<String>,
+    socks5_udp_proxy: Option<String>,
     local_simulation_only: bool,
     state: Mutex<PlaneBootstrapState>,
     local_dht: Arc<Mutex<LocalBep44Dht>>,
@@ -194,6 +196,32 @@ impl Bep44MainlinePlane {
         local_simulation_only: bool,
         shared_local_dht: Option<Arc<Mutex<LocalBep44Dht>>>,
     ) -> Self {
+        Self::new_with_cache(
+            bootstrap_nodes,
+            None,
+            None,
+            local_simulation_only,
+            shared_local_dht,
+        )
+    }
+
+    pub fn new_with_cache(
+        mut bootstrap_nodes: Vec<String>,
+        cache_dir: Option<String>,
+        socks5_udp_proxy: Option<String>,
+        local_simulation_only: bool,
+        shared_local_dht: Option<Arc<Mutex<LocalBep44Dht>>>,
+    ) -> Self {
+        if let Some(ref dir) = cache_dir {
+            let cache_file = std::path::PathBuf::from(dir).join("bep44_nodes.txt");
+            if let Ok(text) = std::fs::read_to_string(&cache_file) {
+                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if !bootstrap_nodes.iter().any(|b| b == line) {
+                        bootstrap_nodes.push(line.to_string());
+                    }
+                }
+            }
+        }
         let state = if local_simulation_only {
             PlaneBootstrapState::Ready {
                 circuit_hops: 1,
@@ -207,6 +235,8 @@ impl Bep44MainlinePlane {
         };
         Self {
             bootstrap_nodes,
+            cache_dir,
+            socks5_udp_proxy,
             local_simulation_only,
             state: Mutex::new(state),
             local_dht: shared_local_dht.unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
@@ -262,10 +292,20 @@ impl Bep44MainlinePlane {
             };
             match dht_res {
                 Ok(dht) => {
+                    if let Some(ref dir) = self.cache_dir {
+                        let _ = std::fs::create_dir_all(dir);
+                        let cache_file = std::path::PathBuf::from(dir).join("bep44_nodes.txt");
+                        let snapshot = self.bootstrap_nodes.join("\n");
+                        let _ = std::fs::write(cache_file, snapshot);
+                    }
                     *self.live_dht.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(dht));
                     *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
                         PlaneBootstrapState::Ready {
-                            circuit_hops: 1,
+                            circuit_hops: if self.socks5_udp_proxy.is_some() {
+                                2
+                            } else {
+                                1
+                            },
                             rtt_ms: 95,
                         };
                     Ok(())

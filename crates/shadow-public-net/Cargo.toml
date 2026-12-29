@@ -21,6 +21,12 @@ base64.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 emissary-core = { workspace = true, optional = true }
+flate2 = "1.1"
+futures-core = "0.3"
+futures-util = "0.3"
+rand = { version = "0.10", package = "rand" }
+socket2 = "0.6"
+shadow-stego.workspace = true
 k256.workspace = true
 mainline = { workspace = true, optional = true }
 postcard.workspace = true
@@ -36,4 +42,5 @@ shadow-types.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
+x25519-dalek.workspace = true
 zeroize.workspace = true

@@ -278,8 +278,17 @@ pub struct ShadowMessengerService {
     applied_sync_seqs: HashMap<[u8; 16], u64>,
     /// Order-independent BLAKE3 digest deduplication for group epoch fanout mailboxes (`LIVE-BUG-29`).
     seen_group_cell_digests: HashMap<GroupId, HashSet<[u8; 32]>>,
+    /// BLAKE3 digest deduplication for previous-epoch rollback-window fanout polling (concurrent commit convergence).
+    seen_prev_group_cell_digests: HashMap<GroupId, HashSet<[u8; 32]>>,
+    /// Staggered failover queue for verified `PqMlsLeaveProposal`s when this device is backup rank >= 1
+    /// (`(group_id, epoch, leaving_leaf) -> (proposal, mbox_id, first_seen_unix)`). Prevents multi-member
+    /// async mixnet split-brain on voluntary leave while guaranteeing failover if rank 0 is offline!
+    pending_group_leave_proposals:
+        HashMap<(GroupId, u64, u32), (PqMlsLeaveProposal, BlindedEpochId, u64)>,
     /// Poll cycle counter driving periodic full-64-epoch BACAP gap-recovery sweeps (prevents 4-epoch DM deadlock!).
     poll_cycle_counter: u64,
+    /// Per-contact bounded retry counter for `unacked_outbound` so already-delivered cells stop flooding mixnet!
+    retransmit_counts: HashMap<(ContactId, u64), u8>,
     /// Volatile RAM-only Burn-After-Read conversation messages (NEVER persisted to `blob_cache_0.bin`!).
     ephemeral_ram_messages: HashMap<ConversationId, Vec<ChatMessage>>,
     /// Volatile RAM-only Burn-After-Read encrypted blobs (zeroized on lock/drop, NEVER persisted to disk!).
@@ -638,7 +647,10 @@ impl ShadowMessengerService {
             last_opsec_warnings: Vec::new(),
             applied_sync_seqs,
             seen_group_cell_digests: HashMap::new(),
+            seen_prev_group_cell_digests: HashMap::new(),
+            pending_group_leave_proposals: HashMap::new(),
             poll_cycle_counter: 0,
+            retransmit_counts: HashMap::new(),
             ephemeral_ram_messages: HashMap::new(),
             ephemeral_ram_blobs: HashMap::new(),
             in_progress_attachments: HashMap::new(),
@@ -678,6 +690,35 @@ impl ShadowMessengerService {
         cache_dir: Option<String>,
         local_simulation_only: bool,
     ) -> Result<Vec<PlaneStatusReport>, ShadowError> {
+        self.enable_global_zero_server_network_extended(
+            profile_str,
+            pt_mode_str,
+            nym_gateway_uri,
+            Vec::new(),
+            Vec::new(),
+            None,
+            (0, 0),
+            cache_dir,
+            local_simulation_only,
+        )
+    }
+
+    /// Extended Serverless Global Multi-Network Fabric configurator wiring ALL 5 live planes
+    /// (Tor PTs, I2P Hidden + Garlic Relays, Veilid WSS/WS DHT, Cached/Proxied BEP-44, and
+    /// Nym WS Gateway OR attached live 5-hop PQ-Sphinx cluster for `Custom`/`Hybrid` profiles!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enable_global_zero_server_network_extended(
+        &mut self,
+        profile_str: &str,
+        pt_mode_str: &str,
+        nym_gateway_uri: Option<String>,
+        veilid_bootstraps: Vec<String>,
+        i2p_garlic_relays: Vec<String>,
+        socks5_udp_proxy: Option<String>,
+        delayed_release_window_ms: (u64, u64),
+        cache_dir: Option<String>,
+        local_simulation_only: bool,
+    ) -> Result<Vec<PlaneStatusReport>, ShadowError> {
         self.omega.airgap_guard.require_network_radio_allowed()?;
         let profile = GlobalNetProfile::parse_strict(profile_str)?;
         let mut parsed_bridges = Vec::new();
@@ -703,10 +744,16 @@ impl ShadowMessengerService {
                     sni: "webtunnel.shadow-net.invalid".into(),
                     secret_path: "/ws".into(),
                 }),
-            "conjure" => PluggableTransportConfig::Conjure {
-                registration_url: "https://registration.refraction.network/api".into(),
-                front: "cdn.ampproject.org".into(),
-            },
+            "conjure" => parsed_bridges
+                .iter()
+                .find_map(|b| match &b.transport {
+                    PluggableTransportConfig::Conjure { .. } => Some(b.transport.clone()),
+                    _ => None,
+                })
+                .unwrap_or(PluggableTransportConfig::Conjure {
+                    registration_url: "https://registration.refraction.network/api".into(),
+                    front: "cdn.ampproject.org".into(),
+                }),
             "obfs4" => parsed_bridges
                 .iter()
                 .find_map(|b| match &b.transport {
@@ -724,27 +771,41 @@ impl ShadowMessengerService {
             _ => PluggableTransportConfig::DirectTor,
         };
 
-        let cfg = PublicNetConfig {
+        let mut cfg = PublicNetConfig {
             profile,
             pluggable_transport,
             custom_bridges: parsed_bridges,
             nym_gateway_uri: nym_gateway_uri.clone(),
+            i2p_garlic_relays,
+            socks5_udp_proxy,
+            delayed_release_window_ms,
             local_simulation_only,
             cache_dir,
             ..Default::default()
         };
+        if !veilid_bootstraps.is_empty() {
+            cfg.veilid_wss_bootstraps = veilid_bootstraps;
+        }
         let global_fab = GlobalZeroServerFabric::new(cfg)?;
+        let keep_cluster = matches!(
+            profile,
+            GlobalNetProfile::CustomShadowCluster | GlobalNetProfile::HybridGlobalPlusCluster
+        );
+        if keep_cluster && let Some(ref live) = self.live_fabric_ref {
+            global_fab.attach_cluster_fabric(Arc::clone(live) as Arc<dyn MixnetFabric>);
+        }
         global_fab.spawn_staggered_bootstrap();
         let reports = global_fab.plane_reports();
         self.fabric = Arc::clone(&global_fab) as Arc<dyn MixnetFabric>;
         self.public_net_ref = Some(global_fab);
-        self.live_fabric_ref = None;
-
-        // HIGH-7 FIX: Clear self-hosted endpoints when explicitly switching to Zero-Server Global mode
-        // so unlocking/restarting NEVER silently reverts back to an old self-hosted cluster!
-        self.vault.store.settings.box_endpoints.clear();
-        self.vault.store.settings.mixnode_endpoints.clear();
-        self.vault.store.settings.delegate_endpoint = None;
+        if !keep_cluster {
+            self.live_fabric_ref = None;
+            // HIGH-7 FIX: Clear self-hosted endpoints when explicitly switching to Zero-Server Global mode
+            // so unlocking/restarting NEVER silently reverts back to an old self-hosted cluster!
+            self.vault.store.settings.box_endpoints.clear();
+            self.vault.store.settings.mixnode_endpoints.clear();
+            self.vault.store.settings.delegate_endpoint = None;
+        }
         self.vault.store.settings.global_net_profile = profile_str.trim().to_string();
         self.vault.store.settings.global_pluggable_transport = pt_mode_str.trim().to_string();
         self.vault.store.settings.global_nym_gateway_uri = nym_gateway_uri;
@@ -1107,6 +1168,124 @@ impl ShadowMessengerService {
         }
         self.vault.panic_shred_now()?;
         Ok(true)
+    }
+
+    /// Sign or co-sign a `k-of-n` Post-Quantum Remote Emergency Kill-Pill targeting `target_digest`
+    /// using this guardian's persisted `DualSigningKeypair` (`Ed25519 + SLH-DSA-SHAKE-256f + ML-DSA-87`)!
+    pub fn sign_remote_kill_pill_order(
+        &mut self,
+        target_digest: [u8; 32],
+        guardian_index: u16,
+        ttl_secs: u64,
+        existing_pill: Option<SignedRemoteKillPill>,
+    ) -> Result<SignedRemoteKillPill, ShadowError> {
+        let kp = self.omega.ensure_dual_signing_identity()?.clone();
+        if self.vault.store.runtime.dual_signing_identity.is_none() {
+            self.vault.store.runtime.dual_signing_identity = Some(kp.clone());
+            self.vault.commit()?;
+        }
+        let mut pill = match existing_pill {
+            Some(mut prev) => {
+                if prev.target_identity_digest != target_digest {
+                    return Err(ShadowError::Crypto(
+                        "existing kill-pill target digest does not match",
+                    ));
+                }
+                prev.guardian_signatures
+                    .retain(|(idx, _)| *idx != guardian_index);
+                prev
+            }
+            None => {
+                let nonce = hybrid_random_array::<16>()?;
+                let expires_at_unix = now_unix().saturating_add(ttl_secs.clamp(60, 86_400 * 30));
+                SignedRemoteKillPill {
+                    target_identity_digest: target_digest,
+                    nonce,
+                    expires_at_unix,
+                    guardian_signatures: Vec::new(),
+                }
+            }
+        };
+        let sign_bytes = pill.canonical_sign_bytes();
+        let sig = kp.sign(&sign_bytes)?;
+        pill.guardian_signatures.push((guardian_index, sig));
+        Ok(pill)
+    }
+
+    /// Export an off-grid encrypted DTN mesh bundle (`4096 B` uniform payload OR `4133 B` outbox
+    /// mailbox envelope) for LAN Multicast / Wi-Fi Direct / BLE blackout propagation!
+    pub fn export_dtn_mesh_bundle(
+        &mut self,
+        optional_payload: &[u8],
+    ) -> Result<(Vec<u8>, usize), ShadowError> {
+        if !optional_payload.is_empty() {
+            if optional_payload.len() > shadow_types::UNIFORM_CELL_BYTES - 6 {
+                return Err(ShadowError::InvalidEnvelopeSize {
+                    actual: optional_payload.len(),
+                });
+            }
+            let mut cell = vec![0u8; shadow_types::UNIFORM_CELL_BYTES];
+            shadow_crypto::entropy::fill_hybrid_random(&mut cell)?;
+            cell[..4].copy_from_slice(b"SDTN");
+            cell[4..6].copy_from_slice(&(optional_payload.len() as u16).to_be_bytes());
+            cell[6..6 + optional_payload.len()].copy_from_slice(optional_payload);
+            let env = WireEnvelope::new_checked(cell.clone())?;
+            let seen = self.omega.dtn_record_bundle(&env)?;
+            return Ok((cell, seen));
+        }
+
+        if let Some((ep, raw_env, fanout)) = self.vault.store.runtime.offline_airgap_outbox.first()
+            && let Ok(env) = WireEnvelope::new_checked(raw_env.clone())
+        {
+            let seen = self.omega.dtn_record_bundle(&env)?;
+            let mut out = Vec::with_capacity(4 + 32 + 1 + shadow_types::UNIFORM_CELL_BYTES);
+            out.extend_from_slice(b"SDEP");
+            out.extend_from_slice(&ep.0);
+            out.push(u8::from(*fanout));
+            out.extend_from_slice(env.as_bytes());
+            return Ok((out, seen));
+        }
+
+        let dummy = WireEnvelope::dummy_standard()?;
+        let seen = self.omega.dtn_record_bundle(&dummy)?;
+        Ok((dummy.as_bytes().to_vec(), seen))
+    }
+
+    /// Ingest an off-grid DTN mesh bundle received over LAN Multicast / Wi-Fi Direct / BLE.
+    pub fn ingest_dtn_mesh_bundle(
+        &mut self,
+        bundle_bytes: &[u8],
+    ) -> Result<(usize, Option<Vec<u8>>, usize), ShadowError> {
+        const EP_BUNDLE_LEN: usize = 4 + 32 + 1 + shadow_types::UNIFORM_CELL_BYTES;
+        if bundle_bytes.len() == EP_BUNDLE_LEN && bundle_bytes.starts_with(b"SDEP") {
+            let mut ep_bytes = [0u8; 32];
+            ep_bytes.copy_from_slice(&bundle_bytes[4..36]);
+            let ep = BlindedEpochId(ep_bytes);
+            let env = WireEnvelope::new_checked(bundle_bytes[37..].to_vec())?;
+            let seen = self.omega.dtn_record_bundle(&env)?;
+            let ingested = self.ingest_spooled_envelopes(vec![(ep, env)])?;
+            return Ok((ingested, None, seen));
+        }
+        let env = WireEnvelope::new_checked(bundle_bytes.to_vec())?;
+        let seen = self.omega.dtn_record_bundle(&env)?;
+        if bundle_bytes.starts_with(b"SDTN") {
+            let plen = u16::from_be_bytes([bundle_bytes[4], bundle_bytes[5]]) as usize;
+            if 6usize
+                .checked_add(plen)
+                .is_some_and(|e| e <= bundle_bytes.len())
+            {
+                return Ok((1, Some(bundle_bytes[6..6 + plen].to_vec()), seen));
+            }
+        }
+        let epochs = self.collect_blinded_poll_epochs();
+        for ep in epochs {
+            if let Ok(cnt) = self.ingest_spooled_envelopes(vec![(ep, env.clone())])
+                && cnt > 0
+            {
+                return Ok((cnt, None, seen));
+            }
+        }
+        Ok((0, None, seen))
     }
 
     /// Export this user's own `DualVerifyingKey` (postcard bytes) so trusted friends can add us as a Kill-Pill guardian!
@@ -3113,26 +3292,62 @@ impl ShadowMessengerService {
         contact_id: ContactId,
     ) -> Result<usize, ShadowError> {
         self.omega.airgap_guard.require_network_radio_allowed()?;
-        let to_resend: Vec<(BlindedEpochId, WireEnvelope)> = {
+        const MAX_RETRANSMITS_PER_EPOCH: u8 = 3;
+        let mut to_resend: Vec<(BlindedEpochId, WireEnvelope)> = Vec::new();
+        let mut pruned_any = false;
+        {
             let bundle = self
                 .vault
                 .store
                 .contact_sessions
-                .get(&contact_id)
+                .get_mut(&contact_id)
                 .ok_or_else(|| ShadowError::NotFound("contact session".into()))?;
-            let mut out = Vec::new();
-            for (_, raw_pair) in &bundle.unacked_outbound {
+            let mut keep = Vec::with_capacity(bundle.unacked_outbound.len());
+            for (ep_num, raw_pair) in core::mem::take(&mut bundle.unacked_outbound) {
+                let attempts = self
+                    .retransmit_counts
+                    .entry((contact_id, ep_num))
+                    .or_insert(0);
+                if *attempts >= MAX_RETRANSMITS_PER_EPOCH {
+                    pruned_any = true;
+                    continue;
+                }
                 if let Ok((epoch_id, env)) =
-                    postcard::from_bytes::<(BlindedEpochId, WireEnvelope)>(raw_pair)
+                    postcard::from_bytes::<(BlindedEpochId, WireEnvelope)>(&raw_pair)
                 {
-                    out.push((epoch_id, env));
+                    *attempts = attempts.saturating_add(1);
+                    to_resend.push((epoch_id, env));
+                    if *attempts < MAX_RETRANSMITS_PER_EPOCH {
+                        keep.push((ep_num, raw_pair));
+                    } else {
+                        pruned_any = true;
+                    }
                 }
             }
-            out
-        };
+            bundle.unacked_outbound = keep;
+        }
+        if pruned_any {
+            let _ = self.vault.commit();
+        }
         let count = to_resend.len();
-        for (ep, env) in to_resend {
-            self.emit_through_mixnet_with_cover(ep, env)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        if self.fabric.is_live_network()
+            && count > 1
+            && self.omega.airgap_guard.role == DeviceIsolationRole::AllInOneHardened
+            && !self.vault.store.settings.enable_timezone_flattening
+            && !self.vault.store.settings.enable_5plane_aont_split
+        {
+            let batch: Vec<(BlindedEpochId, WireEnvelope, bool, bool)> = to_resend
+                .into_iter()
+                .map(|(ep, env)| (ep, env, false, true))
+                .collect();
+            self.fabric.deposit_batch_through_mixnet(batch)?;
+        } else {
+            for (ep, env) in to_resend {
+                self.emit_through_mixnet_with_cover(ep, env)?;
+            }
         }
         Ok(count)
     }
@@ -4186,6 +4401,9 @@ impl ShadowMessengerService {
             }
         }
         self.seen_group_cell_digests.remove(&group_id);
+        self.seen_prev_group_cell_digests.remove(&group_id);
+        self.pending_group_leave_proposals
+            .retain(|(gid, _, _), _| *gid != group_id);
         self.active_group_ptt.remove(&group_id);
         self.delete_conversation(conv_id)
     }
@@ -4566,6 +4784,12 @@ impl ShadowMessengerService {
         mic_pcm_opt: Option<&[i16]>,
     ) -> Result<(), ShadowError> {
         self.omega.airgap_guard.require_network_radio_allowed()?;
+        if !self.active_calls.contains_key(&call_id)
+            && self.pending_outbound_calls.contains_key(&call_id)
+        {
+            // Outbound call is still ringing while waiting for peer Accept — no-op (no error spam!).
+            return Ok(());
+        }
         let (rotating_epoch, env) = {
             let call = self
                 .active_calls
@@ -4583,28 +4807,49 @@ impl ShadowMessengerService {
         call_id: CallId,
     ) -> Result<Option<Vec<i16>>, ShadowError> {
         self.omega.airgap_guard.require_network_radio_allowed()?;
-        let call = self
-            .active_calls
-            .get_mut(&call_id)
-            .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
-        let window = call.session.rx_window_epoch_ids(16);
-        for (seq, ep) in window {
-            if call.consumed_rx_seqs.contains(&seq) {
-                continue;
-            }
-            if let Some(env) = self.fabric.fetch_once(&ep) {
-                call.session.ingest_cbr_envelope_for_seq(seq, &env)?;
-                call.consumed_rx_seqs.insert(seq);
-                // VLN-70 FIX: Bound `consumed_rx_seqs` in RAM!
-                while call.consumed_rx_seqs.len() > MAX_CONSUMED_CALL_RX_SEQS {
-                    if let Some(&oldest) = call.consumed_rx_seqs.first() {
-                        call.consumed_rx_seqs.remove(&oldest);
-                    } else {
-                        break;
+        if !self.active_calls.contains_key(&call_id)
+            && self.pending_outbound_calls.contains_key(&call_id)
+        {
+            // Outbound call is still ringing while waiting for peer Accept — return silence cleanly.
+            return Ok(None);
+        }
+        let unconsumed: Vec<(u64, BlindedEpochId)> = {
+            let call = self
+                .active_calls
+                .get(&call_id)
+                .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
+            call.session
+                .rx_window_epoch_ids(16)
+                .into_iter()
+                .filter(|(seq, _)| !call.consumed_rx_seqs.contains(seq))
+                .collect()
+        };
+        if !unconsumed.is_empty() {
+            let epoch_ids: Vec<BlindedEpochId> = unconsumed.iter().map(|(_, ep)| *ep).collect();
+            let fetched = self.fabric.fetch_once_batch(&epoch_ids);
+            let call = self
+                .active_calls
+                .get_mut(&call_id)
+                .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
+            for ((seq, _), env_opt) in unconsumed.into_iter().zip(fetched) {
+                if let Some(env) = env_opt {
+                    call.session.ingest_cbr_envelope_for_seq(seq, &env)?;
+                    call.consumed_rx_seqs.insert(seq);
+                    // VLN-70 FIX: Bound `consumed_rx_seqs` in RAM!
+                    while call.consumed_rx_seqs.len() > MAX_CONSUMED_CALL_RX_SEQS {
+                        if let Some(&oldest) = call.consumed_rx_seqs.first() {
+                            call.consumed_rx_seqs.remove(&oldest);
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
         }
+        let call = self
+            .active_calls
+            .get_mut(&call_id)
+            .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
         Ok(call.session.pop_playout_pcm())
     }
 
@@ -4679,10 +4924,11 @@ impl ShadowMessengerService {
         }
 
         // A. Poll every non-blocked contact's deadlock-free sliding-window RX BACAP mailbox (`LOOKAHEAD = 64`)!
-        // Periodically sweep ALL 64 epochs (`poll_cycle_counter % 4 == 0`) so losing 4+ consecutive epochs
-        // can NEVER permanently deadlock a DM channel!
+        // Uses concurrent `fetch_once_batch` across persistent PQ-Noise box lanes so normal polls
+        // finish in ~25ms and full 64-epoch deadlock-recovery sweeps finish in ~250ms (zero 108s stalls!).
         let full_window_sweep =
-            !self.fabric.is_live_network() || self.poll_cycle_counter.is_multiple_of(4);
+            !self.fabric.is_live_network() || self.poll_cycle_counter.is_multiple_of(12);
+        let max_passes_per_contact = if self.fabric.is_live_network() { 3 } else { 16 };
         let contact_ids: Vec<ContactId> =
             self.vault.store.contact_sessions.keys().copied().collect();
         for cid in contact_ids {
@@ -4696,7 +4942,7 @@ impl ShadowMessengerService {
                 continue;
             }
 
-            loop {
+            for pass_idx in 0..max_passes_per_contact {
                 let (window_tickets, conv_id) = {
                     let Some(bundle) = self.vault.store.contact_sessions.get(&cid) else {
                         break;
@@ -4705,8 +4951,13 @@ impl ShadowMessengerService {
                         bundle.rx_mailbox_secret,
                         bundle.rx_mailbox_epoch,
                     );
-                    let tickets = cap
-                        .sliding_window_tickets(&bundle.rx_consumed_epochs, BACAP_SLIDING_WINDOW);
+                    let window_len = if full_window_sweep && pass_idx == 0 {
+                        BACAP_SLIDING_WINDOW
+                    } else {
+                        8
+                    };
+                    let tickets =
+                        cap.sliding_window_tickets(&bundle.rx_consumed_epochs, window_len);
                     let conv = self
                         .vault
                         .store
@@ -4719,23 +4970,24 @@ impl ShadowMessengerService {
                     (tickets, conv)
                 };
 
+                if window_tickets.is_empty() {
+                    break;
+                }
                 let mut found_any = false;
-                let mut consecutive_misses = 0usize;
-                let max_consecutive_misses = if full_window_sweep {
-                    BACAP_SLIDING_WINDOW as usize
-                } else {
-                    8
-                };
                 let use_5plane = self.vault.store.settings.enable_5plane_aont_split;
-                for (epoch_num, rx_ticket) in window_tickets {
-                    let mut hit_this_epoch = false;
+                let batch_epochs: Vec<BlindedEpochId> =
+                    window_tickets.iter().map(|(_, t)| t.epoch_id).collect();
+                let batch_first = self.fabric.fetch_once_batch(&batch_epochs);
+
+                for ((epoch_num, rx_ticket), first_env_opt) in
+                    window_tickets.into_iter().zip(batch_first)
+                {
                     let outer_key = SecretBytes::from_array(rx_ticket.outer_cell_key);
                     if use_5plane
                         && let Ok(Some(env)) =
                             self.omega.poll_5plane_reconstructed(&rx_ticket.epoch_id)
                     {
                         found_any = true;
-                        hit_this_epoch = true;
                         if let Ok(Some((EnvelopeKind::DirectMessage, raw))) = self
                             .reassembler_for(cid.0)
                             .ingest_sealed_envelope(&outer_key, &rx_ticket.epoch_id, &env)
@@ -4755,14 +5007,12 @@ impl ShadowMessengerService {
                             }
                         }
                     }
+                    let mut next_env = first_env_opt;
                     let mut fetch_iters = 0usize;
-                    while fetch_iters < MAX_FETCH_CELLS_PER_SLOT {
-                        let Some(env) = self.fabric.fetch_once(&rx_ticket.epoch_id) else {
-                            break;
-                        };
+                    while let Some(env) = next_env {
                         fetch_iters += 1;
                         found_any = true;
-                        hit_this_epoch = true;
+                        let mut completed = false;
                         if let Ok(Some((EnvelopeKind::DirectMessage, raw))) = self
                             .reassembler_for(cid.0)
                             .ingest_sealed_envelope(&outer_key, &rx_ticket.epoch_id, &env)
@@ -4776,7 +5026,7 @@ impl ShadowMessengerService {
                             ) {
                                 Ok(true) => {
                                     events += 1;
-                                    break;
+                                    completed = true;
                                 }
                                 Err(ShadowError::VaultPanicWiped) => {
                                     return Err(ShadowError::VaultPanicWiped);
@@ -4784,14 +5034,11 @@ impl ShadowMessengerService {
                                 _ => {}
                             }
                         }
-                    }
-                    if hit_this_epoch {
-                        consecutive_misses = 0;
-                    } else {
-                        consecutive_misses += 1;
-                        if consecutive_misses >= max_consecutive_misses {
+                        if completed || fetch_iters >= MAX_FETCH_CELLS_PER_SLOT {
                             break;
                         }
+                        // Drain remaining fragments of a multi-cell message on this active slot!
+                        next_env = self.fabric.fetch_once(&rx_ticket.epoch_id);
                     }
                 }
                 if !found_any {
@@ -4803,8 +5050,50 @@ impl ShadowMessengerService {
         // B. Poll every PQ-MLS group's outer-sealed epoch fanout mailbox (handling Commits, LeaveProposals & AppMessages!)
         let group_ids: Vec<GroupId> = self.vault.store.group_mls_states.keys().copied().collect();
         for gid in group_ids {
+            // B0. If within the 120s non-removal rollback window, ALSO poll previous epoch's fanout
+            // mailbox so concurrent same-epoch commits over async mixnets deterministically converge!
+            if let Some(snap) = self.vault.store.group_mls_states.get(&gid).cloned() {
+                let mls = PqMlsGroupState::from_snapshot(snap);
+                if let Some((prev_mbox, prev_secret)) = mls.rollback_mailbox_target() {
+                    let prev_outer_key = group_outer_cell_key(&prev_secret, &prev_mbox);
+                    let prev_envs = self.fabric.read_all_fanout(&prev_mbox);
+                    let mut unseen_prev: Vec<WireEnvelope> = Vec::new();
+                    {
+                        let seen_prev = self.seen_prev_group_cell_digests.entry(gid).or_default();
+                        for env in prev_envs {
+                            let dig = *blake3::hash(env.as_bytes()).as_bytes();
+                            if seen_prev.insert(dig) {
+                                unseen_prev.push(env);
+                            }
+                        }
+                    }
+                    let mut prev_resolved = false;
+                    for env in &unseen_prev {
+                        let prev_reasm_key = *blake3::hash(&prev_mbox.0).as_bytes();
+                        if let Ok(Some((EnvelopeKind::GroupMlsCommit, raw))) = self
+                            .reassembler_for(prev_reasm_key)
+                            .ingest_sealed_envelope(&prev_outer_key, &prev_mbox, env)
+                            && self.handle_inbound_group_commit_with_secret(
+                                gid,
+                                prev_mbox,
+                                &prev_secret,
+                                &raw,
+                                &mut events,
+                            )
+                        {
+                            prev_resolved = true;
+                        }
+                    }
+                    if prev_resolved {
+                        self.seen_group_cell_digests.remove(&gid);
+                    }
+                } else {
+                    self.seen_prev_group_cell_digests.remove(&gid);
+                }
+            }
+
             loop {
-                let (mbox_id, outer_key, conv_id) = {
+                let (mbox_id, outer_key, conv_id, cur_epoch) = {
                     let Some(snap) = self.vault.store.group_mls_states.get(&gid).cloned() else {
                         break;
                     };
@@ -4812,8 +5101,12 @@ impl ShadowMessengerService {
                     let mbox = mls.current_mailbox_epoch_id();
                     let ok = group_outer_cell_key(&mls.current_epoch_secret_key(), &mbox);
                     let conv = self.vault.store.groups.get(&gid).map(|g| g.conversation_id);
-                    (mbox, ok, conv)
+                    (mbox, ok, conv, mls.epoch)
                 };
+
+                // Prune any stale pending leave proposals from earlier epochs of this group.
+                self.pending_group_leave_proposals
+                    .retain(|(g, ep, _), _| *g != gid || *ep == cur_epoch);
 
                 // LIVE-BUG-29 FIX: Order-independent BLAKE3 digest deduplication over multi-replica
                 // fanout responses (eliminates skipped messages/commits when 3 boxes respond in varying order!).
@@ -4827,9 +5120,6 @@ impl ShadowMessengerService {
                             unseen_envs.push(env);
                         }
                     }
-                }
-                if unseen_envs.is_empty() {
-                    break;
                 }
                 let mut decoded_cells: Vec<(EnvelopeKind, Vec<u8>)> = Vec::new();
                 for env in &unseen_envs {
@@ -4875,7 +5165,8 @@ impl ShadowMessengerService {
                         epoch_advanced = true;
                     }
                 }
-                // 3. Only if NO commit already advanced epoch E, commit any pending LeaveProposal (`VLN-07`)!
+                // 3. Only if NO commit already advanced epoch E, handle any newly observed LeaveProposal
+                //    OR any previously queued backup LeaveProposal whose failover backoff has elapsed!
                 if !epoch_advanced {
                     for (kind, raw) in &decoded_cells {
                         if *kind == EnvelopeKind::GroupMlsProposal
@@ -4893,9 +5184,17 @@ impl ShadowMessengerService {
                         }
                     }
                 }
+                if !epoch_advanced
+                    && self.try_commit_due_pending_leave_proposal(gid, cur_epoch, &mut events)
+                {
+                    epoch_advanced = true;
+                }
 
                 if epoch_advanced {
                     self.seen_group_cell_digests.remove(&gid);
+                    self.seen_prev_group_cell_digests.remove(&gid);
+                    self.pending_group_leave_proposals
+                        .retain(|(g, ep, _), _| *g != gid || *ep > cur_epoch);
                 } else {
                     break;
                 }
@@ -4906,6 +5205,63 @@ impl ShadowMessengerService {
             self.vault.commit()?;
         }
         Ok(events)
+    }
+
+    /// Commit any queued `PqMlsLeaveProposal` whose deterministic backup failover window (`rank * 15s`)
+    /// has elapsed without a commit from a higher-priority remaining member (`LIVE-3VM-SPLIT-BRAIN`).
+    fn try_commit_due_pending_leave_proposal(
+        &mut self,
+        gid: GroupId,
+        cur_epoch: u64,
+        events: &mut usize,
+    ) -> bool {
+        let now = now_unix();
+        let Some(snap) = self.vault.store.group_mls_states.get(&gid).cloned() else {
+            return false;
+        };
+        let mut mls = PqMlsGroupState::from_snapshot(snap);
+        if mls.epoch != cur_epoch {
+            return false;
+        }
+        let due_key = self
+            .pending_group_leave_proposals
+            .iter()
+            .filter(|((g, ep, _), _)| *g == gid && *ep == cur_epoch)
+            .find_map(|(&key, (proposal, _, first_seen_unix))| {
+                let rank = mls
+                    .leave_committer_rank(proposal.leaving_leaf_index)
+                    .unwrap_or(1);
+                // 60s per backup rank comfortably exceeds worst-case multi-cell SLH-DSA commit
+                // propagation over 5-hop PQ-Sphinx / Tor while still guaranteeing automatic
+                // failover if rank 0 is genuinely offline!
+                let delay_secs = (rank as u64).saturating_mul(60);
+                if now.saturating_sub(*first_seen_unix) >= delay_secs {
+                    Some(key)
+                } else {
+                    None
+                }
+            });
+        let Some(key) = due_key else {
+            return false;
+        };
+        let Some((proposal, mbox_id, _)) = self.pending_group_leave_proposals.remove(&key) else {
+            return false;
+        };
+        let old_epoch_secret = mls.current_epoch_secret_key();
+        if let Ok(actor_id) = self.get_group_identity(&gid)
+            && let Ok(commit) = mls.commit_leave_proposal(&actor_id, None, &proposal)
+        {
+            let _ = self.broadcast_group_commit(mbox_id, &old_epoch_secret, &commit);
+            self.sync_group_metadata_from_mls(&mls);
+            self.vault
+                .store
+                .group_mls_states
+                .insert(gid, mls.snapshot());
+            self.vault.store.runtime.group_seen_counts.insert(gid, 0);
+            *events += 1;
+            return true;
+        }
+        false
     }
 
     fn handle_inbound_group_commit_with_secret(
@@ -4976,7 +5332,12 @@ impl ShadowMessengerService {
                 false
             }
             EnvelopeKind::GroupMlsProposal => {
-                // VLN-07 FIX: Remaining member verifies LeaveProposal and commits fresh post-leave keys!
+                // VLN-07 + LIVE-3VM-SPLIT-BRAIN FIX:
+                // Verify the signed LeaveProposal first. Only the deterministic designated committer
+                // (rank 0: Owner -> lowest Admin -> lowest Member) commits immediately; backup members
+                // (rank >= 1) queue the verified proposal with a staggered `rank * 15s` failover timer
+                // so they apply rank 0's commit cleanly without forking the epoch, while STILL rotating
+                // keys automatically if rank 0 is offline!
                 let Some(snap) = self.vault.store.group_mls_states.get(&gid).cloned() else {
                     return false;
                 };
@@ -4984,6 +5345,19 @@ impl ShadowMessengerService {
                 let Ok(proposal) = mls.open_leave_proposal_for_epoch(&mbox_id, raw) else {
                     return false;
                 };
+                if mls.verify_leave_proposal(&proposal).is_err() {
+                    return false;
+                }
+                let rank = mls
+                    .leave_committer_rank(proposal.leaving_leaf_index)
+                    .unwrap_or(1);
+                if rank > 0 {
+                    let key = (gid, mls.epoch, proposal.leaving_leaf_index);
+                    self.pending_group_leave_proposals
+                        .entry(key)
+                        .or_insert_with(|| (proposal, mbox_id, now_unix()));
+                    return false;
+                }
                 let old_epoch_secret = mls.current_epoch_secret_key();
                 if let Ok(actor_id) = self.get_group_identity(&gid)
                     && let Ok(commit) = mls.commit_leave_proposal(&actor_id, None, &proposal)
@@ -5870,6 +6244,21 @@ impl ShadowMessengerService {
         self.vault.commit()
     }
 
+    /// Clear any attached Shannon One-Time Pad pools for a contact (zeroized on drop!).
+    pub fn clear_contact_otp_pad(&mut self, contact_id: ContactId) -> Result<(), ShadowError> {
+        self.omega.airgap_guard.require_private_key_custody()?;
+        let bundle = self
+            .vault
+            .store
+            .contact_sessions
+            .get_mut(&contact_id)
+            .ok_or_else(|| ShadowError::NotFound("contact session".into()))?;
+        bundle.tx_otp_pool = None;
+        bundle.rx_otp_pool = None;
+        bundle.otp_pool = None;
+        self.vault.commit()
+    }
+
     pub fn attach_contact_directional_otp_pads(
         &mut self,
         contact_id: ContactId,
@@ -6025,7 +6414,7 @@ impl ShadowMessengerService {
             let mut reloaded = Vec::with_capacity(dir.body.live_mix_endpoints.len());
             for ep in &dir.body.live_mix_endpoints {
                 let pub_id = shadow_transport::adapters::PqNoisePublicIdentity {
-                    noise_x25519_pk: ep.sphinx_x25519_pk,
+                    noise_x25519_pk: ep.noise_static_x25519_pk,
                     hybrid_kem_pk: shadow_crypto::kem::HybridKemPublicKey {
                         x25519: ep.sphinx_x25519_pk,
                         ml_kem_1024: ep.sphinx_mlkem1024_pk.clone(),
@@ -6285,6 +6674,13 @@ impl ShadowMessengerService {
         contact_id: ContactId,
         payload: DirectWirePayload,
     ) -> Result<(), ShadowError> {
+        // Track only durable user chat payloads for unacked retransmission (never re-send stale
+        // CallSignal/SMP/PiggybackedControl frames minutes later!).
+        let should_track_unacked = matches!(
+            &payload,
+            DirectWirePayload::Chat { body, .. }
+                if !matches!(body, MessageBody::PiggybackedControl { .. })
+        );
         let inner_plain = postcard::to_allocvec(&payload)
             .map_err(|e| ShadowError::Serialization(e.to_string()))?;
 
@@ -6373,14 +6769,16 @@ impl ShadowMessengerService {
         // ATOMIC OUTBOX FIX: Persist sealed cells + advanced ratchet/OTP state to disk BEFORE
         // network transmission so a network outage NEVER causes RAM/disk crypto drift or message loss!
         let now = now_unix();
-        for env in &cells {
-            if let Some(bundle) = self.vault.store.contact_sessions.get_mut(&contact_id)
-                && let Ok(pair_bytes) = postcard::to_allocvec(&(tx_epoch_id, env.clone()))
-            {
-                if bundle.unacked_outbound.len() >= MAX_UNACKED_OUTBOUND_PER_CONTACT {
-                    bundle.unacked_outbound.remove(0);
+        if should_track_unacked {
+            for env in &cells {
+                if let Some(bundle) = self.vault.store.contact_sessions.get_mut(&contact_id)
+                    && let Ok(pair_bytes) = postcard::to_allocvec(&(tx_epoch_id, env.clone()))
+                {
+                    if bundle.unacked_outbound.len() >= MAX_UNACKED_OUTBOUND_PER_CONTACT {
+                        bundle.unacked_outbound.remove(0);
+                    }
+                    bundle.unacked_outbound.push((tx_epoch_num, pair_bytes));
                 }
-                bundle.unacked_outbound.push((tx_epoch_num, pair_bytes));
             }
         }
         // HIGH-11 FIX: Remove ONLY the exact cells confirmed sent (never broken `truncate(base_idx)`

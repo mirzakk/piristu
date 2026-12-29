@@ -19,6 +19,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Neutral zero-leak local notifications (Zero FCM / Zero GMS) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Incoming call haptic vibration -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Anti-tapjacking overlay suppression (Android 12+) & screenshot/recording lock callbacks (Android 14/15+) -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
@@ -55,6 +57,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.nfc.action.NDEF_DISCOVERED" />

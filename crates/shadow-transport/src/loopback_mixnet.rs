@@ -29,6 +29,10 @@ pub trait MixnetFabric: Send + Sync + core::fmt::Debug {
         self.deposit_through_mixnet(epoch_id, envelope, true)
     }
     fn fetch_once(&self, epoch_id: &BlindedEpochId) -> Option<WireEnvelope>;
+    /// Pipelined concurrent batch one-shot fetch for BACAP sliding-window & CBR voice RX polling.
+    fn fetch_once_batch(&self, epoch_ids: &[BlindedEpochId]) -> Vec<Option<WireEnvelope>> {
+        epoch_ids.iter().map(|ep| self.fetch_once(ep)).collect()
+    }
     fn read_all_fanout(&self, epoch_id: &BlindedEpochId) -> Vec<WireEnvelope>;
     /// Pipelined batch deposit for multi-chunk attachments (`LIVE-BUG-17` — preserves identical 5-hop PQ-Sphinx!).
     fn deposit_batch_through_mixnet(
@@ -70,6 +74,8 @@ pub trait MixnetFabric: Send + Sync + core::fmt::Debug {
         DpiObfuscationMode::AmneziaWg
     }
     fn set_dpi_mode(&self, _mode: DpiObfuscationMode) {}
+    /// Instant roaming circuit/connection pool purge hook (overridden by live network fabrics).
+    fn notify_roaming_purge(&self) {}
 }
 
 /// Shared 5-hop simulated mixnet fabric + multi-replica blinded mailbox store.

@@ -21,7 +21,7 @@ use shadow_transport::adapters::{
     PersistentPqNoiseClient, PqNoiseEndpointIdentity, PqNoisePublicIdentity, PqNoiseStream,
     write_secret_file_atomic,
 };
-use shadow_transport::obfuscation::ObfuscatedLink;
+use shadow_transport::obfuscation::{ObfuscatedLink, RealQuicMasqueEndpoint, RealTlsWebTunnel};
 use shadow_transport::shaper::{ConstantRatePoissonShaper, ShaperConfig};
 use shadow_types::{BlindedEpochId, SecretBytes, ShadowError, UNIFORM_CELL_BYTES, WireEnvelope};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -842,22 +842,13 @@ fn load_delegate_state(
     Ok(())
 }
 
-pub async fn serve_delegate_pq_noise_connection(
-    stream: TcpStream,
-    identity: Arc<PqNoiseEndpointIdentity>,
+pub async fn serve_delegate_stream(
+    mut tunnel: PqNoiseStream,
+    peer_ip: Option<std::net::IpAddr>,
     engine: Arc<ObliviousDelegateEngine>,
-    obfuscator: Option<Arc<dyn ObfuscatedLink>>,
     rate_limiter: Option<Arc<Mutex<PerIpRateLimiter>>>,
 ) -> Result<(), ShadowError> {
-    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let session_start = Instant::now();
-    let mut tunnel = tokio::time::timeout(
-        DELEGATE_IO_TIMEOUT,
-        PqNoiseStream::accept(stream, &identity, obfuscator),
-    )
-    .await
-    .map_err(|_| ShadowError::Transport("delegate PQ-Noise handshake timeout".into()))??;
-
     loop {
         if session_start.elapsed() >= DELEGATE_MAX_SESSION_LIFETIME {
             break;
@@ -892,6 +883,110 @@ pub async fn serve_delegate_pq_noise_connection(
         }
     }
     Ok(())
+}
+
+pub async fn serve_delegate_pq_noise_connection(
+    stream: TcpStream,
+    identity: Arc<PqNoiseEndpointIdentity>,
+    engine: Arc<ObliviousDelegateEngine>,
+    obfuscator: Option<Arc<dyn ObfuscatedLink>>,
+    rate_limiter: Option<Arc<Mutex<PerIpRateLimiter>>>,
+) -> Result<(), ShadowError> {
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let tunnel = tokio::time::timeout(
+        DELEGATE_IO_TIMEOUT,
+        PqNoiseStream::accept(stream, &identity, obfuscator),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("delegate PQ-Noise handshake timeout".into()))??;
+    serve_delegate_stream(tunnel, peer_ip, engine, rate_limiter).await
+}
+
+/// Spawn a native `tokio-rustls` TLS 1.3 WebTunnel `shadow-delegate` listener (active-probe HTML 200 deflection)!
+pub async fn spawn_shadow_delegate_tls_webtunnel_listener(
+    bind_addr: &str,
+    identity: Arc<PqNoiseEndpointIdentity>,
+    engine: Arc<ObliviousDelegateEngine>,
+    webtunnel: Arc<RealTlsWebTunnel>,
+    server_tls: Arc<rustls::ServerConfig>,
+) -> Result<(String, tokio::task::JoinHandle<()>), ShadowError> {
+    let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
+        ShadowError::Transport(format!(
+            "bind shadow-delegate TLS-WebTunnel {bind_addr}: {e}"
+        ))
+    })?;
+    let actual_addr = listener
+        .local_addr()
+        .map_err(|e| ShadowError::Transport(e.to_string()))?
+        .to_string();
+    let conn_limit = Arc::new(Semaphore::new(DELEGATE_MAX_CONCURRENT_CONNS));
+    let rate_limiter = Arc::new(Mutex::new(PerIpRateLimiter::default()));
+
+    let handle = tokio::spawn(async move {
+        loop {
+            if let Ok((stream, addr)) = listener.accept().await {
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let id = Arc::clone(&identity);
+                let eng = Arc::clone(&engine);
+                let wt = Arc::clone(&webtunnel);
+                let tls_cfg = Arc::clone(&server_tls);
+                let rl = Arc::clone(&rate_limiter);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(Ok(tunnel)) = tokio::time::timeout(
+                        DELEGATE_IO_TIMEOUT,
+                        PqNoiseStream::accept_tls_webtunnel(stream, &id, &wt, tls_cfg),
+                    )
+                    .await
+                    {
+                        let _ = serve_delegate_stream(tunnel, Some(addr.ip()), eng, Some(rl)).await;
+                    }
+                });
+            }
+        }
+    });
+    Ok((actual_addr, handle))
+}
+
+/// Spawn a native `quinn` RFC 9000 UDP QUIC/HTTP3 MASQUE `shadow-delegate` listener!
+pub async fn spawn_shadow_delegate_quic_masque_listener(
+    bind_addr: std::net::SocketAddr,
+    identity: Arc<PqNoiseEndpointIdentity>,
+    engine: Arc<ObliviousDelegateEngine>,
+    server_tls: Arc<rustls::ServerConfig>,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), ShadowError> {
+    let ep = RealQuicMasqueEndpoint::bind_server(bind_addr, server_tls)?;
+    let local = ep.local_addr();
+    let conn_limit = Arc::new(Semaphore::new(DELEGATE_MAX_CONCURRENT_CONNS));
+    let rate_limiter = Arc::new(Mutex::new(PerIpRateLimiter::default()));
+
+    let handle = tokio::spawn(async move {
+        while let Ok(conn) = ep.accept_connection().await {
+            let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                conn.close(0u32.into(), b"busy");
+                continue;
+            };
+            let peer_ip = conn.remote_address().ip();
+            let id = Arc::clone(&identity);
+            let eng = Arc::clone(&engine);
+            let rl = Arc::clone(&rate_limiter);
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok(Ok(tunnel)) = tokio::time::timeout(
+                    DELEGATE_IO_TIMEOUT,
+                    PqNoiseStream::accept_quic_masque(conn, &id),
+                )
+                .await
+                {
+                    let _ = serve_delegate_stream(tunnel, Some(peer_ip), eng, Some(rl)).await;
+                }
+            });
+        }
+    });
+    Ok((local, handle))
 }
 
 pub async fn send_delegate_request_pq_noise(

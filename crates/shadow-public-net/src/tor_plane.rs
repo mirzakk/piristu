@@ -267,6 +267,7 @@ pub struct TorNostrDeadDropPlane {
     arti_client: Arc<
         tokio::sync::Mutex<Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>>,
     >,
+    pt_proxy: Arc<tokio::sync::Mutex<Option<crate::pt_bridge::InProcessPtProxy>>>,
 }
 
 impl core::fmt::Debug for TorNostrDeadDropPlane {
@@ -326,7 +327,16 @@ impl TorNostrDeadDropPlane {
             live_relay_polls: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "embedded-tor")]
             arti_client: Arc::new(tokio::sync::Mutex::new(None)),
+            pt_proxy: Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    pub async fn pt_proxy_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.pt_proxy
+            .lock()
+            .await
+            .as_ref()
+            .map(crate::pt_bridge::InProcessPtProxy::local_addr)
     }
 
     /// Attach a dedicated Tokio runtime handle so synchronous JNI callers still execute live Tor
@@ -421,30 +431,58 @@ impl TorNostrDeadDropPlane {
         }
         #[cfg(feature = "embedded-tor")]
         {
-            // FAIL-CLOSED CENSORSHIP GUARD (CRITICAL-1): Never silently drop user-configured
-            // Pluggable Transports or custom bridges and dial public un-obfuscated Tor Guards!
-            if !matches!(
+            let use_pt = !matches!(
                 self.pluggable_transport,
                 PluggableTransportConfig::DirectTor
-            ) || !self.bridges.is_empty()
-            {
-                let reason = format!(
-                    "Fail-closed: Pluggable Transport ({:?}, {} bridges) requires an external managed PT binary (lyrebird/snowflake/webtunnel) which is not bundled; refusing un-obfuscated direct Tor fallback",
-                    self.pluggable_transport,
-                    self.bridges.len()
-                );
-                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                    PlaneBootstrapState::Degraded {
-                        reason: reason.clone(),
-                    };
-                return Err(ShadowError::Transport(reason));
-            }
-            *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                PlaneBootstrapState::Bootstrapping {
-                    percent: 15,
-                    summary: "Connecting embedded Arti Tor (Direct 3-Hop Circuit)".into(),
-                };
+            ) || !self.bridges.is_empty();
+
             let mut cfg_builder = arti_client::TorClientConfig::builder();
+            if use_pt {
+                // Launch pure-Rust in-process SOCKS5 Pluggable Transport proxy (ZERO external Go binaries!)
+                let proxy = crate::pt_bridge::InProcessPtProxy::start(
+                    self.pluggable_transport.clone(),
+                    self.bridges.clone(),
+                )
+                .await?;
+                let proxy_addr = proxy.local_addr();
+                let proto_name = proxy.transport_kind().to_string();
+                *self.pt_proxy.lock().await = Some(proxy);
+
+                let mut configured_arti_bridges = 0usize;
+                for spec in &self.bridges {
+                    if let Ok(bcfg) = spec
+                        .raw_line
+                        .parse::<arti_client::config::BridgeConfigBuilder>()
+                    {
+                        cfg_builder.bridges().bridges().push(bcfg);
+                        configured_arti_bridges += 1;
+                    }
+                }
+                if configured_arti_bridges > 0
+                    && let Ok(pt_name) = proto_name.parse()
+                {
+                    let mut tc = arti_client::config::pt::TransportConfigBuilder::default();
+                    tc.protocols(vec![pt_name]).proxy_addr(proxy_addr);
+                    cfg_builder.bridges().transports().push(tc);
+                    cfg_builder
+                        .bridges()
+                        .enabled(arti_client::config::BoolOrAuto::Explicit(true));
+                }
+
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    PlaneBootstrapState::Bootstrapping {
+                        percent: 20,
+                        summary: format!(
+                            "Connecting Arti Tor via in-process {proto_name} PT ({proxy_addr})"
+                        ),
+                    };
+            } else {
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    PlaneBootstrapState::Bootstrapping {
+                        percent: 15,
+                        summary: "Connecting embedded Arti Tor (Direct 3-Hop Circuit)".into(),
+                    };
+            }
             if let Some(ref dir) = self.cache_dir {
                 let state_path = std::path::PathBuf::from(dir).join("arti_state");
                 let cache_path = std::path::PathBuf::from(dir).join("arti_cache");

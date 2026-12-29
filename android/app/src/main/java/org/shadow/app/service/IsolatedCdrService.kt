@@ -18,8 +18,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import org.shadow.app.runBestEffort
+import org.shadow.app.security.ShadowDebugTrace
 
 /**
  * REAL OS-Isolated Sandboxed Media CDR Service (`android:isolatedProcess="true"`).
@@ -41,6 +45,7 @@ class IsolatedCdrService : Service() {
             System.loadLibrary("shadow_ffi")
             true
         }.getOrDefault(false)
+        ShadowDebugTrace.lifecycle("CDR_SANDBOX", "onCreate", "nativeLoaded=$nativeLoaded")
         val ht = HandlerThread("isolated-cdr-worker").apply { start() }
         workerThread = ht
         serviceMessenger = Messenger(Handler(ht.looper) { msg ->
@@ -58,6 +63,8 @@ class IsolatedCdrService : Service() {
                         ParcelFileDescriptor::class.java
                     )
                     val filename = msg.data.getString(KEY_FILENAME) ?: "file.png"
+                    // Release Android 13+ Bundle lazy-unparcel native Parcel FD dups BEFORE Rust writes!
+                    runBestEffort { msg.data.clear() }
                     var inDetached = false
                     var outDetached = false
                     val outLen = try {
@@ -124,8 +131,10 @@ class IsolatedCdrService : Service() {
             timeoutMs: Long = 30_000L,
         ): ByteArray? = withContext(Dispatchers.IO) {
             if (rawBytes.isEmpty() || rawBytes.size > MAX_CDR_BYTES) {
+                ShadowDebugTrace.lifecycle("CDR_SANDBOX", "reject_size", "bytes=${rawBytes.size}")
                 return@withContext null
             }
+            ShadowDebugTrace.lifecycle("CDR_SANDBOX", "sanitize_start", "inBytes=${rawBytes.size} ext=${filename.substringAfterLast('.', "")}")
             val inPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
                 ?: return@withContext null
             val outPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
@@ -146,7 +155,11 @@ class IsolatedCdrService : Service() {
 
             val writerThreadRef = AtomicReference<Thread?>(null)
             val readerThreadRef = AtomicReference<Thread?>(null)
+            val cleanLock = ReentrantLock()
+            val cleanCond = cleanLock.newCondition()
             val cleanOutput = ByteArrayOutputStream()
+            var readerFinished = false
+            var unbound = false
 
             val conn = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -186,14 +199,21 @@ class IsolatedCdrService : Service() {
                                 while (total <= MAX_CDR_BYTES) {
                                     val n = ins.read(buf)
                                     if (n <= 0) break
-                                    cleanOutput.write(buf, 0, n)
+                                    cleanLock.withLock {
+                                        cleanOutput.write(buf, 0, n)
+                                        cleanCond.signalAll()
+                                    }
                                     total += n
                                 }
                             }
                         } catch (_: Throwable) {
-                            // Interrupted or pipe closed on timeout/cancel.
+                            // Interrupted or pipe closed after exact expectedLen bytes received.
                         } finally {
                             buf.fill(0)
+                            cleanLock.withLock {
+                                readerFinished = true
+                                cleanCond.signalAll()
+                            }
                         }
                     }, "cdr-pipe-reader").apply { start() })
                 }
@@ -230,20 +250,45 @@ class IsolatedCdrService : Service() {
 
             try {
                 val expectedLen = withTimeoutOrNull(timeoutMs) { resultLenDeferred.await() } ?: -1L
+                // Unbind isolated sandbox immediately so OS can tear down any Binder-duped FDs!
+                unbound = true
+                runBestEffort { context.unbindService(conn) }
                 if (expectedLen <= 0L) {
                     runBestEffort { inPipe[1].close() }
                     runBestEffort { outPipe[0].close() }
                     writerThreadRef.get()?.interrupt()
                     readerThreadRef.get()?.interrupt()
+                } else {
+                    // Wait until reader drains exact `expectedLen` bytes OR sees EOF (eliminates Android 13
+                    // Bundle lazy-parcel dup-FD 5-second EOF deadlock while staying strictly fail-closed!).
+                    val deadlineMs = System.currentTimeMillis() + 5_000L
+                    cleanLock.withLock {
+                        while (!readerFinished && cleanOutput.size().toLong() < expectedLen) {
+                            val rem = deadlineMs - System.currentTimeMillis()
+                            if (rem <= 0L) break
+                            runBestEffort { cleanCond.await(rem.coerceAtMost(250L), TimeUnit.MILLISECONDS) }
+                        }
+                    }
+                    // Close read end once exact byte count arrived so readerThread exits promptly.
+                    runBestEffort { outPipe[0].close() }
                 }
                 val wt = writerThreadRef.get()
                 val rt = readerThreadRef.get()
                 runBestEffort { wt?.join(if (expectedLen > 0L) 2_000L else 500L) }
-                runBestEffort { rt?.join(if (expectedLen > 0L) 5_000L else 500L) }
-                val readerDone = rt == null || !rt.isAlive
-                if (expectedLen > 0L && readerDone && cleanOutput.size().toLong() == expectedLen) {
-                    cleanOutput.toByteArray()
+                runBestEffort { rt?.join(1_500L) }
+                val finalBytes: ByteArray? = cleanLock.withLock {
+                    if (expectedLen > 0L && cleanOutput.size().toLong() == expectedLen) {
+                        cleanOutput.toByteArray()
+                    } else {
+                        null
+                    }
+                }
+                if (finalBytes != null) {
+                    ShadowDebugTrace.lifecycle("CDR_SANDBOX", "sanitize_ok", "outBytes=$expectedLen")
+                    finalBytes
                 } else {
+                    val got = cleanLock.withLock { cleanOutput.size() }
+                    ShadowDebugTrace.lifecycle("CDR_SANDBOX", "sanitize_fail", "expectedLen=$expectedLen got=$got")
                     null
                 }
             } finally {
@@ -253,7 +298,7 @@ class IsolatedCdrService : Service() {
                 runBestEffort { outPipe[1].close() }
                 writerThreadRef.get()?.interrupt()
                 readerThreadRef.get()?.interrupt()
-                runBestEffort { context.unbindService(conn) }
+                if (!unbound) runBestEffort { context.unbindService(conn) }
                 replyThread.quitSafely()
             }
         }

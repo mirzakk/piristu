@@ -12,7 +12,8 @@
 
 use crate::diversity::MixNodeDescriptor;
 use crate::obfuscation::{
-    DpiObfuscationMode, ObfuscatedLink, WebTunnelTlsObfuscator, build_obfuscator_for_mode,
+    DpiObfuscationMode, ObfuscatedLink, RealQuicMasqueEndpoint, RealTlsWebTunnel,
+    WebTunnelTlsObfuscator, build_obfuscator_for_mode,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -929,14 +930,130 @@ impl UdpObfuscatedChannel {
     }
 }
 
-/// Live authenticated Post-Quantum Hybrid Noise encrypted TCP stream (`X25519 + ML-KEM-1024 + ChaChaPoly`).
+/// Underlying carrier transport for `PqNoiseStream`: raw TCP, real `tokio-rustls` TLS 1.3
+/// WebTunnel (with active-probe HTML 200 deflection), OR real `quinn` RFC 9000 UDP QUIC-MASQUE!
+enum PqWireTransport {
+    Tcp(TcpStream),
+    TlsClient(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    TlsServer(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    Quic {
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        _conn: quinn::Connection,
+    },
+}
+
+impl PqWireTransport {
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Tcp(s) => s.peer_addr().ok(),
+            Self::TlsClient(s) => s.get_ref().0.peer_addr().ok(),
+            Self::TlsServer(s) => s.get_ref().0.peer_addr().ok(),
+            Self::Quic { _conn, .. } => Some(_conn.remote_address()),
+        }
+    }
+
+    async fn write_all_flushed(&mut self, data: &[u8]) -> Result<(), ShadowError> {
+        match self {
+            Self::Tcp(s) => s
+                .write_all(data)
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string())),
+            Self::TlsClient(s) => {
+                s.write_all(data)
+                    .await
+                    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+                s.flush()
+                    .await
+                    .map_err(|e| ShadowError::Transport(e.to_string()))
+            }
+            Self::TlsServer(s) => {
+                s.write_all(data)
+                    .await
+                    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+                s.flush()
+                    .await
+                    .map_err(|e| ShadowError::Transport(e.to_string()))
+            }
+            Self::Quic { send, .. } => send
+                .write_all(data)
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string())),
+        }
+    }
+
+    async fn read_exact_buf(&mut self, buf: &mut [u8]) -> Result<(), ShadowError> {
+        match self {
+            Self::Tcp(s) => s
+                .read_exact(buf)
+                .await
+                .map(|_| ())
+                .map_err(|e| ShadowError::Transport(e.to_string())),
+            Self::TlsClient(s) => s
+                .read_exact(buf)
+                .await
+                .map(|_| ())
+                .map_err(|e| ShadowError::Transport(e.to_string())),
+            Self::TlsServer(s) => s
+                .read_exact(buf)
+                .await
+                .map(|_| ())
+                .map_err(|e| ShadowError::Transport(e.to_string())),
+            Self::Quic { recv, .. } => recv
+                .read_exact(buf)
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string())),
+        }
+    }
+
+    async fn write_native_ws(&mut self, data: &[u8], is_client: bool) -> Result<(), ShadowError> {
+        match self {
+            Self::Tcp(s) => WebTunnelTlsObfuscator::write_native_ws_frame(s, data, is_client).await,
+            Self::TlsClient(s) => {
+                WebTunnelTlsObfuscator::write_native_ws_frame(s.as_mut(), data, is_client).await
+            }
+            Self::TlsServer(s) => {
+                WebTunnelTlsObfuscator::write_native_ws_frame(s.as_mut(), data, is_client).await
+            }
+            Self::Quic { .. } => Err(ShadowError::Transport(
+                "WebSocket framing not used on QUIC transport".into(),
+            )),
+        }
+    }
+
+    async fn read_native_ws(
+        &mut self,
+        max_frame: usize,
+        expect_masked: bool,
+    ) -> Result<Vec<u8>, ShadowError> {
+        match self {
+            Self::Tcp(s) => {
+                WebTunnelTlsObfuscator::read_native_ws_frame(s, max_frame, expect_masked).await
+            }
+            Self::TlsClient(s) => {
+                WebTunnelTlsObfuscator::read_native_ws_frame(s.as_mut(), max_frame, expect_masked)
+                    .await
+            }
+            Self::TlsServer(s) => {
+                WebTunnelTlsObfuscator::read_native_ws_frame(s.as_mut(), max_frame, expect_masked)
+                    .await
+            }
+            Self::Quic { .. } => Err(ShadowError::Transport(
+                "WebSocket framing not used on QUIC transport".into(),
+            )),
+        }
+    }
+}
+
+/// Live authenticated Post-Quantum Hybrid Noise encrypted stream (`X25519 + ML-KEM-1024 + ChaChaPoly`)
+/// over TCP, native `tokio-rustls` TLS 1.3 WebTunnel, OR native `quinn` RFC 9000 UDP QUIC-MASQUE!
 /// Hardened (`WIRE-01` FIXED):
 /// - Binds the raw hybrid `ML-KEM-1024 + X25519` ciphertext directly into Snow's Noise `prologue`!
 /// - Automatic forward-secret symmetric rekeying every `100 MiB` or `300 s` (synchronized in-band)!
 /// - Uniform bucket-padded Noise frames (`256 / 1024 / 4096 / 16384 / 32768 / 65000 B`) — ZERO
 ///   naked 20-byte chunk-count frames or RPC length-pair fingerprints on the wire!
 pub struct PqNoiseStream {
-    stream: TcpStream,
+    stream: PqWireTransport,
     transport: TransportState,
     obfuscator: Option<Arc<dyn ObfuscatedLink>>,
     is_client: bool,
@@ -966,7 +1083,7 @@ fn padded_noise_bucket(raw_needed: usize) -> usize {
 impl core::fmt::Debug for PqNoiseStream {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PqNoiseStream")
-            .field("peer_addr", &self.stream.peer_addr().ok())
+            .field("peer_addr", &self.stream.peer_addr())
             .field("obfuscated", &self.obfuscator.is_some())
             .field("rekeys_completed", &self.rekeys_completed)
             .finish()
@@ -974,13 +1091,13 @@ impl core::fmt::Debug for PqNoiseStream {
 }
 
 async fn write_raw_framed(
-    stream: &mut TcpStream,
+    stream: &mut PqWireTransport,
     data: &[u8],
     obfs: Option<&dyn ObfuscatedLink>,
     is_client: bool,
     max_frame: usize,
 ) -> Result<(), ShadowError> {
-    // Authentic RFC 6455 native WebSocket framing on wire when WebTunnel (`THT-03` FIXED — NO 4-byte prefix!)
+    // Authentic RFC 6455 native WebSocket framing on wire when WebTunnel (TCP OR TLS 1.3!)
     if let Some(o) = obfs
         && o.mode() == DpiObfuscationMode::WebTunnel
     {
@@ -989,7 +1106,7 @@ async fn write_raw_framed(
                 "outbound WebTunnel frame exceeds cap".into(),
             ));
         }
-        return WebTunnelTlsObfuscator::write_native_ws_frame(stream, data, is_client).await;
+        return stream.write_native_ws(data, is_client).await;
     }
 
     let wire = if let Some(o) = obfs {
@@ -1002,19 +1119,14 @@ async fn write_raw_framed(
             "outbound PQ-Noise frame exceeds cap".into(),
         ));
     }
-    stream
-        .write_all(&(wire.len() as u32).to_be_bytes())
-        .await
-        .map_err(|e| ShadowError::Transport(e.to_string()))?;
-    stream
-        .write_all(&wire)
-        .await
-        .map_err(|e| ShadowError::Transport(e.to_string()))?;
-    Ok(())
+    let mut framed = Vec::with_capacity(4 + wire.len());
+    framed.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&wire);
+    stream.write_all_flushed(&framed).await
 }
 
 async fn read_raw_framed(
-    stream: &mut TcpStream,
+    stream: &mut PqWireTransport,
     obfs: Option<&dyn ObfuscatedLink>,
     is_client: bool,
     max_frame: usize,
@@ -1023,14 +1135,11 @@ async fn read_raw_framed(
         && o.mode() == DpiObfuscationMode::WebTunnel
     {
         // Server expects masked frames from client; client accepts unmasked frames from server!
-        return WebTunnelTlsObfuscator::read_native_ws_frame(stream, max_frame, !is_client).await;
+        return stream.read_native_ws(max_frame, !is_client).await;
     }
 
     let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    stream.read_exact_buf(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > max_frame {
         return Err(ShadowError::Transport(format!(
@@ -1038,10 +1147,7 @@ async fn read_raw_framed(
         )));
     }
     let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    stream.read_exact_buf(&mut buf).await?;
     if let Some(o) = obfs {
         o.unwrap_frame(&buf)
     } else {
@@ -1050,6 +1156,92 @@ async fn read_raw_framed(
 }
 
 impl PqNoiseStream {
+    /// Connect as initiator over a real `tokio-rustls` TLS 1.3 WebTunnel (secret path + HMAC cookie
+    /// auth + active-probe HTML 200 deflection on server + RFC 6455 binary WebSocket framing)!
+    pub async fn connect_tls_webtunnel(
+        addr: &str,
+        remote: &PqNoisePublicIdentity,
+        webtunnel: &RealTlsWebTunnel,
+        client_tls: Arc<rustls::ClientConfig>,
+    ) -> Result<Self, ShadowError> {
+        let tls = webtunnel.connect_tls(addr, client_tls).await?;
+        let obfs: Option<Arc<dyn ObfuscatedLink>> = Some(Arc::new(WebTunnelTlsObfuscator::new(
+            webtunnel.sni_host.clone(),
+            webtunnel.secret_path.clone(),
+        )));
+        Self::finish_initiator_handshake(
+            PqWireTransport::TlsClient(Box::new(tls)),
+            remote,
+            None,
+            obfs,
+        )
+        .await
+    }
+
+    /// Accept as responder over a real `tokio-rustls` TLS 1.3 WebTunnel (deflects active censors
+    /// with realistic `HTTP/1.1 200 OK` HTML before Noise handshake!).
+    pub async fn accept_tls_webtunnel(
+        tcp: TcpStream,
+        identity: &PqNoiseEndpointIdentity,
+        webtunnel: &RealTlsWebTunnel,
+        server_tls: Arc<rustls::ServerConfig>,
+    ) -> Result<Self, ShadowError> {
+        let _ = tcp.set_nodelay(true);
+        let tls = webtunnel.accept_tls(tcp, server_tls).await?;
+        let obfs: Option<Arc<dyn ObfuscatedLink>> = Some(Arc::new(WebTunnelTlsObfuscator::new(
+            webtunnel.sni_host.clone(),
+            webtunnel.secret_path.clone(),
+        )));
+        Self::finish_responder_handshake(PqWireTransport::TlsServer(Box::new(tls)), identity, obfs)
+            .await
+    }
+
+    /// Connect as initiator over genuine RFC 9000 UDP QUIC/HTTP3 MASQUE (`quinn` bidirectional stream)!
+    pub async fn connect_quic_masque(
+        endpoint: &RealQuicMasqueEndpoint,
+        remote_addr: std::net::SocketAddr,
+        sni_host: &str,
+        remote: &PqNoisePublicIdentity,
+    ) -> Result<Self, ShadowError> {
+        let conn = endpoint.connect(remote_addr, sni_host).await?;
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| ShadowError::Transport(format!("QUIC open_bi: {e}")))?;
+        Self::finish_initiator_handshake(
+            PqWireTransport::Quic {
+                send,
+                recv,
+                _conn: conn,
+            },
+            remote,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Accept as responder over genuine RFC 9000 UDP QUIC/HTTP3 MASQUE (`quinn` bidirectional stream)!
+    pub async fn accept_quic_masque(
+        conn: quinn::Connection,
+        identity: &PqNoiseEndpointIdentity,
+    ) -> Result<Self, ShadowError> {
+        let (send, recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| ShadowError::Transport(format!("QUIC accept_bi: {e}")))?;
+        Self::finish_responder_handshake(
+            PqWireTransport::Quic {
+                send,
+                recv,
+                _conn: conn,
+            },
+            identity,
+            None,
+        )
+        .await
+    }
+
     /// Connect as initiator to a remote `PqNoise` TCP listener with hybrid `ML-KEM-1024 + X25519` PSK
     /// using an ephemeral client static keypair.
     pub async fn connect(
@@ -1080,7 +1272,21 @@ impl PqNoiseStream {
                 .client_http_upgrade(&mut stream)
                 .await?;
         }
+        Self::finish_initiator_handshake(
+            PqWireTransport::Tcp(stream),
+            remote,
+            client_static_sk,
+            obfuscator,
+        )
+        .await
+    }
 
+    async fn finish_initiator_handshake(
+        mut stream: PqWireTransport,
+        remote: &PqNoisePublicIdentity,
+        client_static_sk: Option<&[u8; 32]>,
+        obfuscator: Option<Arc<dyn ObfuscatedLink>>,
+    ) -> Result<Self, ShadowError> {
         // Step 1: Hybrid X25519 + ML-KEM-1024 encapsulation -> Post-Quantum PSK for Noise IKpsk2
         let (kem_ct, pq_secret) = encapsulate(&remote.hybrid_kem_pk)?;
         let pq_psk = dual_prf_combine_parts(
@@ -1175,6 +1381,14 @@ impl PqNoiseStream {
         {
             WebTunnelTlsObfuscator::server_http_upgrade(&mut stream).await?;
         }
+        Self::finish_responder_handshake(PqWireTransport::Tcp(stream), identity, obfuscator).await
+    }
+
+    async fn finish_responder_handshake(
+        mut stream: PqWireTransport,
+        identity: &PqNoiseEndpointIdentity,
+        obfuscator: Option<Arc<dyn ObfuscatedLink>>,
+    ) -> Result<Self, ShadowError> {
         let kem_ct_bytes = read_raw_framed(
             &mut stream,
             obfuscator.as_deref(),
@@ -1391,6 +1605,8 @@ impl PqNoiseStream {
 }
 
 /// Persistent auto-reconnecting `PQ-Noise` connection handle (`THT-01` FIXED — avoids re-handshaking every packet!).
+/// Supports bare `host:port` (TCP + configured DPI obfuscator), `tls+ws://host:port` (native `tokio-rustls`
+/// TLS 1.3 WebTunnel with active-probe HTML 200 deflection), and `quic://host:port` (native `quinn` RFC 9000 UDP QUIC-MASQUE)!
 #[derive(Debug)]
 pub struct PersistentPqNoiseClient {
     addr: String,
@@ -1398,6 +1614,7 @@ pub struct PersistentPqNoiseClient {
     client_static_sk: Option<SecretBytes<32>>,
     obfuscator: Option<Arc<dyn ObfuscatedLink>>,
     stream: Mutex<Option<PqNoiseStream>>,
+    quic_client: Mutex<Option<RealQuicMasqueEndpoint>>,
 }
 
 impl PersistentPqNoiseClient {
@@ -1412,6 +1629,7 @@ impl PersistentPqNoiseClient {
             client_static_sk: None,
             obfuscator,
             stream: Mutex::new(None),
+            quic_client: Mutex::new(None),
         }
     }
 
@@ -1428,7 +1646,62 @@ impl PersistentPqNoiseClient {
             client_static_sk: Some(SecretBytes::from_array(client_static_sk)),
             obfuscator,
             stream: Mutex::new(None),
+            quic_client: Mutex::new(None),
         }
+    }
+
+    async fn dial_fresh(&self) -> Result<PqNoiseStream, ShadowError> {
+        if let Some(target) = self
+            .addr
+            .strip_prefix("tls+ws://")
+            .or_else(|| self.addr.strip_prefix("wss://"))
+        {
+            let cli_tls = RealTlsWebTunnel::build_inner_pq_authenticated_client_tls(vec![
+                b"http/1.1".to_vec(),
+            ])?;
+            let secret = SecretBytes::from_array(self.remote.derive_dpi_key("SHADOW-PQ-WT-V1"));
+            let wt = RealTlsWebTunnel::new("localhost".into(), "/ws/v1/stream".into(), secret);
+            return PqNoiseStream::connect_tls_webtunnel(target, &self.remote, &wt, cli_tls).await;
+        }
+        if let Some(target) = self.addr.strip_prefix("quic://") {
+            let sock_addr = tokio::net::lookup_host(target)
+                .await
+                .map_err(|e| ShadowError::Transport(format!("QUIC DNS resolve {target}: {e}")))?
+                .next()
+                .ok_or_else(|| {
+                    ShadowError::Transport(format!("QUIC address {target} resolved to no IPs"))
+                })?;
+            let bind_local: std::net::SocketAddr = if sock_addr.is_ipv6() {
+                "[::]:0".parse().map_err(|_| {
+                    ShadowError::Transport("invalid IPv6 QUIC client bind addr".into())
+                })?
+            } else {
+                "0.0.0.0:0".parse().map_err(|_| {
+                    ShadowError::Transport("invalid IPv4 QUIC client bind addr".into())
+                })?
+            };
+            let mut qg = self.quic_client.lock().await;
+            if qg.is_none() {
+                let cli_tls = RealTlsWebTunnel::build_inner_pq_authenticated_client_tls(vec![
+                    b"h3".to_vec(),
+                ])?;
+                *qg = Some(RealQuicMasqueEndpoint::bind_client(bind_local, cli_tls)?);
+            }
+            let Some(ref ep) = *qg else {
+                return Err(ShadowError::Transport(
+                    "QUIC client endpoint unavailable".into(),
+                ));
+            };
+            return PqNoiseStream::connect_quic_masque(ep, sock_addr, "localhost", &self.remote)
+                .await;
+        }
+        PqNoiseStream::connect_with_static_key(
+            &self.addr,
+            &self.remote,
+            self.client_static_sk.as_ref().map(SecretBytes::as_bytes),
+            self.obfuscator.clone(),
+        )
+        .await
     }
 
     /// Execute one encrypted request/response round-trip over the pooled connection,
@@ -1441,15 +1714,7 @@ impl PersistentPqNoiseClient {
         for attempt in 0..2 {
             let mut s = match guard.take() {
                 Some(existing) => existing,
-                None => {
-                    PqNoiseStream::connect_with_static_key(
-                        &self.addr,
-                        &self.remote,
-                        self.client_static_sk.as_ref().map(SecretBytes::as_bytes),
-                        self.obfuscator.clone(),
-                    )
-                    .await?
-                }
+                None => self.dial_fresh().await?,
             };
             match s.send_encrypted(req_bytes).await {
                 Ok(()) => match s.recv_encrypted().await {
@@ -1710,6 +1975,77 @@ mod tests {
             assert_eq!(client.recv_encrypted().await.unwrap(), b"post-rekey-ok");
             srv_task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn real_pq_noise_over_native_tls13_webtunnel_and_udp_quic_masque_with_probe_deflection() {
+        let server_id = Arc::new(PqNoiseEndpointIdentity::generate().unwrap());
+        let server_pub = server_id.public_identity();
+        let env = WireEnvelope::dummy_standard().unwrap();
+
+        // 1. Native tokio-rustls TLS 1.3 WebTunnel + PQ-Noise + Active-Probe HTML 200 Deflection!
+        let (srv_tls, cli_tls) =
+            RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"http/1.1".to_vec()])
+                .unwrap();
+        let secret = SecretBytes::from_array(server_pub.derive_dpi_key("SHADOW-TLS-WT-KEY-V1"));
+        let wt_srv = Arc::new(RealTlsWebTunnel::new(
+            "localhost".into(),
+            "/ws/v2/pq-noise".into(),
+            secret.clone(),
+        ));
+        let wt_cli = RealTlsWebTunnel::new("localhost".into(), "/ws/v2/pq-noise".into(), secret);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let sid1 = Arc::clone(&server_id);
+        let wt_srv1 = Arc::clone(&wt_srv);
+        let srv_tls1 = Arc::clone(&srv_tls);
+        let wt_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tunnel = PqNoiseStream::accept_tls_webtunnel(sock, &sid1, &wt_srv1, srv_tls1)
+                .await
+                .unwrap();
+            let got = tunnel.recv_encrypted().await.unwrap();
+            tunnel.send_encrypted(&got).await.unwrap();
+        });
+
+        let mut cli = PqNoiseStream::connect_tls_webtunnel(&addr, &server_pub, &wt_cli, cli_tls)
+            .await
+            .unwrap();
+        cli.send_encrypted(env.as_bytes()).await.unwrap();
+        assert_eq!(cli.recv_encrypted().await.unwrap(), env.as_bytes());
+        wt_task.await.unwrap();
+
+        // 2. Native quinn RFC 9000 UDP QUIC/HTTP3 MASQUE + PQ-Noise!
+        let (q_srv_tls, q_cli_tls) =
+            RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"h3".to_vec()]).unwrap();
+        let q_srv =
+            RealQuicMasqueEndpoint::bind_server("127.0.0.1:0".parse().unwrap(), q_srv_tls).unwrap();
+        let q_addr = q_srv.local_addr();
+        let q_cli =
+            RealQuicMasqueEndpoint::bind_client("127.0.0.1:0".parse().unwrap(), q_cli_tls).unwrap();
+
+        let sid2 = Arc::clone(&server_id);
+        let q_task = tokio::spawn(async move {
+            let conn = q_srv.accept_connection().await.unwrap();
+            let mut tunnel = PqNoiseStream::accept_quic_masque(conn, &sid2)
+                .await
+                .unwrap();
+            let got = tunnel.recv_encrypted().await.unwrap();
+            tunnel.send_encrypted(&got).await.unwrap();
+            // Keep QUIC endpoint & stream alive until client finishes reading echoed reply!
+            let _ = tunnel.recv_encrypted().await;
+            drop(q_srv);
+        });
+
+        let mut q_stream =
+            PqNoiseStream::connect_quic_masque(&q_cli, q_addr, "localhost", &server_pub)
+                .await
+                .unwrap();
+        q_stream.send_encrypted(env.as_bytes()).await.unwrap();
+        assert_eq!(q_stream.recv_encrypted().await.unwrap(), env.as_bytes());
+        drop(q_stream);
+        q_task.await.unwrap();
     }
 
     #[tokio::test]

@@ -3,7 +3,11 @@ package org.shadow.app.ui.omega
 import org.shadow.app.ui.trEnNow
 
 import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,10 +60,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.shadow.app.bridge.ShadowCoreBridge
+import org.shadow.app.bridge.UiGlobalPlaneReport
 import org.shadow.app.bridge.UiOmegaDefenseStatus
+import org.shadow.app.hardware.OfflineDtnMeshManager
+import org.shadow.app.hardware.RNodeLoraTransport
 import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.security.ClipboardGuard
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
+import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.components.QrCodeScannerOverlay
 import org.shadow.app.runBestEffort
 
@@ -72,6 +81,7 @@ fun OmegaDefenseScreen(
     onSelectIsolationRole: (String) -> Unit,
     onToggleTimezoneFlattening: (Boolean) -> Unit = {},
     onToggleFivePlaneAont: (Boolean) -> Unit = {},
+    onRemoteKillPillExecuted: () -> Unit = {},
     onRefreshStatus: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -92,14 +102,111 @@ fun OmegaDefenseScreen(
     var globalNetProfile by remember(initialGlobalNetProfile) { mutableStateOf(initialGlobalNetProfile.ifBlank { "tor_only" }) }
     var globalPtMode by remember(initialGlobalPtMode) { mutableStateOf(initialGlobalPtMode.ifBlank { "direct" }) }
     var bridgeLineInput by remember { mutableStateOf("") }
+    var nymGatewayInput by remember { mutableStateOf("") }
+    var veilidBootstrapInput by remember { mutableStateOf("") }
+    var i2pGarlicRelayInput by remember { mutableStateOf("") }
+    var socks5UdpProxyInput by remember { mutableStateOf("") }
+    var delayedMinMsInput by remember { mutableStateOf("0") }
+    var delayedMaxMsInput by remember { mutableStateOf("0") }
+    var planeReports by remember { mutableStateOf<List<UiGlobalPlaneReport>>(emptyList()) }
     var globalNetStatusText by remember { mutableStateOf<String?>(null) }
-    // Dual-Device Air-Gap Pairwise MAC Key & Remote Kill-Pill Guardian Manager
+    // Dual-Device Air-Gap Pairwise MAC Key & Carrier Paste Relay + Remote Kill-Pill Guardian Manager
     var airGapMacKeyHex by remember { mutableStateOf("") }
+    var airGapRelayUrisInput by remember { mutableStateOf("") }
     var killPillStatusText by remember { mutableStateOf<String?>(null) }
     var killPillFullDigest by remember { mutableStateOf<String?>(null) }
     var killPillFullVkB64 by remember { mutableStateOf<String?>(null) }
     var killPillGuardianInput by remember { mutableStateOf("") }
     var killPillThresholdInput by remember { mutableStateOf("2") }
+    var killPillSignTargetHex by remember { mutableStateOf("") }
+    var killPillSignGuardianIdx by remember { mutableStateOf("0") }
+    var killPillExistingB64 by remember { mutableStateOf("") }
+    var killPillExecuteB64 by remember { mutableStateOf("") }
+
+    val saveKillPillLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        VaultSessionManager.markSystemPickerFinished()
+        val payload = killPillExecuteB64.trim().ifBlank { killPillExistingB64.trim() }
+        if (uri != null && payload.isNotBlank()) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(payload.toByteArray(Charsets.UTF_8))
+                        }
+                        true
+                    }.getOrDefault(false)
+                }
+                killPillStatusText = if (ok) {
+                    trEnNow("✓ İmzalı SLH-DSA Ölüm Kapsülü (.killpill) kaydedildi (${payload.length} kar.).", "✓ Signed SLH-DSA Kill-Pill (.killpill) saved (${payload.length} chars).")
+                } else {
+                    trEnNow("Ölüm Kapsülü dosyası kaydedilemedi.", "Could not save Kill-Pill file.")
+                }
+            }
+        }
+    }
+    val loadCoSignKillPillLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        VaultSessionManager.markSystemPickerFinished()
+        if (uri != null) {
+            scope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { inp ->
+                            val raw = inp.readBytes()
+                            if (raw.size <= 512 * 1024) String(raw, Charsets.UTF_8).trim() else null
+                        }
+                    }.getOrNull()
+                }
+                if (!text.isNullOrBlank()) {
+                    killPillExistingB64 = text
+                    killPillStatusText = trEnNow("✓ Ortak imza için Ölüm Kapsülü yüklendi (${text.length} kar.).", "✓ Kill-Pill loaded for co-signing (${text.length} chars).")
+                } else {
+                    killPillStatusText = trEnNow("Ölüm Kapsülü dosyası okunamadı.", "Could not read Kill-Pill file.")
+                }
+            }
+        }
+    }
+    val loadExecKillPillLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        VaultSessionManager.markSystemPickerFinished()
+        if (uri != null) {
+            scope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { inp ->
+                            val raw = inp.readBytes()
+                            if (raw.size <= 512 * 1024) String(raw, Charsets.UTF_8).trim() else null
+                        }
+                    }.getOrNull()
+                }
+                if (!text.isNullOrBlank()) {
+                    killPillExecuteB64 = text
+                    killPillStatusText = trEnNow("✓ Uygulanacak Ölüm Kapsülü yüklendi (${text.length} kar.).", "✓ Kill-Pill loaded for verification (${text.length} chars).")
+                } else {
+                    killPillStatusText = trEnNow("Ölüm Kapsülü dosyası okunamadı.", "Could not read Kill-Pill file.")
+                }
+            }
+        }
+    }
+    // Off-Grid Blackout DTN Mesh & RNode LoRa KISS TNC
+    var dtnRunning by remember { mutableStateOf(OfflineDtnMeshManager.isRunning()) }
+    var dtnPeersCsv by remember { mutableStateOf("") }
+    var dtnPayloadText by remember { mutableStateOf("") }
+    var dtnStatusText by remember { mutableStateOf<String?>(null) }
+    var loraHostPort by remember { mutableStateOf("127.0.0.1:8001") }
+    var loraChannelKeyHex by remember { mutableStateOf("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff") }
+    var loraTestText by remember { mutableStateOf("PIRISTU-LORA-SOS") }
+    var loraStatusText by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        planeReports = withContext(ShadowDispatchers.CryptoIo) {
+            ShadowCoreBridge.fetchGlobalPlaneReports()
+        }
+    }
 
     // Smooth camera-friendly Air-Gap QR fountain cadence (default 900ms, pauseable + manual step!)
     LaunchedEffect(fountainFrames, fountainPaused, fountainDelayMs) {
@@ -220,10 +327,15 @@ fun OmegaDefenseScreen(
                         "tor_only" to trEnNow("Tor 3-Hop (0 IP Sızıntısı)", "Tor 3-Hop (Zero IP Leak)"),
                         "balanced" to trEnNow("Tor + BEP-44 DHT", "Tor + BEP-44 DHT"),
                         "max_paranoia" to trEnNow("Çoklu-Ağ (Max)", "Multi-Plane (Max)"),
+                        "custom" to trEnNow("5-Hop Küme", "5-Hop Cluster"),
+                        "hybrid" to trEnNow("Hibrit 5-Düzlem", "Hybrid 5-Plane"),
                     ).forEach { (id, lbl) ->
                         FilterChip(
                             selected = globalNetProfile == id,
-                            onClick = { globalNetProfile = id },
+                            onClick = {
+                                globalNetProfile = id
+                                ShadowDebugTrace.ui("OmegaDefenseScreen", "select_global_profile", "profile=$id")
+                            },
                             label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                         )
                     }
@@ -232,10 +344,13 @@ fun OmegaDefenseScreen(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    listOf("direct" to trEnNow("Direkt", "Direct"), "snowflake" to "Snowflake", "webtunnel" to "WebTunnel", "obfs4" to "obfs4", "reality" to "REALITY").forEach { (id, lbl) ->
+                    listOf("direct" to trEnNow("Direkt", "Direct"), "snowflake" to "Snowflake", "webtunnel" to "WebTunnel", "conjure" to "Conjure", "obfs4" to "obfs4", "reality" to "REALITY").forEach { (id, lbl) ->
                         FilterChip(
                             selected = globalPtMode == id,
-                            onClick = { globalPtMode = id },
+                            onClick = {
+                                globalPtMode = id
+                                ShadowDebugTrace.ui("OmegaDefenseScreen", "select_pt_mode", "pt=$id")
+                            },
                             label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                         )
                     }
@@ -243,24 +358,79 @@ fun OmegaDefenseScreen(
                 OutlinedTextField(
                     value = bridgeLineInput,
                     onValueChange = { bridgeLineInput = it },
-                    label = { Text(trEnNow("Köprü Satırı (obfs4/webtunnel/snowflake/reality)", "Bridge Line (obfs4/webtunnel/snowflake/reality)")) },
+                    label = { Text(trEnNow("Köprü Satırı (obfs4/webtunnel/snowflake/conjure/reality)", "Bridge Line (obfs4/webtunnel/snowflake/conjure/reality)")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = veilidBootstrapInput,
+                    onValueChange = { veilidBootstrapInput = it },
+                    label = { Text(trEnNow("Veilid WSS/WS Uç (opsiyonel)", "Veilid WSS/WS Endpoint (optional)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = i2pGarlicRelayInput,
+                    onValueChange = { i2pGarlicRelayInput = it },
+                    label = { Text(trEnNow("I2P Garlic Röle (ws/wss, opsiyonel)", "I2P Garlic Relay (ws/wss, optional)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = nymGatewayInput,
+                    onValueChange = { nymGatewayInput = it },
+                    label = { Text(trEnNow("Nym Ağ Geçidi URI (ws/wss, opsiyonel)", "Nym Gateway URI (ws/wss, optional)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = socks5UdpProxyInput,
+                        onValueChange = { socks5UdpProxyInput = it },
+                        label = { Text("SOCKS5 UDP Proxy") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.4f),
+                    )
+                    OutlinedTextField(
+                        value = delayedMinMsInput,
+                        onValueChange = { delayedMinMsInput = it.filter(Char::isDigit).take(6) },
+                        label = { Text("Delay Min") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.8f),
+                    )
+                    OutlinedTextField(
+                        value = delayedMaxMsInput,
+                        onValueChange = { delayedMaxMsInput = it.filter(Char::isDigit).take(6) },
+                        label = { Text("Delay Max") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.8f),
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
+                            ShadowDebugTrace.ui("OmegaDefenseScreen", "start_global_fabric", "profile=$globalNetProfile pt=$globalPtMode")
                             scope.launch {
                                 val bridges = bridgeLineInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                                // Unified persistent Tor/network cache directory matching ShadowAppRoot!
-                                val netCacheDir = File(context.filesDir, "public_net_cache").absolutePath
+                                val veilids = veilidBootstrapInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                                val i2ps = i2pGarlicRelayInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                                val netCacheDir = File(context.filesDir, "shadow_forensic_vault/public_net_cache").absolutePath
                                 val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                    ShadowCoreBridge.enableGlobalZeroServerNet(
+                                    ShadowCoreBridge.enableGlobalZeroServerNetExtended(
                                         profile = globalNetProfile,
                                         pluggableTransport = globalPtMode,
                                         bridgeLines = bridges,
+                                        nymGatewayUri = nymGatewayInput.trim().ifBlank { null },
+                                        veilidBootstraps = veilids,
+                                        i2pGarlicRelays = i2ps,
+                                        socks5UdpProxy = socks5UdpProxyInput.trim().ifBlank { null },
+                                        delayedReleaseMinMs = delayedMinMsInput.toLongOrNull() ?: 0L,
+                                        delayedReleaseMaxMs = delayedMaxMsInput.toLongOrNull() ?: 0L,
                                         cacheDir = netCacheDir,
                                     )
+                                }
+                                planeReports = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.fetchGlobalPlaneReports()
                                 }
                                 globalNetStatusText = if (resp.optString("status") == "ok") {
                                     onRefreshStatus()
@@ -280,6 +450,9 @@ fun OmegaDefenseScreen(
                                     if (bridgeLineInput.isNotBlank()) ShadowCoreBridge.importBridgeLine(bridgeLineInput)
                                     else ShadowCoreBridge.runLiveCanaryProbe(seq)
                                 }
+                                planeReports = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.fetchGlobalPlaneReports()
+                                }
                                 globalNetStatusText = if (r.optString("status") == "ok") {
                                     onRefreshStatus()
                                     if (bridgeLineInput.isNotBlank()) trEnNow("✓ Köprü doğrulandı ve eklendi!", "✓ Bridge validated and added!")
@@ -291,6 +464,29 @@ fun OmegaDefenseScreen(
                         },
                         modifier = Modifier.weight(1f),
                     ) { Text(if (bridgeLineInput.isNotBlank()) trEnNow("Köprü Ekle", "Add Bridge") else trEnNow("Canlı Kanarya Tara", "Scan Live Canary")) }
+                }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            planeReports = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.fetchGlobalPlaneReports()
+                            }
+                            onRefreshStatus()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(trEnNow("5-Düzlem Canlı Telemetriyi Yenile", "Refresh 5-Plane Live Telemetry")) }
+                if (planeReports.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        planeReports.forEach { p ->
+                            Text(
+                                text = "• ${p.displayName}: ${p.stateLabel} · TX=${p.sharesSent} RX=${p.sharesReceived} Purge=${p.circuitPurges}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (p.isReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
                 globalNetStatusText?.let {
                     Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
@@ -336,6 +532,9 @@ fun OmegaDefenseScreen(
                                 fountainFrames = frames
                                 animIndex = 0
                                 fountainPaused = false
+                                if (frames.isNotEmpty()) {
+                                    airGapRelayUrisInput = frames.joinToString("\n")
+                                }
                                 liveActionResult = if (frames.isEmpty()) {
                                     trEnNow("Air-Gap giden kutusu boş — önce çevrimdışı modda mesaj gönderin.", "Air-Gap outbox is empty — queue an offline message first.")
                                 } else {
@@ -390,6 +589,75 @@ fun OmegaDefenseScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(trEnNow("MAC Anahtarını İçe Aktar (Carrier)", "Import MAC Key (Carrier)")) }
+                }
+                OutlinedTextField(
+                    value = airGapRelayUrisInput,
+                    onValueChange = { airGapRelayUrisInput = it },
+                    label = { Text(trEnNow("Air-Gap QR Damlacıkları (satır başına 1 URI)", "Air-Gap QR Droplets (1 URI per line)")) },
+                    minLines = 1,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val uris = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.exportAirGapQrFountain(48)
+                                }
+                                fountainFrames = uris
+                                animIndex = 0
+                                if (uris.isNotEmpty()) {
+                                    airGapRelayUrisInput = uris.joinToString("\n")
+                                    liveActionResult = trEnNow("✓ ${uris.size} tekil Fountain-QR damlacığı üretildi.", "✓ Generated ${uris.size} single Fountain-QR droplets.")
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Tekil QR", "Single QR"), maxLines = 1) }
+                    OutlinedButton(
+                        enabled = airGapRelayUrisInput.isNotBlank(),
+                        onClick = {
+                            scope.launch {
+                                val inUris = airGapRelayUrisInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                                val replyUris = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.relayAirGapBundleAsCarrier(inUris)
+                                }
+                                if (replyUris.isNotEmpty()) {
+                                    fountainFrames = replyUris
+                                    animIndex = 0
+                                    airGapRelayUrisInput = replyUris.joinToString("\n")
+                                    liveActionResult = trEnNow("✓ Online Carrier paketi ağa iletti ve ${replyUris.size} yanıt QR karesi üretti!", "✓ Online Carrier relayed bundle & produced ${replyUris.size} reply QR frames!")
+                                } else {
+                                    liveActionResult = trEnNow("Carrier aktarım hatası (rolü Online Röle yapın ve MAC eşleştirin).", "Carrier relay failed (set Online Relay role & match MAC key).")
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Carrier Röle", "Carrier Relay"), maxLines = 1) }
+                    OutlinedButton(
+                        enabled = airGapRelayUrisInput.isNotBlank(),
+                        onClick = {
+                            scope.launch {
+                                val inUris = airGapRelayUrisInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                                val r = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.ingestCarrierAirGapBundle(inUris)
+                                }
+                                if (r.optString("status") == "ok") {
+                                    val ev = r.optJSONObject("data")?.optInt("ingested_events", 0) ?: 0
+                                    onRefreshStatus()
+                                    liveActionResult = trEnNow("✓ Carrier yanıtı çevrimdışı kasaya işlendi ($ev olay)!", "✓ Carrier reply ingested into offline vault ($ev events)!")
+                                } else {
+                                    liveActionResult = r.optString("message", "Ingest error")
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Yanıtı Al", "Ingest Reply"), maxLines = 1) }
+                }
+
+                liveActionResult?.let {
+                    Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                 }
 
                 if (fountainFrames.isNotEmpty() && activeFountainUri != null) {
@@ -674,6 +942,332 @@ fun OmegaDefenseScreen(
                         enabled = killPillGuardianInput.isNotBlank(),
                         modifier = Modifier.weight(1.5f),
                     ) { Text(trEnNow("Vasileri Kaydet", "Save Guardians")) }
+                }
+                // Guardian Sign / Co-Sign Kill-Pill Order (`signRemoteKillPillOrder`)
+                OutlinedTextField(
+                    value = killPillSignTargetHex,
+                    onValueChange = { killPillSignTargetHex = it },
+                    label = { Text(trEnNow("İmzalanacak Hedef Özet (64-hex)", "Target Digest to Sign (64-hex)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = killPillSignGuardianIdx,
+                        onValueChange = { killPillSignGuardianIdx = it.filter(Char::isDigit).take(2) },
+                        label = { Text(trEnNow("Vasi #", "Idx")) },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.5f),
+                    )
+                    if (killPillExistingB64.length > 512) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.weight(1.5f),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    trEnNow("✓ Kapsül hazır (${killPillExistingB64.length} kar.)", "✓ Pill loaded (${killPillExistingB64.length} chars)"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedButton(
+                                    onClick = { killPillExistingB64 = "" },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) { Text(trEnNow("Sil", "Clear"), style = MaterialTheme.typography.labelSmall) }
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = killPillExistingB64,
+                            onValueChange = { killPillExistingB64 = it },
+                            label = { Text(trEnNow("Mevcut Kapsül Base64 (ortak imza)", "Existing Pill Base64 (co-sign)")) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.5f),
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            VaultSessionManager.markSystemPickerLaunched()
+                            loadCoSignKillPillLauncher.launch(arrayOf("*/*"))
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Dosyadan Yükle (Ortak)", "Load Co-Sign File"), maxLines = 1) }
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val txt = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                            if (txt.isNotBlank()) {
+                                killPillExistingB64 = txt
+                                killPillStatusText = trEnNow("✓ Panodan ortak imza kapsülü alındı (${txt.length} kar.).", "✓ Pasted co-sign pill (${txt.length} chars).")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Panodan Yapıştır", "Paste Co-Sign"), maxLines = 1) }
+                }
+                OutlinedButton(
+                    enabled = killPillSignTargetHex.trim().length == 64,
+                    onClick = {
+                        ShadowDebugTrace.ui("OmegaDefenseScreen", "sign_kill_pill_order")
+                        scope.launch {
+                            val idx = killPillSignGuardianIdx.toIntOrNull() ?: 0
+                            val r = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.signRemoteKillPillOrder(
+                                    targetDigestHex = killPillSignTargetHex.trim(),
+                                    guardianIndex = idx,
+                                    existingPillB64 = killPillExistingB64.trim().ifBlank { null },
+                                )
+                            }
+                            if (r.optString("status") == "ok") {
+                                val d = r.optJSONObject("data")
+                                val pillB64 = d?.optString("kill_pill_b64").orEmpty()
+                                val sigCnt = d?.optInt("signature_count", 1) ?: 1
+                                killPillExistingB64 = pillB64
+                                killPillExecuteB64 = pillB64
+                                ClipboardGuard.copySensitive(context, "killpill_signed_order", pillB64)
+                                killPillStatusText = trEnNow(
+                                    "✓ SLH-DSA Ölüm Kapsülü imzalandı ($sigCnt imza) ve panoya kopyalandı!",
+                                    "✓ SLH-DSA Kill-Pill signed ($sigCnt signatures) & copied to clipboard!"
+                                )
+                            } else {
+                                killPillStatusText = r.optString("message", "Sign error")
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(trEnNow("Vasi Olarak Ölüm Kapsülü İmzala / Ortak İmzala", "Sign / Co-Sign Kill-Pill as Guardian")) }
+                if (killPillExecuteB64.isNotBlank() || killPillExistingB64.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            VaultSessionManager.markSystemPickerLaunched()
+                            saveKillPillLauncher.launch("piristu-order.killpill")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(trEnNow("İmzalı Kapsülü Dosyaya Kaydet (.killpill)", "Save Signed Pill (.killpill)")) }
+                }
+
+                // Execute Received Kill-Pill Order (`processRemoteKillPill`)
+                if (killPillExecuteB64.length > 512) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                trEnNow("✓ Alınan Ölüm Kapsülü hazır (${killPillExecuteB64.length} kar.)", "✓ Received Kill-Pill ready (${killPillExecuteB64.length} chars)"),
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = { killPillExecuteB64 = "" },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) { Text(trEnNow("Sil", "Clear"), style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = killPillExecuteB64,
+                        onValueChange = { killPillExecuteB64 = it },
+                        label = { Text(trEnNow("Alınan İmzalı Ölüm Kapsülü (Base64)", "Received Signed Kill-Pill (Base64)")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            VaultSessionManager.markSystemPickerLaunched()
+                            loadExecKillPillLauncher.launch(arrayOf("*/*"))
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Kapsül Dosyası Yükle", "Load Pill File"), maxLines = 1) }
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val txt = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                            if (txt.isNotBlank()) {
+                                killPillExecuteB64 = txt
+                                killPillStatusText = trEnNow("✓ Panodan Ölüm Kapsülü alındı (${txt.length} kar.).", "✓ Pasted Kill-Pill (${txt.length} chars).")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Panodan Yapıştır", "Paste Pill"), maxLines = 1) }
+                }
+                OutlinedButton(
+                    enabled = killPillExecuteB64.isNotBlank(),
+                    onClick = {
+                        ShadowDebugTrace.ui("OmegaDefenseScreen", "process_kill_pill")
+                        scope.launch {
+                            val r = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.processRemoteKillPill(killPillExecuteB64.trim())
+                            }
+                            if (r.optString("status") == "ok" && r.optJSONObject("data")?.optBoolean("wiped", false) == true) {
+                                killPillStatusText = trEnNow("☠️ k-of-n SLH-DSA Ölüm Kapsülü doğrulandı — kasa imha edildi!", "☠️ k-of-n SLH-DSA Kill-Pill verified — vault shredded!")
+                                onRemoteKillPillExecuted()
+                            } else {
+                                killPillStatusText = trEnNow("Kapsül reddedildi: ${r.optString("message")}", "Kill-Pill rejected: ${r.optString("message")}")
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(trEnNow("Ölüm Kapsülünü Doğrula & Uygula", "Verify & Execute Kill-Pill")) }
+            }
+        }
+
+        // 6. Off-Grid Blackout DTN Mesh & RNode LoRa KISS TNC Radio Transport
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(trEnNow("6. İnternetsiz Karartma DTN Mesh & RNode LoRa KISS Radyo", "6. Off-Grid Blackout DTN Mesh & RNode LoRa KISS Radio"), fontWeight = FontWeight.Bold)
+                Text(
+                    trEnNow(
+                        "DTN Durumu: ${if (dtnRunning) "AKTİF" else "KAPALI"} · Gönderilen=${OfflineDtnMeshManager.txCount()} · Alınan=${OfflineDtnMeshManager.rxCount()}",
+                        "DTN State: ${if (dtnRunning) "ACTIVE" else "OFF"} · TX=${OfflineDtnMeshManager.txCount()} · RX=${OfflineDtnMeshManager.rxCount()}"
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+                OutlinedTextField(
+                    value = dtnPeersCsv,
+                    onValueChange = { dtnPeersCsv = it },
+                    label = { Text(trEnNow("Yerel Mesh Eşleri (host:port, virgülle, opsiyonel)", "Local Mesh Peers (host:port CSV, optional)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = dtnPayloadText,
+                    onValueChange = { dtnPayloadText = it },
+                    label = { Text(trEnNow("DTN Test Yükü (boşsa çevrimdışı kuyruk yayınlanır)", "DTN Test Payload (empty = broadcast offline outbox)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            if (dtnRunning) {
+                                OfflineDtnMeshManager.stop()
+                                dtnRunning = false
+                                dtnStatusText = trEnNow("DTN Mesh dinleyicisi durduruldu.", "DTN Mesh listener stopped.")
+                            } else {
+                                OfflineDtnMeshManager.configurePeerTargets(dtnPeersCsv)
+                                OfflineDtnMeshManager.start(scope)
+                                dtnRunning = OfflineDtnMeshManager.isRunning()
+                                dtnStatusText = trEnNow("✓ DTN Mesh LAN Multicast + Peer dinleyicisi aktif!", "✓ DTN Mesh LAN Multicast + Peer listener active!")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (dtnRunning) trEnNow("DTN Durdur", "Stop DTN") else trEnNow("DTN Başlat", "Start DTN")) }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                OfflineDtnMeshManager.configurePeerTargets(dtnPeersCsv)
+                                val payloadB64 = if (dtnPayloadText.isNotBlank()) {
+                                    android.util.Base64.encodeToString(dtnPayloadText.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                                } else ""
+                                val exp = withContext(ShadowDispatchers.CryptoIo) {
+                                    ShadowCoreBridge.exportDtnMeshBundle(payloadB64)
+                                }
+                                val b64 = exp.optJSONObject("data")?.optString("bundle_b64").orEmpty()
+                                if (exp.optString("status") == "ok" && b64.isNotBlank()) {
+                                    val raw = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP)
+                                    val ok = withContext(Dispatchers.IO) {
+                                        OfflineDtnMeshManager.broadcastBundleBytes(raw)
+                                    }
+                                    dtnStatusText = if (ok) {
+                                        trEnNow("✓ ${raw.size} B şifreli DTN paketi yerel mesh'e yayınlandı!", "✓ Broadcast ${raw.size} B encrypted DTN bundle to local mesh!")
+                                    } else {
+                                        trEnNow("DTN UDP yayını başarısız.", "DTN UDP broadcast failed.")
+                                    }
+                                } else {
+                                    dtnStatusText = exp.optString("message", "DTN export failed")
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("DTN Yayınla", "Broadcast DTN")) }
+                }
+                dtnStatusText?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+
+                // RNode LoRa RS-FEC KISS TNC Driver
+                OutlinedTextField(
+                    value = loraHostPort,
+                    onValueChange = { loraHostPort = it },
+                    label = { Text(trEnNow("RNode TCP-KISS Adresi (host:port)", "RNode TCP-KISS Endpoint (host:port)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = loraChannelKeyHex,
+                    onValueChange = { loraChannelKeyHex = it },
+                    label = { Text(trEnNow("LoRa Mesh Kanal Anahtarı (64-hex)", "LoRa Mesh Channel Key (64-hex)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = loraTestText,
+                    onValueChange = { loraTestText = it },
+                    label = { Text(trEnNow("LoRa RS-FEC KISS Test Mesajı", "LoRa RS-FEC KISS Test Message")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val usbDevs = RNodeLoraTransport.listAttachedUsbRNodeDevices(context)
+                            loraStatusText = if (usbDevs.isEmpty()) {
+                                trEnNow("USB-OTG RNode bulunamadı — TCP-KISS TNC ($loraHostPort) kullanılabilir.", "No USB-OTG RNode found — TCP-KISS TNC ($loraHostPort) ready.")
+                            } else {
+                                trEnNow("Bulunan USB RNode: ${usbDevs.joinToString(", ")}", "Detected USB RNode: ${usbDevs.joinToString(", ")}")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("USB RNode Tara", "Scan USB RNode")) }
+                    Button(
+                        enabled = loraChannelKeyHex.trim().length == 64 && loraTestText.isNotBlank(),
+                        onClick = {
+                            scope.launch {
+                                val parts = loraHostPort.trim().split(":")
+                                val host = parts.getOrNull(0).orEmpty().ifBlank { "127.0.0.1" }
+                                val port = parts.getOrNull(1)?.toIntOrNull() ?: 8001
+                                val res = withContext(Dispatchers.IO) {
+                                    RNodeLoraTransport.roundtripTcpKissFrames(
+                                        host = host,
+                                        port = port,
+                                        payloadBytes = loraTestText.toByteArray(Charsets.UTF_8),
+                                        meshChannelKeyHex = loraChannelKeyHex.trim(),
+                                    )
+                                }
+                                loraStatusText = res.fold(
+                                    onSuccess = { recovered ->
+                                        val txt = String(recovered, Charsets.UTF_8)
+                                        trEnNow("✓ LoRa RS-FEC + KISS doğrulandı: \"$txt\" (${recovered.size} B)", "✓ LoRa RS-FEC + KISS verified: \"$txt\" (${recovered.size} B)")
+                                    },
+                                    onFailure = { err ->
+                                        trEnNow("LoRa KISS TNC hatası: ${err.message}", "LoRa KISS TNC error: ${err.message}")
+                                    }
+                                )
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("LoRa KISS Test", "LoRa KISS Test")) }
+                }
+                loraStatusText?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
             }
         }

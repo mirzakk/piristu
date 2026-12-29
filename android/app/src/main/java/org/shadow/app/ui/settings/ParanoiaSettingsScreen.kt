@@ -52,6 +52,7 @@ import org.shadow.app.bridge.UiNetworkHud
 import org.shadow.app.security.AppCamouflageManager
 import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.DeviceSecurityShield
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.LocalShadowLang
@@ -107,6 +108,10 @@ fun ParanoiaSettingsScreen(
     var backupStatus by remember { mutableStateOf<String?>(null) }
     var backupIsError by remember { mutableStateOf(false) }
     var showConfirmPanicDialog by remember { mutableStateOf(false) }
+    var consensusAuthVks by remember { mutableStateOf("") }
+    var consensusQuorum by remember { mutableStateOf("1") }
+    var consensusMixIdx by remember { mutableStateOf("0") }
+    var consensusStatus by remember { mutableStateOf<String?>(null) }
 
     val shdwExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -241,7 +246,7 @@ fun ParanoiaSettingsScreen(
                     }
                     val delObj = json.optJSONObject("delegate")
                     if (bLines.isNotBlank()) boxLines = bLines
-                    if (mLines.isNotBlank()) mixnodeLines = mLines
+                    if (json.has("mixnode_lines") || mLines.isNotBlank()) mixnodeLines = mLines
                     if (delObj != null) {
                         delegateAddr = delObj.optString("addr", delegateAddr)
                         delegatePubB64 = delObj.optString("pub", delegatePubB64)
@@ -480,6 +485,67 @@ fun ParanoiaSettingsScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+        }
+
+        // Live Consensus Directory Fetch & m-of-n Threshold Verification (`MIS-02`)
+        Card(colors = CardDefaults.cardColors(containerColor = ShadowColors.SurfaceCard)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    trEn("Canlı Konsensüs Dizini Çek & Doğrula (m-of-n PQ)", "Fetch & Verify Live Consensus Directory (m-of-n PQ)"),
+                    color = ShadowColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                )
+                OutlinedTextField(
+                    value = consensusAuthVks,
+                    onValueChange = { consensusAuthVks = it },
+                    label = { Text(trEn("Otorite DualVerifyingKey Base64 (satır başına 1)", "Authority DualVerifyingKey Base64 (1 per line)")) },
+                    minLines = 1,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = consensusQuorum,
+                        onValueChange = { consensusQuorum = it.filter(Char::isDigit).take(2) },
+                        label = { Text("Quorum m") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = consensusMixIdx,
+                        onValueChange = { consensusMixIdx = it.filter(Char::isDigit).take(2) },
+                        label = { Text("Mixnode #") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                OutlinedButton(
+                    enabled = consensusAuthVks.isNotBlank(),
+                    onClick = {
+                        ShadowDebugTrace.ui("ParanoiaSettingsScreen", "fetch_consensus_directory")
+                        scope.launch {
+                            val auths = consensusAuthVks.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                            val q = consensusQuorum.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                            val idx = consensusMixIdx.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                            val r = withContext(ShadowDispatchers.CryptoIo) {
+                                ShadowCoreBridge.fetchAndVerifyConsensusDirectory(auths, q, idx)
+                            }
+                            consensusStatus = if (r.optString("status") == "ok") {
+                                onNetworkConfigChanged()
+                                val ep = r.optJSONObject("data")?.optLong("verified_epoch", 0L) ?: 0L
+                                trEnLang(lang, "✓ Konsensüs Dizini doğrulandı (Epoch #$ep) ve mixnode'lar yenilendi!", "✓ Consensus Directory verified (Epoch #$ep) and mixnodes hot-reloaded!")
+                            } else {
+                                r.optString("message", "Directory verify failed")
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(trEn("Dizini Çek & Doğrula", "Fetch & Verify Directory"), fontSize = 12.sp) }
+                consensusStatus?.let {
+                    Text(it, color = ShadowColors.QuantumCyan, fontSize = 11.sp)
+                }
             }
         }
 

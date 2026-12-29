@@ -4,9 +4,13 @@
 
 use shadow_mixnode::{
     DirectoryServingState, MixNodeEngine, MixPeerEndpoint, spawn_mixnode_listener,
+    spawn_mixnode_quic_masque_listener, spawn_mixnode_tls_webtunnel_listener,
 };
 use shadow_transport::adapters::{PqNoiseEndpointIdentity, PqNoisePublicIdentity};
-use shadow_transport::obfuscation::{build_obfuscator_for_mode, parse_dpi_mode_strict};
+use shadow_transport::obfuscation::{
+    RealTlsWebTunnel, build_obfuscator_for_mode, parse_dpi_mode_strict,
+};
+use shadow_types::SecretBytes;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -217,6 +221,81 @@ async fn main() {
     if std::env::var("SHADOW_MIXNODE_LISTEN").as_deref() == Ok("1") {
         let bind_addr =
             std::env::var("SHADOW_MIXNODE_BIND").unwrap_or_else(|_| "127.0.0.1:9501".into());
+        let mut extra_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+        // Optional Plane 3 Veilid VLD0 WebSocket DHT relay server
+        if let Ok(v_bind) = std::env::var("SHADOW_MIXNODE_VEILID_WS_BIND")
+            && !v_bind.trim().is_empty()
+        {
+            match shadow_public_net::veilid_plane::spawn_veilid_ws_dht_server(v_bind.trim()).await {
+                Ok((v_addr, vh)) => {
+                    println!("shadow-mixnode [{node_id}] Veilid VLD0 WS DHT listening on {v_addr}");
+                    extra_handles.push(vh);
+                }
+                Err(e) => eprintln!("shadow-mixnode warn Veilid WS bind failed: {e}"),
+            }
+        }
+
+        // Optional Plane 5 Nym Sphinx WebSocket Gateway server
+        if let Ok(n_bind) = std::env::var("SHADOW_MIXNODE_NYM_WS_BIND")
+            && !n_bind.trim().is_empty()
+        {
+            match shadow_public_net::nym_plane::spawn_nym_ws_gateway_server(n_bind.trim()).await {
+                Ok((n_addr, nh)) => {
+                    println!("shadow-mixnode [{node_id}] Nym WS Gateway listening on {n_addr}");
+                    extra_handles.push(nh);
+                }
+                Err(e) => eprintln!("shadow-mixnode warn Nym WS bind failed: {e}"),
+            }
+        }
+
+        // Optional native TLS 1.3 WebTunnel listener (with active-probe HTML 200 deflection)
+        if let Ok(wt_bind) = std::env::var("SHADOW_MIXNODE_TLS_WEBTUNNEL_BIND")
+            && !wt_bind.trim().is_empty()
+            && let Ok((srv_tls, _)) =
+                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"http/1.1".to_vec()])
+        {
+            let secret = SecretBytes::from_array(pub_id.derive_dpi_key("SHADOW-PQ-WT-V1"));
+            let wt = Arc::new(RealTlsWebTunnel::new(
+                "localhost".into(),
+                "/ws/v1/stream".into(),
+                secret,
+            ));
+            match spawn_mixnode_tls_webtunnel_listener(
+                wt_bind.trim(),
+                Arc::clone(&engine),
+                wt,
+                srv_tls,
+            )
+            .await
+            {
+                Ok((wt_addr, wh)) => {
+                    println!(
+                        "shadow-mixnode [{node_id}] native TLS 1.3 WebTunnel listening on {wt_addr}"
+                    );
+                    extra_handles.push(wh);
+                }
+                Err(e) => eprintln!("shadow-mixnode warn TLS WebTunnel bind failed: {e}"),
+            }
+        }
+
+        // Optional native RFC 9000 UDP QUIC/HTTP3 MASQUE listener
+        if let Ok(q_bind) = std::env::var("SHADOW_MIXNODE_QUIC_MASQUE_BIND")
+            && let Ok(q_sock) = q_bind.trim().parse::<std::net::SocketAddr>()
+            && let Ok((srv_tls, _)) =
+                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"h3".to_vec()])
+        {
+            match spawn_mixnode_quic_masque_listener(q_sock, Arc::clone(&engine), srv_tls).await {
+                Ok((q_addr, qh)) => {
+                    println!(
+                        "shadow-mixnode [{node_id}] native UDP QUIC/H3 MASQUE listening on {q_addr}"
+                    );
+                    extra_handles.push(qh);
+                }
+                Err(e) => eprintln!("shadow-mixnode warn QUIC MASQUE bind failed: {e}"),
+            }
+        }
+
         match spawn_mixnode_listener(&bind_addr, Arc::clone(&engine), dpi_obfs).await {
             Ok((addr, handle)) => {
                 println!(
@@ -224,6 +303,9 @@ async fn main() {
                 );
                 wait_shutdown_signal().await;
                 handle.abort();
+                for eh in extra_handles {
+                    eh.abort();
+                }
                 let _ = engine.flush_replay_cache().await;
             }
             Err(e) => {

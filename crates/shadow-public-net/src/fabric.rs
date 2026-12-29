@@ -98,6 +98,8 @@ pub struct GlobalZeroServerFabric {
     bep44_plane: Arc<Bep44MainlinePlane>,
     nym_plane: Arc<NymOrClusterPlane>,
     router: Mutex<FivePlaneSplitRouter>,
+    peer_mix_chain: Mutex<Option<crate::shadow_mix_chain::ShadowMixChain>>,
+    delayed_release: Mutex<crate::shadow_mix_chain::DelayedReleaseQueue>,
     fanout_mirror: Mutex<HashMap<BlindedEpochId, VecDeque<WireEnvelope>>>,
     seen_envelopes: Mutex<SeenEnvelopeCache>,
     route_descriptors: Vec<MixNodeDescriptor>,
@@ -120,18 +122,14 @@ impl core::fmt::Debug for GlobalZeroServerFabric {
 impl GlobalZeroServerFabric {
     /// Construct a new `GlobalZeroServerFabric` wired strictly to the planes enabled by `config.profile`!
     pub fn new(config: PublicNetConfig) -> Result<Arc<Self>, ShadowError> {
-        if !config.local_simulation_only && config.profile == GlobalNetProfile::CustomShadowCluster
-        {
-            return Err(ShadowError::Transport(
-                "CustomShadowCluster requires configure_live_network_full with explicit shadow-mixnode/shadow-box endpoints (Plane 5 Nym gateway adapter planned for v1.2.x)".into(),
-            ));
-        }
         let mut enabled = EnabledPlanes::for_profile(config.profile);
         // PRIVACY GUARD (CRITICAL-3): In live WAN mode, `MaxParanoiaMultiPlane` MUST NOT expose
-        // the device's raw public IP via UDP BitTorrent Mainline DHT! Users who explicitly want
-        // Tor + BEP-44 DHT can select `BalancedDualPlane` or `HybridGlobalPlusCluster`.
+        // the device's raw public IP via UDP BitTorrent Mainline DHT unless a SOCKS5 UDP proxy is
+        // configured! Users who explicitly want Tor + BEP-44 DHT can select `BalancedDualPlane`
+        // or `HybridGlobalPlusCluster`.
         if !config.local_simulation_only
             && config.profile == GlobalNetProfile::MaxParanoiaMultiPlane
+            && config.socks5_udp_proxy.is_none()
         {
             enabled.bep44 = false;
         }
@@ -146,7 +144,7 @@ impl GlobalZeroServerFabric {
             None
         } else {
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(3)
                 .thread_name("shadow-pubnet")
                 .enable_all()
                 .build()
@@ -163,28 +161,36 @@ impl GlobalZeroServerFabric {
             config.cache_dir.clone(),
             None,
         ));
-        if let Some(ref rt) = runtime {
-            tor_plane.set_runtime_handle(rt.handle().clone());
-        }
-        let i2p_plane = Arc::new(I2pHiddenPlane::new(config.local_simulation_only, None)?);
+        let i2p_plane = Arc::new(I2pHiddenPlane::new_with_relays(
+            config.local_simulation_only,
+            config.i2p_garlic_relays.clone(),
+            None,
+        )?);
         let veilid_plane = Arc::new(VeilidDhtWssPlane::new(
             config.veilid_wss_bootstraps.clone(),
             config.local_simulation_only,
             None,
         ));
-        let bep44_plane = Arc::new(Bep44MainlinePlane::new(
+        let bep44_plane = Arc::new(Bep44MainlinePlane::new_with_cache(
             config.bep44_bootstrap_nodes.clone(),
+            config.cache_dir.clone(),
+            config.socks5_udp_proxy.clone(),
             config.local_simulation_only,
             None,
         ));
-        if let Some(ref rt) = runtime {
-            bep44_plane.set_runtime_handle(rt.handle().clone());
-        }
         let nym_plane = Arc::new(NymOrClusterPlane::new(
             config.nym_gateway_uri.clone(),
             config.local_simulation_only,
             None,
         ));
+        if let Some(ref rt) = runtime {
+            let h = rt.handle().clone();
+            tor_plane.set_runtime_handle(h.clone());
+            i2p_plane.set_runtime_handle(h.clone());
+            veilid_plane.set_runtime_handle(h.clone());
+            bep44_plane.set_runtime_handle(h.clone());
+            nym_plane.set_runtime_handle(h);
+        }
 
         let mut router = FivePlaneSplitRouter::new()?;
         let mut route_descriptors = Vec::new();
@@ -257,6 +263,14 @@ impl GlobalZeroServerFabric {
             nym_plane.set_disabled();
         }
 
+        let peer_mix_chain = if config.peer_mix_relays.len() >= 2 {
+            Some(crate::shadow_mix_chain::ShadowMixChain::new(
+                config.peer_mix_relays.clone(),
+            ))
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             config,
             enabled,
@@ -270,6 +284,8 @@ impl GlobalZeroServerFabric {
             bep44_plane,
             nym_plane,
             router: Mutex::new(router),
+            peer_mix_chain: Mutex::new(peer_mix_chain),
+            delayed_release: Mutex::new(crate::shadow_mix_chain::DelayedReleaseQueue::default()),
             fanout_mirror: Mutex::new(HashMap::new()),
             seen_envelopes: Mutex::new((VecDeque::new(), HashSet::new())),
             route_descriptors,
@@ -277,6 +293,47 @@ impl GlobalZeroServerFabric {
             real_emitted: AtomicU64::new(0),
             cover_emitted: AtomicU64::new(0),
         }))
+    }
+
+    /// Attach a live 5-hop PQ-Sphinx `LiveNetworkMixnetFabric` (or cluster) to Plane 5!
+    pub fn attach_cluster_fabric(&self, cluster: Arc<dyn MixnetFabric>) {
+        self.nym_plane.attach_cluster_fabric(cluster);
+    }
+
+    /// Configure peer-assisted 2–3 hop `ShadowMixChain` relay descriptors at runtime.
+    pub fn configure_peer_mix_chain(
+        &self,
+        relays: Vec<crate::shadow_mix_chain::PeerRelayDescriptor>,
+    ) {
+        let mut g = self
+            .peer_mix_chain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = if relays.len() >= 2 {
+            Some(crate::shadow_mix_chain::ShadowMixChain::new(relays))
+        } else {
+            None
+        };
+    }
+
+    /// Flush any delayed-release envelopes whose randomized release timestamp has arrived!
+    pub fn drain_delayed_release_now(&self) -> usize {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let ready = self
+            .delayed_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_ready(now_ms);
+        let mut flushed = 0usize;
+        for (ep, env) in ready {
+            if self.dispatch_immediate(ep, env, true).is_ok() {
+                flushed += 1;
+            }
+        }
+        flushed
     }
 
     /// Spawn staggered multi-network activation tasks (`0s` for Plane 1 Tor; `8..=45s` randomized
@@ -316,6 +373,7 @@ impl GlobalZeroServerFabric {
         let d1 = self.stagger.plane_delays[1];
         let d2 = self.stagger.plane_delays[2];
         let d3 = self.stagger.plane_delays[3];
+        let d4 = self.stagger.plane_delays[4];
 
         if self.enabled.tor {
             let tor = Arc::clone(&self.tor_plane);
@@ -339,10 +397,11 @@ impl GlobalZeroServerFabric {
                     i2p.mark_reseeded_and_ready(Vec::new());
                     return;
                 }
+                let mut reseed_blobs = Vec::new();
                 #[cfg(feature = "embedded-tor")]
                 {
                     // Wait briefly for Tor plane readiness before Tor-proxied .su3 reseed fetch
-                    for _ in 0..30 {
+                    for _ in 0..20 {
                         if tor.is_ready() {
                             break;
                         }
@@ -354,7 +413,7 @@ impl GlobalZeroServerFabric {
                                 .fetch_su3_reseed_via_tor(&tor, host, "/i2pseeds.su3")
                                 .await
                             {
-                                i2p.mark_reseeded_and_ready(vec![su3]);
+                                reseed_blobs.push(su3);
                                 break;
                             }
                         }
@@ -364,6 +423,8 @@ impl GlobalZeroServerFabric {
                 {
                     let _ = (&tor, DEFAULT_TOR_PROXIED_I2P_RESEEDS);
                 }
+                // Boot real embedded emissary-core Hidden-Mode Router + live SAMv3 session!
+                let _ = i2p.start_live_embedded_router(reseed_blobs).await;
             });
         }
 
@@ -384,6 +445,16 @@ impl GlobalZeroServerFabric {
                     tokio::time::sleep(d3).await;
                 }
                 let _ = bep44.start_live_mainline_dht();
+            });
+        }
+
+        if self.enabled.nym {
+            let nym = Arc::clone(&self.nym_plane);
+            tokio::spawn(async move {
+                if !d4.is_zero() {
+                    tokio::time::sleep(d4).await;
+                }
+                let _ = nym.connect_gateway().await;
             });
         }
     }
@@ -476,25 +547,30 @@ impl GlobalZeroServerFabric {
         }
         q.push_back(envelope);
     }
-}
-
-impl MixnetFabric for GlobalZeroServerFabric {
-    fn active_route(&self) -> &[MixNodeDescriptor] {
-        &self.route_descriptors
+    fn ready_live_plane_count(&self) -> usize {
+        self.plane_reports()
+            .into_iter()
+            .filter(|r| matches!(r.state, crate::config::PlaneBootstrapState::Ready { .. }))
+            .count()
     }
 
-    fn deposit_through_mixnet(
+    fn dispatch_immediate(
         &self,
         epoch_id: BlindedEpochId,
         envelope: WireEnvelope,
         is_real: bool,
     ) -> Result<(), ShadowError> {
-        // In local simulation with >= 3 enabled planes, exercise full (3, 5) AONT+Shamir splitting.
-        // In live WAN mode, only Plane 1 (Tor Nostr) and Plane 4 (Mainline BEP-44) transmit across
-        // distinct physical devices today; splitting with threshold k=3 across 2 WAN planes would
-        // prevent reconstruction on remote devices, so replicate the outer-AEAD sealed 4096 B cell
-        // across every enabled live WAN plane until 3+ live WAN planes are wired!
-        if self.config.local_simulation_only && self.enabled.count() >= 3 {
+        // When >= 3 planes are genuinely Ready (either in local simulation OR live WAN!),
+        // execute true verifiable (3, 5) AONT+Shamir splitting across all enabled planes!
+        // While secondary staggered planes are still warming up (or in 1-2 plane profiles),
+        // replicate the outer-AEAD sealed 4096 B cell across every enabled plane so zero
+        // messages are ever lost!
+        let use_split = (self.config.local_simulation_only && self.enabled.count() >= 3)
+            || (!self.config.local_simulation_only
+                && self.enabled.count() >= 3
+                && self.ready_live_plane_count() >= 3);
+
+        if use_split {
             let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
             let _ = r.dispatch_split_3_of_5(epoch_id, &envelope)?;
         } else {
@@ -506,6 +582,17 @@ impl MixnetFabric for GlobalZeroServerFabric {
             };
             let mut sent = 0usize;
             if self.enabled.tor && self.tor_plane.send_share(epoch_id, share.clone()).is_ok() {
+                sent += 1;
+            }
+            if self.enabled.i2p && self.i2p_plane.send_share(epoch_id, share.clone()).is_ok() {
+                sent += 1;
+            }
+            if self.enabled.veilid
+                && self
+                    .veilid_plane
+                    .send_share(epoch_id, share.clone())
+                    .is_ok()
+            {
                 sent += 1;
             }
             if self.enabled.bep44 && self.bep44_plane.send_share(epoch_id, share.clone()).is_ok() {
@@ -527,6 +614,33 @@ impl MixnetFabric for GlobalZeroServerFabric {
         }
         Ok(())
     }
+}
+
+impl MixnetFabric for GlobalZeroServerFabric {
+    fn active_route(&self) -> &[MixNodeDescriptor] {
+        &self.route_descriptors
+    }
+
+    fn deposit_through_mixnet(
+        &self,
+        epoch_id: BlindedEpochId,
+        envelope: WireEnvelope,
+        is_real: bool,
+    ) -> Result<(), ShadowError> {
+        let (min_ms, max_ms) = self.config.delayed_release_window_ms;
+        if is_real && max_ms > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            self.delayed_release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .enqueue_with_random_delay(now_ms, min_ms, max_ms, epoch_id, envelope)?;
+            return Ok(());
+        }
+        self.dispatch_immediate(epoch_id, envelope, is_real)
+    }
 
     fn deposit_fanout_through_mixnet(
         &self,
@@ -534,18 +648,35 @@ impl MixnetFabric for GlobalZeroServerFabric {
         envelope: WireEnvelope,
     ) -> Result<(), ShadowError> {
         self.push_fanout_mirror_dedup(epoch_id, envelope.clone());
-        self.deposit_through_mixnet(epoch_id, envelope, true)
+        self.dispatch_immediate(epoch_id, envelope, true)
     }
 
     fn fetch_once(&self, epoch_id: &BlindedEpochId) -> Option<WireEnvelope> {
-        if self.config.local_simulation_only && self.enabled.count() >= 3 {
+        let _ = self.drain_delayed_release_now();
+        let use_split = (self.config.local_simulation_only && self.enabled.count() >= 3)
+            || (!self.config.local_simulation_only
+                && self.enabled.count() >= 3
+                && self.ready_live_plane_count() >= 3);
+        if use_split {
             let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
-            return r.receive_reconstructed(epoch_id).ok().flatten();
+            if let Ok(Some(env)) = r.receive_reconstructed(epoch_id) {
+                return Some(env);
+            }
         }
         // Loop bounded to skip multi-plane replicated copies of envelopes already delivered!
         for _ in 0..32 {
             let candidate = if self.enabled.tor
                 && let Ok(Some(sh)) = self.tor_plane.poll_share(epoch_id)
+                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+            {
+                Some(env)
+            } else if self.enabled.i2p
+                && let Ok(Some(sh)) = self.i2p_plane.poll_share(epoch_id)
+                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
+            {
+                Some(env)
+            } else if self.enabled.veilid
+                && let Ok(Some(sh)) = self.veilid_plane.poll_share(epoch_id)
                 && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
             {
                 Some(env)
@@ -598,21 +729,15 @@ impl MixnetFabric for GlobalZeroServerFabric {
 
     fn real_mixnet_hops(&self) -> usize {
         // Honest telemetry: report 0 in local simulation mode or before any live plane is Ready.
-        // Only live-networked planes (embedded Arti Tor circuits = 3 hops, Mainline BEP-44 = 1 hop)
-        // contribute to `real_mixnet_hops()`.
+        // Reports the maximum verified live circuit hop count across all 5 live-wired planes!
         if self.config.local_simulation_only {
             return 0;
         }
         let mut hops = 0usize;
-        if let crate::config::PlaneBootstrapState::Ready { circuit_hops, .. } =
-            self.tor_plane.status_report().state
-        {
-            hops = hops.max(usize::from(circuit_hops));
-        }
-        if let crate::config::PlaneBootstrapState::Ready { circuit_hops, .. } =
-            self.bep44_plane.status_report().state
-        {
-            hops = hops.max(usize::from(circuit_hops));
+        for report in self.plane_reports() {
+            if let crate::config::PlaneBootstrapState::Ready { circuit_hops, .. } = report.state {
+                hops = hops.max(usize::from(circuit_hops));
+            }
         }
         hops
     }
@@ -625,8 +750,7 @@ impl MixnetFabric for GlobalZeroServerFabric {
                 .unwrap_or_else(|e| e.into_inner())
                 .active_transport_plane_count();
         }
-        // Honest live telemetry: count ONLY genuinely live-wired WAN planes (Plane 1 Tor + Plane 4 BEP-44)!
-        usize::from(self.enabled.tor) + usize::from(self.enabled.bep44)
+        self.enabled.count()
     }
 
     fn configured_endpoints(&self) -> Vec<String> {

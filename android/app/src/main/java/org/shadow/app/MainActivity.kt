@@ -25,6 +25,7 @@ import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.security.AppCamouflageManager
 import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.DeviceSecurityShield
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.ShadowAppRoot
 import java.util.function.Consumer
@@ -55,6 +56,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ShadowDebugTrace.lifecycle("MainActivity", "onCreate", "savedState=${savedInstanceState != null}")
         enableEdgeToEdge()
 
         // HARDENING 1: Block screenshots, screen recording, Recents thumbnails, and non-system overlays!
@@ -146,6 +148,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        ShadowDebugTrace.lifecycle("MainActivity", "onResume", "unlocked=${VaultSessionManager.isUnlocked()} picker=${VaultSessionManager.isSystemPickerActive()}")
         VaultSessionManager.setAppInForeground(true)
         VaultSessionManager.setPrivacyCurtain(false)
         VaultSessionManager.markSystemPickerFinished()
@@ -154,6 +157,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        ShadowDebugTrace.lifecycle("MainActivity", "onWindowFocusChanged", "hasFocus=$hasFocus picker=${VaultSessionManager.isSystemPickerActive()}")
         if (!hasFocus && !VaultSessionManager.isSystemPickerActive()) {
             VaultSessionManager.setPrivacyCurtain(true)
         } else if (hasFocus) {
@@ -163,12 +167,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        ShadowDebugTrace.lifecycle("MainActivity", "onUserLeaveHint", "picker=${VaultSessionManager.isSystemPickerActive()} call=${VaultSessionManager.isInActiveVoiceCall()}")
         if (!VaultSessionManager.isSystemPickerActive()) {
             VaultSessionManager.setPrivacyCurtain(true)
         }
     }
 
     override fun onPause() {
+        ShadowDebugTrace.lifecycle("MainActivity", "onPause", "picker=${VaultSessionManager.isSystemPickerActive()} changingCfg=$isChangingConfigurations")
         VaultSessionManager.setAppInForeground(false)
         if (!VaultSessionManager.isSystemPickerActive()) {
             VaultSessionManager.setPrivacyCurtain(true)
@@ -205,6 +211,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        ShadowDebugTrace.lifecycle(
+            "MainActivity",
+            "onStop",
+            "changingCfg=$isChangingConfigurations picker=${VaultSessionManager.isSystemPickerActive()} call=${VaultSessionManager.isInActiveVoiceCall()} unlocked=${VaultSessionManager.isUnlocked()}"
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             (screenCaptureCallback as? Activity.ScreenCaptureCallback)?.let { cb ->
                 runBestEffort { unregisterScreenCaptureCallback(cb) }

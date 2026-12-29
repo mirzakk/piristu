@@ -76,6 +76,7 @@ pub struct LiveMixNodeEndpoint {
     pub descriptor: MixNodeDescriptor,
     #[serde(deserialize_with = "deserialize_string_max::<_, 256>")]
     pub socket_addr: String,
+    pub noise_static_x25519_pk: [u8; 32],
     pub sphinx_x25519_pk: [u8; 32],
     #[serde(deserialize_with = "deserialize_bytes_max::<_, 2048>")]
     pub sphinx_mlkem1024_pk: Vec<u8>,

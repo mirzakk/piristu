@@ -27,7 +27,8 @@ use shadow_transport::adapters::{
     write_secret_file_atomic,
 };
 use shadow_transport::obfuscation::{
-    DpiObfuscationMode, ObfuscatedLink, build_obfuscator_for_mode,
+    DpiObfuscationMode, ObfuscatedLink, RealQuicMasqueEndpoint, RealTlsWebTunnel,
+    build_obfuscator_for_mode,
 };
 use shadow_types::{BlindedEpochId, SecretBytes, ShadowError};
 use std::collections::HashMap;
@@ -452,21 +453,13 @@ impl MixNodeEngine {
     }
 }
 
-pub async fn serve_mixnode_connection(
-    stream: TcpStream,
+pub async fn serve_mixnode_stream(
+    mut tunnel: PqNoiseStream,
+    peer_ip: Option<std::net::IpAddr>,
     engine: Arc<MixNodeEngine>,
-    obfuscator: Option<Arc<dyn ObfuscatedLink>>,
     rate_limiter: Option<Arc<Mutex<PerIpRateLimiter>>>,
 ) -> Result<(), ShadowError> {
-    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let session_start = Instant::now();
-    let mut tunnel = tokio::time::timeout(
-        MIXNODE_IO_TIMEOUT,
-        PqNoiseStream::accept(stream, &engine.identity, obfuscator),
-    )
-    .await
-    .map_err(|_| ShadowError::Transport("mixnode PQ-Noise handshake timeout".into()))??;
-
     loop {
         if session_start.elapsed() >= MIXNODE_MAX_SESSION_LIFETIME {
             break;
@@ -500,6 +493,105 @@ pub async fn serve_mixnode_connection(
         }
     }
     Ok(())
+}
+
+pub async fn serve_mixnode_connection(
+    stream: TcpStream,
+    engine: Arc<MixNodeEngine>,
+    obfuscator: Option<Arc<dyn ObfuscatedLink>>,
+    rate_limiter: Option<Arc<Mutex<PerIpRateLimiter>>>,
+) -> Result<(), ShadowError> {
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let tunnel = tokio::time::timeout(
+        MIXNODE_IO_TIMEOUT,
+        PqNoiseStream::accept(stream, &engine.identity, obfuscator),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("mixnode PQ-Noise handshake timeout".into()))??;
+    serve_mixnode_stream(tunnel, peer_ip, engine, rate_limiter).await
+}
+
+/// Spawn a native `tokio-rustls` TLS 1.3 WebTunnel mixnode listener (active-probe HTML 200 deflection!).
+pub async fn spawn_mixnode_tls_webtunnel_listener(
+    bind_addr: &str,
+    engine: Arc<MixNodeEngine>,
+    webtunnel: Arc<RealTlsWebTunnel>,
+    server_tls: Arc<rustls::ServerConfig>,
+) -> Result<(String, tokio::task::JoinHandle<()>), ShadowError> {
+    let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
+        ShadowError::Transport(format!(
+            "bind shadow-mixnode TLS-WebTunnel {bind_addr}: {e}"
+        ))
+    })?;
+    let actual_addr = listener
+        .local_addr()
+        .map_err(|e| ShadowError::Transport(e.to_string()))?
+        .to_string();
+    let conn_limit = Arc::new(Semaphore::new(MIXNODE_MAX_CONCURRENT_CONNS));
+    let rate_limiter = Arc::new(Mutex::new(PerIpRateLimiter::default()));
+
+    let handle = tokio::spawn(async move {
+        loop {
+            if let Ok((stream, addr)) = listener.accept().await {
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let eng = Arc::clone(&engine);
+                let wt = Arc::clone(&webtunnel);
+                let tls_cfg = Arc::clone(&server_tls);
+                let rl = Arc::clone(&rate_limiter);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(Ok(tunnel)) = tokio::time::timeout(
+                        MIXNODE_IO_TIMEOUT,
+                        PqNoiseStream::accept_tls_webtunnel(stream, &eng.identity, &wt, tls_cfg),
+                    )
+                    .await
+                    {
+                        let _ = serve_mixnode_stream(tunnel, Some(addr.ip()), eng, Some(rl)).await;
+                    }
+                });
+            }
+        }
+    });
+    Ok((actual_addr, handle))
+}
+
+/// Spawn a native `quinn` RFC 9000 UDP QUIC/HTTP3 MASQUE mixnode listener!
+pub async fn spawn_mixnode_quic_masque_listener(
+    bind_addr: std::net::SocketAddr,
+    engine: Arc<MixNodeEngine>,
+    server_tls: Arc<rustls::ServerConfig>,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), ShadowError> {
+    let ep = RealQuicMasqueEndpoint::bind_server(bind_addr, server_tls)?;
+    let local = ep.local_addr();
+    let conn_limit = Arc::new(Semaphore::new(MIXNODE_MAX_CONCURRENT_CONNS));
+    let rate_limiter = Arc::new(Mutex::new(PerIpRateLimiter::default()));
+
+    let handle = tokio::spawn(async move {
+        while let Ok(conn) = ep.accept_connection().await {
+            let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                conn.close(0u32.into(), b"busy");
+                continue;
+            };
+            let peer_ip = conn.remote_address().ip();
+            let eng = Arc::clone(&engine);
+            let rl = Arc::clone(&rate_limiter);
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok(Ok(tunnel)) = tokio::time::timeout(
+                    MIXNODE_IO_TIMEOUT,
+                    PqNoiseStream::accept_quic_masque(conn, &eng.identity),
+                )
+                .await
+                {
+                    let _ = serve_mixnode_stream(tunnel, Some(peer_ip), eng, Some(rl)).await;
+                }
+            });
+        }
+    });
+    Ok((local, handle))
 }
 
 pub async fn send_mixnode_request_pq_noise(
@@ -682,5 +774,62 @@ mod tests {
             h.abort();
         }
         box_h.abort();
+    }
+
+    #[tokio::test]
+    async fn live_mixnode_serves_native_tls13_webtunnel_and_udp_quic_masque() {
+        let id = Arc::new(PqNoiseEndpointIdentity::generate().unwrap());
+        let pub_id = id.public_identity();
+        let eng = MixNodeEngine::new("mix-native-wt-quic".into(), id, 0);
+
+        // 1. Native TLS 1.3 WebTunnel listener
+        let (srv_tls, cli_tls) =
+            RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"http/1.1".to_vec()])
+                .unwrap();
+        let secret = SecretBytes::from_array(pub_id.derive_dpi_key("SHADOW-MIXNODE-WT-V1"));
+        let wt_srv = Arc::new(RealTlsWebTunnel::new(
+            "localhost".into(),
+            "/ws/mixnode".into(),
+            secret.clone(),
+        ));
+        let wt_cli = RealTlsWebTunnel::new("localhost".into(), "/ws/mixnode".into(), secret);
+        let (wt_addr, wt_h) =
+            spawn_mixnode_tls_webtunnel_listener("127.0.0.1:0", Arc::clone(&eng), wt_srv, srv_tls)
+                .await
+                .unwrap();
+        let mut wt_stream =
+            PqNoiseStream::connect_tls_webtunnel(&wt_addr, &pub_id, &wt_cli, cli_tls)
+                .await
+                .unwrap();
+        assert!(matches!(
+            send_mixnode_request_pq_noise(&mut wt_stream, &MixNodeRequest::Ping)
+                .await
+                .unwrap(),
+            MixNodeResponse::Pong
+        ));
+        wt_h.abort();
+
+        // 2. Native UDP QUIC/HTTP3 MASQUE listener
+        let (q_srv_tls, q_cli_tls) =
+            RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"h3".to_vec()]).unwrap();
+        let (q_addr, q_h) = spawn_mixnode_quic_masque_listener(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&eng),
+            q_srv_tls,
+        )
+        .await
+        .unwrap();
+        let q_cli =
+            RealQuicMasqueEndpoint::bind_client("127.0.0.1:0".parse().unwrap(), q_cli_tls).unwrap();
+        let mut q_stream = PqNoiseStream::connect_quic_masque(&q_cli, q_addr, "localhost", &pub_id)
+            .await
+            .unwrap();
+        assert!(matches!(
+            send_mixnode_request_pq_noise(&mut q_stream, &MixNodeRequest::Ping)
+                .await
+                .unwrap(),
+            MixNodeResponse::Pong
+        ));
+        q_h.abort();
     }
 }

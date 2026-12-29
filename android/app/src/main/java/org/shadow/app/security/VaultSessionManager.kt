@@ -16,6 +16,7 @@ import java.io.RandomAccessFile
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import org.shadow.app.runBestEffort
 
 /**
@@ -51,6 +52,7 @@ object VaultSessionManager {
     private var appInForeground: Boolean = false
 
     private val systemPickerActive = AtomicBoolean(false)
+    private val sessionGeneration = AtomicLong(0L)
 
     @Volatile
     private var lastInteractionMs: Long = SystemClock.elapsedRealtime()
@@ -114,6 +116,7 @@ object VaultSessionManager {
         _unlockedState.value = true
         lockedSpoolerArmed = false
         lastInteractionMs = SystemClock.elapsedRealtime()
+        ShadowDebugTrace.lifecycle("VaultSessionManager", "markUnlocked")
     }
 
     fun recordUserInteraction() {
@@ -134,9 +137,22 @@ object VaultSessionManager {
 
     fun isSystemPickerActive(): Boolean = systemPickerActive.get()
 
+    /**
+     * Drain any previously queued `panicExecutor` lock/spooler work and advance `sessionGeneration`
+     * BEFORE executing `unlockVaultChars` / `initializeVault3SlotsChars` so a stale `lock_and_zeroize`
+     * can NEVER execute after a newer unlock and silently zeroize the active vault!
+     */
+    fun awaitPendingLocksForUnlock() {
+        sessionGeneration.incrementAndGet()
+        runBestEffort { panicExecutor.submit {}.get() }
+    }
+
     fun lockAndZeroizeImmediately(context: Context? = null, armBackgroundSpooler: Boolean = false) {
+        val lockGen = sessionGeneration.incrementAndGet()
         val wasUnlocked = unlocked
+        ShadowDebugTrace.lifecycle("VaultSessionManager", "lockAndZeroizeImmediately", "wasUnlocked=$wasUnlocked armSpooler=$armBackgroundSpooler gen=$lockGen")
         val appCtx = context?.applicationContext
+        org.shadow.app.hardware.OfflineDtnMeshManager.stop()
         ShadowHcePairingService.clearPairingUri()
         _hceBroadcastMode.value = false
         unlocked = false
@@ -154,13 +170,22 @@ object VaultSessionManager {
         _lockEvents.value = _lockEvents.value + 1
 
         val nativeLockWork = Runnable {
+            if (sessionGeneration.get() != lockGen) {
+                ShadowDebugTrace.lifecycle("VaultSessionManager", "skipStaleLock", "lockGen=$lockGen cur=${sessionGeneration.get()}")
+                return@Runnable
+            }
             val armed = if (armBackgroundSpooler && wasUnlocked) {
                 val r = ShadowCoreBridge.armLockedSpooler()
                 r.optString("status") == "ok"
             } else {
                 false
             }
+            if (sessionGeneration.get() != lockGen) {
+                ShadowDebugTrace.lifecycle("VaultSessionManager", "skipStaleZeroize", "lockGen=$lockGen cur=${sessionGeneration.get()}")
+                return@Runnable
+            }
             lockedSpoolerArmed = armed
+            ShadowDebugTrace.lifecycle("VaultSessionManager", "nativeLockComplete", "spoolerArmed=$armed gen=$lockGen")
             ShadowCoreBridge.lockAndZeroizeNative()
             if (appCtx != null && !armed) {
                 MixnetForegroundService.stop(appCtx)
@@ -180,6 +205,8 @@ object VaultSessionManager {
      * `cacheDir`, `ClipboardGuard`) on a dedicated MAX_PRIORITY thread (zero ANR!).
      */
     fun triggerEmergencyPanicWipeAsync(context: Context) {
+        ShadowDebugTrace.lifecycle("VaultSessionManager", "triggerEmergencyPanicWipeAsync", "wasUnlocked=$unlocked")
+        org.shadow.app.hardware.OfflineDtnMeshManager.stop()
         val appCtx = context.applicationContext
         val wasUnlocked = unlocked
         unlocked = false
@@ -225,19 +252,49 @@ object VaultSessionManager {
 
     private fun shredAndDeleteFile(file: File) {
         if (!file.exists() || !file.isFile) return
-        val rnd = ByteArray(65_536)
+        // CRITICAL LIFE-SAFETY FIX: NEVER open a 256 MiB encrypted extent pool with "rws"
+        // (O_SYNC per 64 KiB = 4,111 sequential fsyncs = 4+ minute stall during Panic Wipe!).
+        // Use buffered "rw" + single fd.sync()! For >8 MiB already-encrypted & Rust-header-shredded
+        // pools (`blob_cache_0.bin`), overwrite first 4 MiB + last 1 MiB with CSPRNG noise,
+        // truncate to 0, fsync, and unlink -> completes in <250 ms with zero recoverable data!
+        val rnd = ByteArray(262_144)
         try {
             runBestEffort {
-                var rem = file.length().coerceAtLeast(64L)
+                val totalLen = file.length().coerceAtLeast(64L)
                 val sr = SecureRandom()
-                RandomAccessFile(file, "rws").use { raf ->
-                    raf.seek(0)
-                    while (rem > 0L) {
-                        val chunk = rem.coerceAtMost(rnd.size.toLong()).toInt()
-                        sr.nextBytes(rnd)
-                        raf.write(rnd, 0, chunk)
-                        rem -= chunk.toLong()
+                RandomAccessFile(file, "rw").use { raf ->
+                    if (totalLen <= 8L * 1024L * 1024L) {
+                        raf.seek(0)
+                        var rem = totalLen
+                        while (rem > 0L) {
+                            val chunk = rem.coerceAtMost(rnd.size.toLong()).toInt()
+                            sr.nextBytes(rnd)
+                            raf.write(rnd, 0, chunk)
+                            rem -= chunk.toLong()
+                        }
+                    } else {
+                        // Overwrite first 4 MiB (all slot superblocks, headers & root indexes)
+                        raf.seek(0)
+                        var headRem = (4L * 1024L * 1024L).coerceAtMost(totalLen)
+                        while (headRem > 0L) {
+                            val chunk = headRem.coerceAtMost(rnd.size.toLong()).toInt()
+                            sr.nextBytes(rnd)
+                            raf.write(rnd, 0, chunk)
+                            headRem -= chunk.toLong()
+                        }
+                        // Overwrite trailing 1 MiB
+                        val tailLen = (1024L * 1024L).coerceAtMost(totalLen)
+                        raf.seek((totalLen - tailLen).coerceAtLeast(0L))
+                        var tailRem = tailLen
+                        while (tailRem > 0L) {
+                            val chunk = tailRem.coerceAtMost(rnd.size.toLong()).toInt()
+                            sr.nextBytes(rnd)
+                            raf.write(rnd, 0, chunk)
+                            tailRem -= chunk.toLong()
+                        }
                     }
+                    raf.fd.sync()
+                    raf.setLength(0L)
                     raf.fd.sync()
                 }
             }

@@ -69,6 +69,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -132,8 +133,10 @@ fun ContactsScreen(
             inviteValidationError = null
             return@LaunchedEffect
         }
+        // Debounce keystrokes/chunked input so typing a 286-char URI doesn't spam JNI!
+        delay(180L)
         val extracted = SecureMediaAndNfcManager.extractPairingUri(incomingUri)
-        if (extracted == null) {
+        if (extracted == null || extracted.length < 24) {
             invitePreview = null
             inviteValidationError = trEnNow(
                 "Geçerli bir Piristu davet bağlantısı bulunamadı (piristu://i/... bekleniyor).",

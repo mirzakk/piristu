@@ -11,12 +11,14 @@ workspace = true
 [dependencies]
 blake3.workspace = true
 postcard.workspace = true
+rustls.workspace = true
 serde.workspace = true
 shadow-box.workspace = true
 shadow-crypto.workspace = true
 shadow-delegate.workspace = true
 shadow-directory.workspace = true
 shadow-memlock.workspace = true
+shadow-public-net.workspace = true
 shadow-transport.workspace = true
 shadow-types.workspace = true
 tokio.workspace = true

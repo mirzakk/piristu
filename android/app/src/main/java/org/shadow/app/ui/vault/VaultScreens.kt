@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.shadow.app.security.DeviceThreatReport
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.components.AnimatedPinDot
 import org.shadow.app.ui.components.AnimatedSmoothBar
@@ -1061,11 +1062,14 @@ fun VaultLockScreen(
     isBusy: Boolean = false,
     threatReport: DeviceThreatReport? = null,
     onUnlockAttempt: (pin: CharArray) -> Unit,
+    onUnlockWithFido2Attempt: ((pin: CharArray, fido2Secret: ByteArray) -> Unit)? = null,
 ) {
     val pinBuf = remember { ZeroizablePinBuffer(64) }
     var pinLen by remember { mutableIntStateOf(0) }
     var reshuffleCounter by remember { mutableIntStateOf(0) }
     var passphraseUnlockMode by remember { mutableStateOf(false) }
+    var showFido2Factor by remember { mutableStateOf(false) }
+    var fido2SecretB64 by remember { mutableStateOf("") }
 
     DisposableEffect(Unit) {
         onDispose { pinBuf.clear() }
@@ -1153,6 +1157,7 @@ fun VaultLockScreen(
                         onClick = {
                             passphraseUnlockMode = false
                             pinBuf.clear(); pinLen = 0; reshuffleCounter += 1
+                            ShadowDebugTrace.ui("VaultLockScreen", "mode_pin")
                         },
                         label = { Text(trEn("6+ Sayısal PIN", "6+ Numeric PIN"), fontSize = 11.sp) },
                         modifier = Modifier.weight(1f),
@@ -1162,9 +1167,30 @@ fun VaultLockScreen(
                         onClick = {
                             passphraseUnlockMode = true
                             pinBuf.clear(); pinLen = 0
+                            ShadowDebugTrace.ui("VaultLockScreen", "mode_passphrase")
                         },
                         label = { Text(trEn("12+ Parola", "12+ Passphrase"), fontSize = 11.sp) },
                         modifier = Modifier.weight(1f),
+                    )
+                    if (onUnlockWithFido2Attempt != null) {
+                        FilterChip(
+                            selected = showFido2Factor,
+                            onClick = {
+                                showFido2Factor = !showFido2Factor
+                                ShadowDebugTrace.ui("VaultLockScreen", "toggle_fido2", "show=$showFido2Factor")
+                            },
+                            label = { Text("FIDO2", fontSize = 11.sp) },
+                        )
+                    }
+                }
+                if (showFido2Factor && onUnlockWithFido2Attempt != null) {
+                    OutlinedTextField(
+                        value = fido2SecretB64,
+                        onValueChange = { fido2SecretB64 = it },
+                        label = { Text(trEn("FIDO2 NFC HMAC-Secret (Base64)", "FIDO2 NFC HMAC-Secret (Base64)")) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 PinDotsRow(length = pinLen, targetLength = if (passphraseUnlockMode) 12 else 6)
@@ -1195,7 +1221,17 @@ fun VaultLockScreen(
                             if (!isBusy && pinLen >= 4) {
                                 val chars = pinBuf.exportAndZeroize()
                                 pinLen = 0
-                                onUnlockAttempt(chars)
+                                val f2Raw = if (showFido2Factor && fido2SecretB64.isNotBlank()) {
+                                    runCatching { Base64.decode(fido2SecretB64.trim(), Base64.DEFAULT) }.getOrNull()
+                                } else null
+                                fido2SecretB64 = ""
+                                if (f2Raw != null && f2Raw.isNotEmpty() && onUnlockWithFido2Attempt != null) {
+                                    ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit_fido2")
+                                    onUnlockWithFido2Attempt(chars, f2Raw)
+                                } else {
+                                    ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit")
+                                    onUnlockAttempt(chars)
+                                }
                             }
                         },
                     )
@@ -1246,7 +1282,17 @@ fun VaultLockScreen(
                             val chars = pinBuf.exportAndZeroize()
                             pinLen = 0
                             reshuffleCounter += 1
-                            onUnlockAttempt(chars)
+                            val f2Raw = if (showFido2Factor && fido2SecretB64.isNotBlank()) {
+                                runCatching { Base64.decode(fido2SecretB64.trim(), Base64.DEFAULT) }.getOrNull()
+                            } else null
+                            fido2SecretB64 = ""
+                            if (f2Raw != null && f2Raw.isNotEmpty() && onUnlockWithFido2Attempt != null) {
+                                ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit_fido2")
+                                onUnlockWithFido2Attempt(chars, f2Raw)
+                            } else {
+                                ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit")
+                                onUnlockAttempt(chars)
+                            }
                         },
                         enabled = !isBusy && pinLen >= 4,
                         shape = RoundedCornerShape(14.dp),

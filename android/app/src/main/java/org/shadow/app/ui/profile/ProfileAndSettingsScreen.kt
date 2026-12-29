@@ -162,6 +162,8 @@ fun ProfileAndSettingsScreen(
     onUnblockContact: (String) -> Unit,
     onOpenExpertNetworkSettings: () -> Unit,
     onOpenExpertOmegaShield: () -> Unit,
+    subPageKey: String? = null,
+    onSubPageKeyChange: ((String) -> Unit)? = null,
     onRefreshAppState: () -> Unit = {},
     onLockAppNow: () -> Unit,
     onEmergencyResetConfirmed: () -> Unit,
@@ -169,12 +171,19 @@ fun ProfileAndSettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val ext = LocalShadowColors.current
-    var subPage by remember { mutableStateOf(ProfileSubPage.Main) }
+    var localSubPage by remember { mutableStateOf(ProfileSubPage.Main) }
+    val subPage = subPageKey?.let { key ->
+        ProfileSubPage.entries.firstOrNull { it.name == key } ?: ProfileSubPage.Main
+    } ?: localSubPage
+    fun setSubPage(next: ProfileSubPage) {
+        localSubPage = next
+        onSubPageKeyChange?.invoke(next.name)
+    }
     var showEditProfileDialog by remember { mutableStateOf(false) }
     var showMyQrCard by remember { mutableStateOf(false) }
 
     BackHandler(enabled = subPage != ProfileSubPage.Main) {
-        subPage = ProfileSubPage.Main
+        setSubPage(ProfileSubPage.Main)
     }
 
     val avatarBitmap = remember(selfAvatarBytes) {
@@ -212,7 +221,7 @@ fun ProfileAndSettingsScreen(
 
     when (subPage) {
         ProfileSubPage.StarredMessages -> {
-            SubPageScaffold(title = trEnNow("Yıldızlı Mesajlar", "Starred Messages"), onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Yıldızlı Mesajlar", "Starred Messages"), onBack = { setSubPage(ProfileSubPage.Main) }) {
                 if (starredMessages.isEmpty()) {
                     Text(
                         text = trEnNow("Önemli mesajlara uzun basıp Yıldızla diyerek burada toplayabilirsiniz.", "Long-press important messages and tap Star to collect them here."),
@@ -245,7 +254,7 @@ fun ProfileAndSettingsScreen(
             var includeGroups by remember { mutableStateOf(true) }
             var unreadOnly by remember { mutableStateOf(false) }
 
-            SubPageScaffold(title = trEnNow("Sohbet Klasörleri", "Chat Folders"), onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Sohbet Klasörleri", "Chat Folders"), onBack = { setSubPage(ProfileSubPage.Main) }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -306,7 +315,7 @@ fun ProfileAndSettingsScreen(
 
         ProfileSubPage.Appearance -> {
             var fontScaleSlider by remember(selfProfile.fontScale) { mutableFloatStateOf(selfProfile.fontScale) }
-            SubPageScaffold(title = trEnNow("Görünüm ve Sohbetler", "Appearance & Chats"), onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Görünüm ve Sohbetler", "Appearance & Chats"), onBack = { setSubPage(ProfileSubPage.Main) }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -387,7 +396,7 @@ fun ProfileAndSettingsScreen(
         }
 
         ProfileSubPage.Notifications -> {
-            SubPageScaffold(title = trEnNow("Bildirimler ve Sesler", "Notifications & Sounds"), onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Bildirimler ve Sesler", "Notifications & Sounds"), onBack = { setSubPage(ProfileSubPage.Main) }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -422,7 +431,7 @@ fun ProfileAndSettingsScreen(
 
         ProfileSubPage.PrivacyAndSecurity -> {
             var confirmResetDialog by remember { mutableStateOf(false) }
-            SubPageScaffold(title = trEnNow("Gizlilik ve Güvenlik", "Privacy & Security"), onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Gizlilik ve Güvenlik", "Privacy & Security"), onBack = { setSubPage(ProfileSubPage.Main) }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -809,6 +818,15 @@ fun ProfileAndSettingsScreen(
             var recoveryBundleToRestore by remember { mutableStateOf<String?>(null) }
             var recoveryShare1 by remember { mutableStateOf("") }
             var recoveryShare2 by remember { mutableStateOf("") }
+            var lastSyncDeltaB64 by remember { mutableStateOf<String?>(null) }
+            var applyDeltaDevId by remember { mutableStateOf("") }
+            var applyDeltaSyncKey by remember { mutableStateOf("") }
+            var applyDeltaB64 by remember { mutableStateOf("") }
+            var tufVerifierB64 by remember { mutableStateOf("") }
+            var tufReleaseB64 by remember { mutableStateOf("") }
+            var tufBtProofB64 by remember { mutableStateOf("") }
+            var tufBinaryB64 by remember { mutableStateOf("") }
+            var tufStatus by remember { mutableStateOf<String?>(null) }
 
             androidx.compose.runtime.LaunchedEffect(Unit) {
                 linkedDevices = withContext(ShadowDispatchers.CryptoIo) {
@@ -907,6 +925,41 @@ fun ProfileAndSettingsScreen(
                 }
             }
 
+            val tufBundlePicker = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                VaultSessionManager.markSystemPickerFinished()
+                if (uri != null) {
+                    scope.launch {
+                        val parsed = withContext(Dispatchers.IO) {
+                            runCatching {
+                                context.contentResolver.openInputStream(uri)?.use { stream ->
+                                    val raw = readBoundedProfileStream(stream, 8 * 1024 * 1024)
+                                        ?: throw IllegalArgumentException("TUF bundle exceeds 8 MiB limit")
+                                    org.json.JSONObject(String(raw, Charsets.UTF_8))
+                                } ?: throw IllegalArgumentException("Empty TUF bundle")
+                            }
+                        }
+                        parsed.onSuccess { json ->
+                            val v = json.optString("verifier_b64").trim()
+                            val rel = json.optString("release_b64").trim()
+                            val bt = json.optString("bt_proof_b64").trim()
+                            val bin = json.optString("binary_b64").trim()
+                            if (v.isNotBlank()) tufVerifierB64 = v
+                            if (rel.isNotBlank()) tufReleaseB64 = rel
+                            if (bt.isNotBlank()) tufBtProofB64 = bt
+                            if (bin.isNotBlank()) tufBinaryB64 = bin
+                            tufStatus = trEnNow(
+                                "TUF paketi yüklendi (${(rel.length + bt.length) / 1024} KB PQ kanıt) — Doğrula'ya dokunun.",
+                                "TUF bundle loaded (${(rel.length + bt.length) / 1024} KB PQ proofs) — tap Verify TUF Release."
+                            )
+                        }.onFailure { ex ->
+                            tufStatus = ex.message ?: "TUF bundle parse error"
+                        }
+                    }
+                }
+            }
+
             val importLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.OpenDocument()
             ) { uri ->
@@ -944,7 +997,22 @@ fun ProfileAndSettingsScreen(
                 }
             }
 
-            SubPageScaffold(title = trEnNow("Veri, Yedekleme & Cihaz Taşıma", "Data, Backup & Device Migration"), onBack = { subPage = ProfileSubPage.Main }) {
+            SubPageScaffold(title = trEnNow("Veri, Yedekleme & Cihaz Taşıma", "Data, Backup & Device Migration"), onBack = { setSubPage(ProfileSubPage.Main) }) {
+                if (statusBanner != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = statusBanner!!,
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -960,6 +1028,22 @@ fun ProfileAndSettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.mutedText,
                         )
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val r = withContext(ShadowDispatchers.CryptoIo) {
+                                        ShadowCoreBridge.purgeExpiredNow()
+                                    }
+                                    val n = r.optJSONObject("data")?.optInt("shredded_blobs", 0) ?: 0
+                                    statusBanner = trEnNow(
+                                        "✓ Süresi dolmuş $n veri bloku güvenli şekilde imha edildi.",
+                                        "✓ Securely shredded $n expired storage blobs."
+                                    )
+                                    onRefreshAppState()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("Süresi Dolmuş Verileri Şimdi İmha Et", "Purge Expired Storage Now"), fontSize = 12.sp) }
                     }
                 }
 
@@ -1029,7 +1113,22 @@ fun ProfileAndSettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("${dev.deviceName} · Seq #${dev.lastSyncSeq}", style = MaterialTheme.typography.bodySmall)
+                                Text("${dev.deviceName} · Seq #${dev.lastSyncSeq}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        val r = withContext(ShadowDispatchers.CryptoIo) {
+                                            ShadowCoreBridge.exportMultiDeviceSyncDelta(dev.deviceIdHex)
+                                        }
+                                        val dB64 = r.optJSONObject("data")?.optString("delta_b64").orEmpty()
+                                        if (r.optString("status") == "ok" && dB64.isNotBlank()) {
+                                            lastSyncDeltaB64 = dB64
+                                            org.shadow.app.security.ClipboardGuard.copySensitive(context, "piristu_sync_delta", dB64)
+                                            statusBanner = trEnNow("✓ Şifreli eşitleme deltası dışa aktarıldı ve kopyalandı (${dB64.length} kar.).", "✓ Encrypted sync delta exported & copied (${dB64.length} chars).")
+                                        } else {
+                                            statusBanner = r.optString("message", "Delta export failed")
+                                        }
+                                    }
+                                }) { Text(trEnNow("Delta", "Delta"), fontSize = 11.sp) }
                                 TextButton(onClick = {
                                     scope.launch {
                                         withContext(ShadowDispatchers.CryptoIo) {
@@ -1039,9 +1138,63 @@ fun ProfileAndSettingsScreen(
                                             ShadowCoreBridge.listLinkedDevices()
                                         }
                                     }
-                                }) { Text(trEnNow("Kaldır", "Remove"), color = ext.dangerRed) }
+                                }) { Text(trEnNow("Kaldır", "Remove"), color = ext.dangerRed, fontSize = 11.sp) }
                             }
                         }
+                        lastSyncDeltaB64?.let { db ->
+                            Text(
+                                trEnNow("Son Delta: ${db.take(28)}… (${db.length} kar.)", "Last Delta: ${db.take(28)}… (${db.length} chars)"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.mutedText,
+                            )
+                        }
+                        HorizontalDivider()
+                        Text(trEnNow("İkincil Cihaz Eşitleme Deltası Uygula", "Apply Secondary Device Sync Delta"), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        OutlinedTextField(
+                            value = applyDeltaDevId,
+                            onValueChange = { applyDeltaDevId = it },
+                            label = { Text(trEnNow("Cihaz ID (32-hex)", "Device ID (32-hex)")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = applyDeltaSyncKey,
+                            onValueChange = { applyDeltaSyncKey = it },
+                            label = { Text(trEnNow("Eşitleme Anahtarı (64-hex)", "Sync Key (64-hex)")) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = applyDeltaB64,
+                            onValueChange = { applyDeltaB64 = it },
+                            label = { Text(trEnNow("Delta Verisi (Base64)", "Delta Payload (Base64)")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedButton(
+                            enabled = applyDeltaDevId.trim().length == 32 && applyDeltaSyncKey.trim().length == 64 && applyDeltaB64.isNotBlank(),
+                            onClick = {
+                                val did = applyDeltaDevId.trim()
+                                val sk = applyDeltaSyncKey.trim()
+                                val db = applyDeltaB64.trim()
+                                applyDeltaSyncKey = ""
+                                applyDeltaB64 = ""
+                                scope.launch {
+                                    val r = withContext(ShadowDispatchers.CryptoIo) {
+                                        ShadowCoreBridge.applyMultiDeviceSyncDelta(did, sk, db)
+                                    }
+                                    if (r.optString("status") == "ok") {
+                                        val seq = r.optJSONObject("data")?.optLong("applied_sync_seq", 0L) ?: 0L
+                                        statusBanner = trEnNow("✓ Cihaz eşitleme deltası uygulandı (Seq #$seq)!", "✓ Device sync delta applied (Seq #$seq)!")
+                                        onRefreshAppState()
+                                    } else {
+                                        statusBanner = r.optString("message", "Apply delta failed")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("Eşitleme Deltasını Uygula", "Apply Sync Delta"), fontSize = 12.sp) }
                     }
                 }
 
@@ -1152,6 +1305,108 @@ fun ProfileAndSettingsScreen(
                         ) { Text(trEnNow("Shamir (2/3) Paylarla Geri Yükle", "Restore With Shamir (2/3) Shares")) }
                         if (statusBanner != null) {
                             Text(statusBanner!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+
+                // TUF Binary Transparency Release Verifier (`MIS-07`)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(trEnNow("TUF İkili Şeffaflık (Binary Transparency) Doğrulayıcı", "TUF Binary Transparency Release Verifier"), fontWeight = FontWeight.Bold)
+                        OutlinedButton(
+                            onClick = {
+                                VaultSessionManager.markSystemPickerLaunched()
+                                tufBundlePicker.launch(arrayOf("application/json", "text/*", "*/*"))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("TUF Paket Dosyasından Yükle (.json)", "Import TUF Bundle (.json)"), fontSize = 12.sp) }
+                        if (tufReleaseB64.length > 512 || tufBtProofB64.length > 512) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        trEnNow(
+                                            "✓ PQ TUF Paketi Hazır (Ver=${tufVerifierB64.length}c · Rel=${tufReleaseB64.length / 1024}KB · BT=${tufBtProofB64.length / 1024}KB · Bin=${tufBinaryB64.length}c)",
+                                            "✓ PQ TUF Bundle Loaded (Ver=${tufVerifierB64.length}c · Rel=${tufReleaseB64.length / 1024}KB · BT=${tufBtProofB64.length / 1024}KB · Bin=${tufBinaryB64.length}c)"
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = {
+                                        tufVerifierB64 = ""
+                                        tufReleaseB64 = ""
+                                        tufBtProofB64 = ""
+                                        tufBinaryB64 = ""
+                                        tufStatus = null
+                                    }) { Text(trEnNow("Temizle", "Clear"), fontSize = 11.sp) }
+                                }
+                            }
+                        } else {
+                            OutlinedTextField(
+                                value = tufVerifierB64,
+                                onValueChange = { tufVerifierB64 = it },
+                                label = { Text("TufReleaseVerifier (Base64)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = tufReleaseB64,
+                                onValueChange = { tufReleaseB64 = it },
+                                label = { Text("SignedTufRelease (Base64)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = tufBtProofB64,
+                                onValueChange = { tufBtProofB64 = it },
+                                label = { Text("BinaryTransparencyProof (Base64)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = tufBinaryB64,
+                                onValueChange = { tufBinaryB64 = it },
+                                label = { Text(trEnNow("İkili Özet / Paket (Base64)", "Release Binary (Base64)")) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        OutlinedButton(
+                            enabled = tufVerifierB64.isNotBlank() && tufReleaseB64.isNotBlank() && tufBtProofB64.isNotBlank() && tufBinaryB64.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    val r = withContext(ShadowDispatchers.CryptoIo) {
+                                        ShadowCoreBridge.verifyTufRelease(
+                                            tufVerifierB64,
+                                            tufReleaseB64,
+                                            tufBtProofB64,
+                                            tufBinaryB64,
+                                        )
+                                    }
+                                    tufStatus = if (r.optString("status") == "ok") {
+                                        val v = r.optJSONObject("data")?.optLong("verified_version", 0L) ?: 0L
+                                        onRefreshAppState()
+                                        trEnNow("✓ TUF PQ imzası ve Binary Transparency kanıtı doğrulandı (v$v)!", "✓ TUF PQ signature & Binary Transparency verified (v$v)!")
+                                    } else {
+                                        r.optString("message", "TUF verification failed")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("TUF Sürümünü Doğrula", "Verify TUF Release"), fontSize = 12.sp) }
+                        tufStatus?.let {
+                            Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -1329,7 +1584,7 @@ fun ProfileAndSettingsScreen(
                         supportingContent = { Text(trEnNow("${starredMessages.size} yıldızlı mesaj", "${starredMessages.size} starred messages")) },
                         leadingContent = { Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFF59E0B)) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
-                        modifier = Modifier.clickable { subPage = ProfileSubPage.StarredMessages },
+                        modifier = Modifier.clickable { setSubPage(ProfileSubPage.StarredMessages) },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
@@ -1337,7 +1592,7 @@ fun ProfileAndSettingsScreen(
                         supportingContent = { Text(trEnNow("Sohbetlerinizi özel klasörlerle düzenleyin", "Organize chats into custom folders")) },
                         leadingContent = { Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
-                        modifier = Modifier.clickable { subPage = ProfileSubPage.Folders },
+                        modifier = Modifier.clickable { setSubPage(ProfileSubPage.Folders) },
                     )
                 }
             }
@@ -1356,7 +1611,7 @@ fun ProfileAndSettingsScreen(
                         },
                         leadingContent = { Icon(Icons.Rounded.Palette, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
-                        modifier = Modifier.clickable { subPage = ProfileSubPage.Appearance },
+                        modifier = Modifier.clickable { setSubPage(ProfileSubPage.Appearance) },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
@@ -1364,7 +1619,7 @@ fun ProfileAndSettingsScreen(
                         supportingContent = { Text(trEnNow("Önizleme gizliliği ve titreşim", "Preview privacy and vibration")) },
                         leadingContent = { Icon(Icons.Rounded.Notifications, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
-                        modifier = Modifier.clickable { subPage = ProfileSubPage.Notifications },
+                        modifier = Modifier.clickable { setSubPage(ProfileSubPage.Notifications) },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
@@ -1372,7 +1627,7 @@ fun ProfileAndSettingsScreen(
                         supportingContent = { Text(trEnNow("Kaybolan mesajlar, uygulama gizleme, kilitleme", "Disappearing messages, camouflage, vault lock")) },
                         leadingContent = { Icon(Icons.Rounded.Security, contentDescription = null, tint = ext.verifiedGreen) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
-                        modifier = Modifier.clickable { subPage = ProfileSubPage.PrivacyAndSecurity },
+                        modifier = Modifier.clickable { setSubPage(ProfileSubPage.PrivacyAndSecurity) },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
@@ -1380,7 +1635,7 @@ fun ProfileAndSettingsScreen(
                         supportingContent = { Text(trEnNow("Çevrimdışı şifreli yedek oluştur ve geri yükle", "Create and restore offline encrypted .shdw backups")) },
                         leadingContent = { Icon(Icons.Rounded.CloudUpload, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
-                        modifier = Modifier.clickable { subPage = ProfileSubPage.StorageAndBackup },
+                        modifier = Modifier.clickable { setSubPage(ProfileSubPage.StorageAndBackup) },
                     )
                 }
             }

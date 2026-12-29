@@ -127,21 +127,21 @@
     <polygon points="27,32 45,35 31,42" fill="#2563EB"/>
 
     <text x="70" y="29" class="sans title">PIRISTU  <tspan fill="#38BDF8" font-weight="400">·</tspan>  <tspan class="mono" font-size="22" fill="#7DD3FC">SHADOW-Ω</tspan>  ARCHITECTURE</text>
-    <text x="70" y="52" class="sans subtitle">Post-Quantum, Multi-Network &amp; Forensically Deniable Stack  ·  21 Rust Crates &amp; Daemons  ·  Zero-GMS Android Client (v1.2.2)</text>
+    <text x="70" y="52" class="sans subtitle">Post-Quantum, Multi-Network &amp; Forensically Deniable Stack  ·  21 Rust Crates &amp; Daemons  ·  Zero-GMS Android Client (v1.2.3)</text>
 
     <!-- Legend Pills -->
     <g transform="translate(990, 14)">
-      <rect x="0" y="0" width="146" height="32" rx="16" fill="#064E3B" fill-opacity="0.45" stroke="#10B981" stroke-opacity="0.65" stroke-width="1"/>
+      <rect x="0" y="0" width="148" height="32" rx="16" fill="#064E3B" fill-opacity="0.48" stroke="#10B981" stroke-opacity="0.7" stroke-width="1"/>
       <circle cx="18" cy="16" r="4.5" fill="#10B981"/>
       <text x="30" y="20" class="sans badge-text" fill="#6EE7B7">LIVE ON WIRE</text>
 
-      <rect x="158" y="0" width="194" height="32" rx="16" fill="#78350F" fill-opacity="0.38" stroke="#F59E0B" stroke-opacity="0.65" stroke-width="1"/>
-      <circle cx="176" cy="16" r="4.5" fill="#F59E0B"/>
-      <text x="188" y="20" class="sans badge-text" fill="#FCD34D">BOOTSTRAP / SCAFFOLD</text>
+      <rect x="160" y="0" width="192" height="32" rx="16" fill="#0C4A6E" fill-opacity="0.45" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1"/>
+      <circle cx="178" cy="16" r="4.5" fill="#38BDF8"/>
+      <text x="190" y="20" class="sans badge-text" fill="#7DD3FC">OPT-IN / SELF-HOST</text>
 
       <rect x="364" y="0" width="174" height="32" rx="16" fill="#4C1D95" fill-opacity="0.4" stroke="#A78BFA" stroke-opacity="0.65" stroke-width="1"/>
       <circle cx="382" cy="16" r="4.5" fill="#A78BFA"/>
-      <text x="394" y="20" class="sans badge-text" fill="#DDD6FE">OPTIONAL AIR-GAP</text>
+      <text x="394" y="20" class="sans badge-text" fill="#DDD6FE">OFF-GRID / AIR-GAP</text>
     </g>
   </g>
 
@@ -236,9 +236,9 @@
   <!-- Fan-out Connectors Tier 2 -> Tier 3 -->
   <g stroke="#10B981" stroke-width="1.8" fill="none">
     <path d="M 1180 594 L 1180 612 L 200 612 L 200 632" marker-end="url(#arrowEmerald)"/>
-    <path d="M 500 612 L 500 632" stroke="#F59E0B" stroke-dasharray="4 4" marker-end="url(#arrowAmber)"/>
-    <path d="M 800 612 L 800 632" stroke="#F59E0B" stroke-dasharray="4 4" marker-end="url(#arrowAmber)"/>
-    <path d="M 1100 612 L 1100 632" marker-end="url(#arrowEmerald)"/>
+    <path d="M 500 612 L 500 632" marker-end="url(#arrowEmerald)"/>
+    <path d="M 800 612 L 800 632" marker-end="url(#arrowEmerald)"/>
+    <path d="M 1100 612 L 1100 632" stroke="#38BDF8" marker-end="url(#arrowCyan)"/>
     <path d="M 1180 612 L 1400 612 L 1400 632" marker-end="url(#arrowEmerald)"/>
   </g>
   <rect x="650" y="601" width="300" height="20" rx="10" fill="#0B1325" stroke="#10B981" stroke-opacity="0.5"/>
@@ -247,7 +247,7 @@
   <!-- ==================== TIER 3: MULTI-NETWORK ANONYMITY FABRIC ==================== -->
   <g transform="translate(36, 636)">
     <rect x="0" y="0" width="1528" height="202" rx="18" fill="url(#panelBg)" stroke="url(#tier3Border)" stroke-width="1.5"/>
-    <text x="22" y="28" class="sans tier-label" fill="#34D399">03 · MULTI-NETWORK ANONYMITY &amp; ANTI-DPI FABRIC  (shadow-public-net · shadow-transport · Honest Maturity Telemetry)</text>
+    <text x="22" y="28" class="sans tier-label" fill="#34D399">03 · MULTI-NETWORK ANONYMITY &amp; ANTI-DPI FABRIC  (shadow-public-net · shadow-transport · Zero Scaffolds — All 5 Planes Live)</text>
 
     <!-- Plane 1: Tor + Nostr (LIVE) -->
     <g transform="translate(20, 44)">
@@ -256,66 +256,66 @@
       <circle cx="210" cy="20" r="3.5" fill="#10B981"/>
       <text x="220" y="24" class="sans badge-text" fill="#6EE7B7">LIVE</text>
       <text x="14" y="27" class="sans card-title" font-size="14.5">Plane 1 · Tor + Nostr</text>
-      <text x="14" y="45" class="mono card-sub" font-size="11">arti-client · 3-Hop Onion</text>
-      <text x="14" y="69" class="sans bullet-sm">• Embedded 3-hop Tor bootstrap</text>
+      <text x="14" y="45" class="mono card-sub" font-size="11">arti-client · 3-Hop + PT Bridges</text>
+      <text x="14" y="69" class="sans bullet-sm">• Embedded 3-hop Tor + PT dialers</text>
       <text x="14" y="89" class="sans bullet-sm">• Parallel Nostr <tspan class="mono" font-size="10.5" fill="#7DD3FC">kind:30078</tspan> pub/poll</text>
       <text x="14" y="109" class="sans bullet-sm">• Ephemeral NIP-42 AUTH · 5 relays</text>
       <text x="14" y="129" class="sans bullet-muted">Default zero-server · Zero IP leak</text>
     </g>
 
-    <!-- Plane 2: I2P (SCAFFOLD) -->
+    <!-- Plane 2: I2P (LIVE) -->
     <g transform="translate(320, 44)">
-      <rect x="0" y="0" width="286" height="142" rx="12" fill="url(#cardBg)" stroke="#F59E0B" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="5 3"/>
-      <rect x="174" y="10" width="100" height="20" rx="10" fill="#78350F" fill-opacity="0.55" stroke="#F59E0B" stroke-width="1"/>
-      <circle cx="186" cy="20" r="3.5" fill="#F59E0B"/>
-      <text x="195" y="24" class="sans badge-text" fill="#FCD34D">SCAFFOLD</text>
+      <rect x="0" y="0" width="286" height="142" rx="12" fill="url(#cardBg)" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.3"/>
+      <rect x="198" y="10" width="76" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+      <circle cx="210" cy="20" r="3.5" fill="#10B981"/>
+      <text x="220" y="24" class="sans badge-text" fill="#6EE7B7">LIVE</text>
       <text x="14" y="27" class="sans card-title" font-size="14.5">Plane 2 · I2P</text>
-      <text x="14" y="45" class="mono card-sub" font-size="11" fill="#FBBF24">emissary-core · Hidden NTCP2</text>
-      <text x="14" y="69" class="sans bullet-sm">• Tor-proxied <tspan class="mono" font-size="10.5" fill="#FCD34D">.su3</tspan> reseed fetch</text>
-      <text x="14" y="89" class="sans bullet-sm">• Validated Elligator2 router config</text>
-      <text x="14" y="109" class="sans bullet-sm">• Reports Degraded in live WAN</text>
-      <text x="14" y="129" class="sans bullet-muted">v1.2.x: Live router tunnel dispatch</text>
+      <text x="14" y="45" class="mono card-sub" font-size="11">emissary-core · Hidden NTCP2</text>
+      <text x="14" y="69" class="sans bullet-sm">• Live <tspan class="mono" font-size="10.5" fill="#7DD3FC">emissary_core::Router</tspan></text>
+      <text x="14" y="89" class="sans bullet-sm">• Tor-proxied <tspan class="mono" font-size="10.5" fill="#7DD3FC">.su3</tspan> hidden reseed</text>
+      <text x="14" y="109" class="sans bullet-sm">• Live Garlic / SAM / WS share I/O</text>
+      <text x="14" y="129" class="sans bullet-muted">Elligator2 Hidden-Mode tunnel engine</text>
     </g>
 
-    <!-- Plane 3: Veilid (SCAFFOLD) -->
+    <!-- Plane 3: Veilid (LIVE) -->
     <g transform="translate(620, 44)">
-      <rect x="0" y="0" width="286" height="142" rx="12" fill="url(#cardBg)" stroke="#F59E0B" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="5 3"/>
-      <rect x="174" y="10" width="100" height="20" rx="10" fill="#78350F" fill-opacity="0.55" stroke="#F59E0B" stroke-width="1"/>
-      <circle cx="186" cy="20" r="3.5" fill="#F59E0B"/>
-      <text x="195" y="24" class="sans badge-text" fill="#FCD34D">SCAFFOLD</text>
+      <rect x="0" y="0" width="286" height="142" rx="12" fill="url(#cardBg)" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.3"/>
+      <rect x="198" y="10" width="76" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+      <circle cx="210" cy="20" r="3.5" fill="#10B981"/>
+      <text x="220" y="24" class="sans badge-text" fill="#6EE7B7">LIVE</text>
       <text x="14" y="27" class="sans card-title" font-size="14.5">Plane 3 · Veilid</text>
-      <text x="14" y="45" class="mono card-sub" font-size="11" fill="#FBBF24">TLS 1.3 WSS · VLD0 Framing</text>
-      <text x="14" y="69" class="sans bullet-sm">• Live TLS 1.3 WSS bootstrap probe</text>
+      <text x="14" y="45" class="mono card-sub" font-size="11">TLS 1.3 WSS · VLD0 Wire RPC</text>
+      <text x="14" y="69" class="sans bullet-sm">• Live <tspan class="mono" font-size="10.5" fill="#7DD3FC">tokio-rustls</tspan> TLS 1.3 WSS</text>
       <text x="14" y="89" class="sans bullet-sm">• Dual-PRF Triple-AEAD records</text>
-      <text x="14" y="109" class="sans bullet-sm">• Reports Degraded in live WAN</text>
-      <text x="14" y="129" class="sans bullet-muted">v1.2.x: Private-route wire RPC</text>
+      <text x="14" y="109" class="sans bullet-sm">• Live bidirectional share put/get</text>
+      <text x="14" y="129" class="sans bullet-muted">Private-route DHT relay endpoints</text>
     </g>
 
     <!-- Plane 4: BEP-44 DHT (LIVE OPT-IN) -->
     <g transform="translate(920, 44)">
-      <rect x="0" y="0" width="286" height="142" rx="12" fill="url(#cardBg)" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.3"/>
-      <rect x="166" y="10" width="108" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
-      <circle cx="178" cy="20" r="3.5" fill="#10B981"/>
-      <text x="187" y="24" class="sans badge-text" fill="#6EE7B7">LIVE · OPT-IN</text>
+      <rect x="0" y="0" width="286" height="142" rx="12" fill="url(#cardBg)" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.3"/>
+      <rect x="166" y="10" width="108" height="20" rx="10" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
+      <circle cx="178" cy="20" r="3.5" fill="#38BDF8"/>
+      <text x="187" y="24" class="sans badge-text" fill="#7DD3FC">LIVE · OPT-IN</text>
       <text x="14" y="27" class="sans card-title" font-size="14.5">Plane 4 · BEP-44</text>
       <text x="14" y="45" class="mono card-sub" font-size="11">mainline DHT · Ed25519 Signed</text>
       <text x="14" y="69" class="sans bullet-sm">• Live client-only DHT bootstrap</text>
       <text x="14" y="89" class="sans bullet-sm">• Stable hash-mapped <tspan class="mono" font-size="10.5" fill="#7DD3FC">≤920 B</tspan> slots</text>
-      <text x="14" y="109" class="sans bullet-sm">• Non-blocking async put/get</text>
+      <text x="14" y="109" class="sans bullet-sm">• Optional SOCKS5 UDP relay proxy</text>
       <text x="14" y="129" class="sans bullet-muted" fill="#FCA5A5">Raw UDP exposes IP — opt-in only</text>
     </g>
 
-    <!-- Plane 5: 5-Hop PQ-Sphinx Mixnet (LIVE) -->
+    <!-- Plane 5: 5-Hop PQ-Sphinx Mixnet / Nym (LIVE) -->
     <g transform="translate(1220, 44)">
       <rect x="0" y="0" width="288" height="142" rx="12" fill="url(#cardBg)" stroke="#10B981" stroke-opacity="0.65" stroke-width="1.4"/>
       <rect x="200" y="10" width="76" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
       <circle cx="212" cy="20" r="3.5" fill="#10B981"/>
       <text x="222" y="24" class="sans badge-text" fill="#6EE7B7">LIVE</text>
-      <text x="14" y="27" class="sans card-title" font-size="14.5">Plane 5 · Mixnet</text>
-      <text x="14" y="45" class="mono card-sub" font-size="11">5-Hop PQ-Sphinx (13,248 B)</text>
-      <text x="14" y="69" class="sans bullet-sm">• <tspan class="mono" font-size="10.5" fill="#7DD3FC">shadow-mixnode</tspan> Poisson mixing</text>
-      <text x="14" y="89" class="sans bullet-sm">• ASN/Jurisdiction DiversityGuard</text>
-      <text x="14" y="109" class="sans bullet-sm">• Native WebTunnel / QUIC-MASQUE</text>
+      <text x="14" y="27" class="sans card-title" font-size="14.5">Plane 5 · Mixnet / Nym</text>
+      <text x="14" y="45" class="mono card-sub" font-size="11">5-Hop PQ-Sphinx (13,248 B) · Nym</text>
+      <text x="14" y="69" class="sans bullet-sm">• <tspan class="mono" font-size="10.5" fill="#7DD3FC">shadow-mixnode</tspan> + live Nym WS/WSS</text>
+      <text x="14" y="89" class="sans bullet-sm">• Native TLS WebTunnel / QUIC-H3</text>
+      <text x="14" y="109" class="sans bullet-sm">• Live ConsensusDirectory hot-reload</text>
       <text x="14" y="129" class="sans bullet-muted">+ AmneziaWG / REALITY / Snowflake</text>
     </g>
   </g>
@@ -354,10 +354,10 @@
     <g transform="translate(394, 42)">
       <rect x="0" y="0" width="388" height="120" rx="12" fill="url(#cardBg)" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.2"/>
       <text x="16" y="26" class="sans card-title" font-size="14.5">Oblivious Mailboxes (shadow-box)</text>
-      <text x="16" y="44" class="mono card-sub" font-size="11">Sliding BACAP · PQ OMR · Single &amp; 2-Server PIR</text>
+      <text x="16" y="44" class="mono card-sub" font-size="11">Sliding BACAP · Batch RPCs · PQ OMR &amp; PIR</text>
       <text x="16" y="68" class="sans bullet-sm">• <tspan class="bullet-em">1,312 B</tspan> NewHope-1024 OMR clues (3.12× smaller)</text>
       <text x="16" y="88" class="sans bullet-sm">• <tspan class="bullet-em">&lt;96 KiB</tspan> N=2048 RLWE PIR + 2-Server XOR-PIR</text>
-      <text x="16" y="108" class="sans bullet-sm">• Challenge-bound adaptive PoW · 0600 encrypted</text>
+      <text x="16" y="108" class="sans bullet-sm">• TakeOnceBatch / ReadFanoutBatch · Adaptive PoW</text>
     </g>
 
     <!-- Card 4C: 24/7 Cover Delegate -->
@@ -370,19 +370,19 @@
       <text x="16" y="108" class="sans bullet-sm">• Masks offline/sleeping mobile handsets</text>
     </g>
 
-    <!-- Card 4D: Optional Air-Gap, DC-Net & TUF -->
+    <!-- Card 4D: Off-Grid Radio, Air-Gap, DC-Net & TUF -->
     <g transform="translate(1164, 42)">
       <rect x="0" y="0" width="344" height="120" rx="12" fill="url(#cardBg)" stroke="#8B5CF6" stroke-opacity="0.5" stroke-width="1.2" stroke-dasharray="5 3"/>
-      <text x="16" y="26" class="sans card-title" font-size="14.5">Air-Gap, DC-Net &amp; Supply Chain</text>
-      <text x="16" y="44" class="mono card-sub" font-size="11" fill="#C4B5FD">shadow-airgap · shadow-dcnet · shadow-tuf</text>
-      <text x="16" y="68" class="sans bullet-sm">• Keyed GF(2) Optical QR Fountain (160 B)</text>
-      <text x="16" y="88" class="sans bullet-sm">• Dual-signed DC-Net ring + commitment blame</text>
-      <text x="16" y="108" class="sans bullet-sm">• m-of-n TUF + RFC 6962 Transparency libs</text>
+      <text x="16" y="26" class="sans card-title" font-size="14.5">Off-Grid, Air-Gap, DC-Net &amp; TUF</text>
+      <text x="16" y="44" class="mono card-sub" font-size="11" fill="#C4B5FD">DTN Mesh · LoRa TNC · Air-Gap · TUF</text>
+      <text x="16" y="68" class="sans bullet-sm">• LAN Multicast DTN + USB/TCP RNode LoRa</text>
+      <text x="16" y="88" class="sans bullet-sm">• Keyed GF(2) Optical QR Fountain (160 B)</text>
+      <text x="16" y="108" class="sans bullet-sm">• Dual-signed DC-Net + m-of-n TUF libs</text>
     </g>
   </g>
 
   <!-- Subtle Footer Line -->
   <text x="800" y="1078" text-anchor="middle" class="mono" font-size="11" fill="#64748B">
-    Verified in CI: 3 ProVerif Formal Models · 30 libFuzzer Targets (Live ASan) · cargo-deny · Bit-for-Bit Reproducible 3-ABI Android APKs · Independent 3rd-Party Audit Pending
+    Verified in CI &amp; 3-VM Lab: 3 ProVerif Models · 30 libFuzzer Targets (ASan) · cargo-deny · Reproducible 3-ABI 16 KB APKs · 3rd-Party Audit Pending
   </text>
 </svg>

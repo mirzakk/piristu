@@ -721,8 +721,8 @@ impl WebTunnelTlsObfuscator {
     }
 
     /// Write a native RFC 6455 binary WebSocket frame directly onto `stream` (NO extra 4-byte length prefix!).
-    pub async fn write_native_ws_frame(
-        stream: &mut TcpStream,
+    pub async fn write_native_ws_frame<S: AsyncWrite + Unpin>(
+        stream: &mut S,
         payload: &[u8],
         client_masked: bool,
     ) -> Result<(), ShadowError> {
@@ -764,12 +764,16 @@ impl WebTunnelTlsObfuscator {
                 .await
                 .map_err(|e| ShadowError::Transport(e.to_string()))?;
         }
+        stream
+            .flush()
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
         Ok(())
     }
 
     /// Read a native RFC 6455 binary WebSocket frame directly from `stream` enforcing `max_len` BEFORE allocation!
-    pub async fn read_native_ws_frame(
-        stream: &mut TcpStream,
+    pub async fn read_native_ws_frame<S: AsyncRead + Unpin>(
+        stream: &mut S,
         max_len: usize,
         expect_masked: bool,
     ) -> Result<Vec<u8>, ShadowError> {
@@ -1194,6 +1198,68 @@ impl RealTlsWebTunnel {
         Ok((Arc::new(server_cfg), Arc::new(client_cfg)))
     }
 
+    /// Build a TLS 1.3 client config for outer TLS/QUIC wire camouflage when the **inner** stream
+    /// is unconditionally authenticated by pinned Post-Quantum `PQ-Noise IKpsk2 + ML-KEM-1024 + X25519`
+    /// (`PqNoisePublicIdentity`). Verifies genuine TLS 1.3 handshake signatures (`ring`) so the outer
+    /// transport cannot be downgraded while eliminating PKI/CA trust assumptions!
+    #[allow(deprecated)]
+    pub fn build_inner_pq_authenticated_client_tls(
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Arc<rustls::ClientConfig>, ShadowError> {
+        #[derive(Debug)]
+        struct InnerPqNoiseCertVerifier {
+            algs: rustls::crypto::WebPkiSupportedAlgorithms,
+        }
+        impl rustls::client::danger::ServerCertVerifier for InnerPqNoiseCertVerifier {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                // Server identity is pinned and mutually authenticated by inner PQ-Noise IKpsk2 + ML-KEM-1024!
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                // TLS 1.2 is strictly forbidden (`with_protocol_versions(&[&TLS13])`).
+                Err(rustls::Error::PeerIncompatible(
+                    rustls::PeerIncompatible::Tls12NotOffered,
+                ))
+            }
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.algs.supported_schemes()
+            }
+        }
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let algs = provider.signature_verification_algorithms;
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| ShadowError::Transport(format!("rustls TLS 1.3 inner-PQ client: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InnerPqNoiseCertVerifier { algs }))
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = alpn_protocols;
+        Ok(Arc::new(client_cfg))
+    }
+
     fn compute_cookie_token(&self, ws_key: &str) -> String {
         let mac = dual_prf_keyed_mac_32(
             &self.bridge_secret,
@@ -1382,6 +1448,34 @@ impl RealTlsWebTunnel {
             .map_err(|e| ShadowError::Transport(format!("TLS 1.3 accept failed: {e}")))?;
         self.server_upgrade_io(&mut tls).await?;
         Ok(tls)
+    }
+
+    /// Perform an unauthenticated active-censor HTTP/1.1 `GET /` probe over TLS 1.3 to verify
+    /// decoy HTML 200 deflection (`NET-02`).
+    pub async fn probe_active_decoy_response(
+        addr: &str,
+        sni_host: &str,
+    ) -> Result<String, ShadowError> {
+        let cli_tls = Self::build_inner_pq_authenticated_client_tls(vec![b"http/1.1".to_vec()])?;
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|e| ShadowError::Transport(format!("TLS decoy probe connect: {e}")))?;
+        let sn = ServerName::try_from(sni_host.to_string())
+            .map_err(|_| ShadowError::Transport("invalid probe SNI".into()))?;
+        let mut tls = tokio_rustls::TlsConnector::from(cli_tls)
+            .connect(sn, tcp)
+            .await
+            .map_err(|e| ShadowError::Transport(format!("TLS decoy probe handshake: {e}")))?;
+        let req = format!("GET / HTTP/1.1\r\nHost: {sni_host}\r\nConnection: close\r\n\r\n");
+        tls.write_all(req.as_bytes())
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        tls.flush()
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        let mut buf = Vec::new();
+        let _ = tls.read_to_end(&mut buf).await;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 }
 

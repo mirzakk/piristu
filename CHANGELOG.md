@@ -4,6 +4,33 @@ All notable changes to **Piristu** (`SHADOW-Ω`) will be documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-29
+
+### Added (Zero Scaffolds — All 5 Anonymity Planes, Native Transports & Off-Grid Radio Live Wired)
+- **Plane 1 — Live Pluggable Transport Bridge Dialers (`shadow-public-net::pt_bridge`, `tor_plane`):**
+  - Added in-process live PT dialer proxy supporting `WebTunnel`, `obfs4`, `Snowflake`, and custom Arti bridge lines alongside embedded 3-hop `arti-client` Tor + parallel Nostr NIP-42 `AUTH` dead-drops.
+- **Plane 2 — Live Embedded I2P Router (`shadow-public-net::i2p_runtime`, `i2p_plane`):**
+  - Eliminated the Plane 2 scaffold by wiring a live background `emissary_core::Router` Hidden-Mode NTCP2 Elligator2 engine with Tor-proxied `.su3` hidden reseed parsing (`extract_router_infos_from_su3`) and live Garlic / SAM / WebSocket share publish & fetch.
+- **Plane 3 — Live Veilid TLS 1.3 WSS Wire RPC (`shadow-public-net::veilid_plane`):**
+  - Eliminated the Plane 3 scaffold with live `tokio-rustls` TLS 1.3 WSS/WS connections, `DualPRF` Triple-AEAD `VLD0` record framing, bidirectional `VLD0_PUT`/`VLD0_GET` RPCs, and a self-hostable `spawn_veilid_ws_dht_server` endpoint in `shadow-mixnode`.
+- **Plane 4 — Optional SOCKS5 UDP Proxy for Mainline BEP-44 (`shadow-public-net::bep44_plane`):**
+  - Added optional `socks5_udp_proxy` tunneling alongside non-blocking `mainline::Dht` Ed25519 mutable slot publishing.
+- **Plane 5 — Live Nym Sphinx Gateway Client & Native Transports (`shadow-public-net::nym_plane`, `shadow-transport`, `servers/*`):**
+  - Wired live RFC 6455 WS/WSS Nym Sphinx gateway deposit/fetch (`NymOrClusterPlane` + `spawn_nym_ws_gateway_server`), native RFC 6455 TLS 1.3 WebTunnel (`RealTlsWebTunnel` with active-probe `HTTP/1.1 200 OK` HTML deflection), and native RFC 9000 UDP `quinn` QUIC/H3 MASQUE (`RealQuicMasqueEndpoint`) directly into `LiveNetworkMixnetFabric`, `shadow-mixnode`, `shadow-box`, and `shadow-delegate`.
+- **Off-Grid LAN Multicast DTN Mesh & Live RNode Sub-GHz LoRa TNC (`OfflineDtnMeshManager.kt`, `RNodeLoraTransport.kt`, `OmegaDefenseScreen.kt`):**
+  - Added live UDP `:47788` LAN Multicast DTN store-and-forward mesh (`OfflineDtnMeshManager`) and live USB-OTG / TCP-KISS RNode Sub-GHz LoRa RS-FEC TNC transport (`RNodeLoraTransport`) wired end-to-end into Piristu Shield (`Ω`).
+
+### Fixed & Hardened (5-Stage 3-VM Interactive Real-Human Check-Up & Debug Trace Audit)
+- **Server-Side Batch Mailbox RPCs & HoL-Free Mixnet Dispatch (`shadow-box`, `shadow-core::live_network`):**
+  - Added `TakeOnceBatch` / `ReadFanoutBatch` RPCs (cutting 64-epoch poll latency from `104 s` to `67 ms`) and concurrent non-blocking `LiveNetworkMixnetFabric` task dispatch; excluded ephemeral control frames from `unacked_outbound`.
+- **Live `ConsensusDirectory` Hot-Reload & Deterministic RFC 9420 `LeaveProposal` (`shadow-directory`, `shadow-crypto::mls`, `shadow-core`):**
+  - Separated `LiveMixNodeEndpoint.noise_static_x25519_pk` from Sphinx hybrid KEM keys to fix PQ-Noise key conflation during live `ConsensusDirectory` mixnode hot-reload (covered by a permanent E2E regression test in `live_network_e2e.rs`).
+  - Implemented deterministic designated-committer RFC 9420 `LeaveProposal` convergence with 60 s ranked failover and previous-epoch rollback polling to prevent group split-brain.
+- **Android 13+ Streaming CDR, Fast Forensic Shred & Zero-Leak Debug Tracing (`IsolatedCdrService.kt`, `VaultSessionManager.kt`, `ShadowDebugTrace.kt`, `BestEffort.kt`, `ProfileAndSettingsScreen.kt`):**
+  - Upgraded `IsolatedCdrService` to stream up to 64 MiB media via `ParcelFileDescriptor` across `android:isolatedProcess="true"`; cut `VaultSessionManager` forensic overwrite shred time from 4+ min to `<250 ms` using buffered chunk writes + `fsync`; added `.killpill` / `.json` file import for 66–133 KB SLH-DSA kill-pills; ensured `BestEffort.kt` rethrows `CancellationException`; and added Debug-only `PiristuTrace` instrumentation verified to emit **`0`** lines in R8 Release builds (`PIRISTU_TRACE_RELEASE_COUNT=0`).
+- **Permanent Zero-Scaffold Policy (`AGENTS.md`, `.agents/rules/piristu-zero-scaffold-policy.md`):**
+  - Codified permanent zero-scaffold, zero-feature-removal, and multi-VM + R8 release verification standards for the repository.
+
 ## [1.2.2] - 2026-12-28
 
 ### Fixed & Hardened (Zero Kotlin 2.5 Compiler Warnings & Coroutine Cancellation Safety)

@@ -12,6 +12,7 @@ workspace = true
 blake3.workspace = true
 getrandom.workspace = true
 postcard.workspace = true
+rustls.workspace = true
 serde.workspace = true
 shadow-aont.workspace = true
 shadow-box.workspace = true

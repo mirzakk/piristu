@@ -314,7 +314,7 @@ object AudioCbrEngine {
                         track.write(pcm, 0, pcm.size)
                         pcm.fill(0)
                     } else {
-                        delay(100L)
+                        delay(200L)
                     }
                 }
             } finally {

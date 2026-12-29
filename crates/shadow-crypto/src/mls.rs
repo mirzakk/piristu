@@ -1546,6 +1546,52 @@ impl PqMlsGroupState {
         self.build_standard_commit(actor_identity, dual_signer, action, Some(leaving_leaf))
     }
 
+    /// Verify a `PqMlsLeaveProposal` against the current epoch without mutating group state.
+    pub fn verify_leave_proposal(&self, proposal: &PqMlsLeaveProposal) -> Result<(), ShadowError> {
+        self.verify_leave_proposal_against_epoch(proposal, self.epoch, self.self_leaf_index)
+    }
+
+    /// Deterministic priority rank (`0` = primary designated committer, `1..` = staggered failover)
+    /// among remaining members after `leaving_leaf_index` departs (`Owner < Admin < Member`, then
+    /// ascending `leaf_index`). Prevents 3+-member async mixnet split-brain when multiple members
+    /// observe the same `LeaveProposal` simultaneously while preserving automatic failover if rank 0
+    /// is offline!
+    pub fn leave_committer_rank(&self, leaving_leaf_index: u32) -> Option<usize> {
+        let mut remaining: Vec<(u8, u32)> = self
+            .members
+            .values()
+            .filter(|m| m.leaf_index != leaving_leaf_index)
+            .map(|m| {
+                let role_ord = match m.role {
+                    GroupRole::Owner => 0u8,
+                    GroupRole::Admin => 1u8,
+                    GroupRole::Member => 2u8,
+                };
+                (role_ord, m.leaf_index)
+            })
+            .collect();
+        remaining.sort_unstable();
+        remaining
+            .iter()
+            .position(|(_, leaf)| *leaf == self.self_leaf_index)
+    }
+
+    /// Return the previous epoch's `(mailbox_id, epoch_secret)` while inside the 120s concurrent-commit
+    /// rollback window so async mixnet polling can deterministically converge split non-removal commits.
+    /// Always returns `None` after `RemoveMember`/`LeaveGroup` (`MLS-05` invariant preserved!).
+    pub fn rollback_mailbox_target(&self) -> Option<(BlindedEpochId, SecretBytes<32>)> {
+        let now = current_unix_secs().ok()?;
+        if now > self.pre_epoch_rollback_expires_unix {
+            return None;
+        }
+        let prev_snap = self.pre_epoch_rollback.as_deref()?;
+        let prev = PqMlsGroupState::from_snapshot(prev_snap.clone());
+        Some((
+            prev.current_mailbox_epoch_id(),
+            prev.current_epoch_secret_key(),
+        ))
+    }
+
     fn verify_leave_proposal_against_epoch(
         &self,
         proposal: &PqMlsLeaveProposal,

@@ -441,7 +441,16 @@ async fn live_5hop_pq_sphinx_mixnode_cluster_and_directory_consensus_e2e() {
             .iter()
             .map(LiveMixNodeEndpoint::descriptor)
             .collect::<Vec<MixNodeDescriptor>>(),
-        live_mix_endpoints: Vec::new(),
+        live_mix_endpoints: mix_eps
+            .iter()
+            .map(|ep| shadow_directory::LiveMixNodeEndpoint {
+                descriptor: ep.descriptor(),
+                socket_addr: ep.addr.clone(),
+                noise_static_x25519_pk: ep.public_identity.noise_x25519_pk,
+                sphinx_x25519_pk: ep.public_identity.hybrid_kem_pk.x25519,
+                sphinx_mlkem1024_pk: ep.public_identity.hybrid_kem_pk.ml_kem_1024.clone(),
+            })
+            .collect(),
         box_replicas: Vec::new(),
         delegate_nodes: Vec::new(),
         bridges: Vec::new(),
@@ -524,6 +533,16 @@ async fn live_5hop_pq_sphinx_mixnode_cluster_and_directory_consensus_e2e() {
         .unwrap();
     assert_eq!(verified_ep, 42);
     assert_eq!(alice.omega_defense_status().verified_directory_epoch, 42);
+
+    // Re-fetch immediately AFTER mixnode hot-reload to prove BOTH Noise static X25519 AND Sphinx Hybrid KEM X25519 keys survived intact!
+    let up_to_date_ep = alice
+        .fetch_and_verify_live_consensus_directory(
+            vec![auth0.public.clone(), auth1.public.clone()],
+            2,
+            0,
+        )
+        .unwrap();
+    assert_eq!(up_to_date_ep, 42);
 
     // Pair Alice & Bob and send a real DM routed through ALL 5 Poisson-delayed PQ-Sphinx mixnodes!
     let inv = bob.create_contact_invite().unwrap();

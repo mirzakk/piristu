@@ -303,6 +303,18 @@ pub struct PublicNetConfig {
     pub local_simulation_only: bool,
     /// Optional directory for persistent Tor/I2P consensus cache (strictly zero user identity!).
     pub cache_dir: Option<String>,
+    /// Optional I2P Garlic dead-drop relay URLs (`ws://` or `wss://`) paired with Plane 2 `emissary-core`.
+    #[serde(default)]
+    pub i2p_garlic_relays: Vec<String>,
+    /// Optional SOCKS5 UDP proxy endpoint for masking Plane 4 Mainline BEP-44 raw UDP IP.
+    #[serde(default)]
+    pub socks5_udp_proxy: Option<String>,
+    /// Optional Peer-Assisted `ShadowMixChain` relay descriptors (2-3 hop PQ-Sphinx Poisson delay).
+    #[serde(default)]
+    pub peer_mix_relays: Vec<crate::shadow_mix_chain::PeerRelayDescriptor>,
+    /// Optional Delayed-Release Pre-Loading jitter window `(min_ms, max_ms)` (`(0, 0)` = immediate).
+    #[serde(default)]
+    pub delayed_release_window_ms: (u64, u64),
 }
 
 impl Default for PublicNetConfig {
@@ -330,6 +342,10 @@ impl Default for PublicNetConfig {
             stagger_max_secs: 45,
             local_simulation_only: false,
             cache_dir: None,
+            i2p_garlic_relays: Vec::new(),
+            socks5_udp_proxy: None,
+            peer_mix_relays: Vec::new(),
+            delayed_release_window_ms: (0, 0),
         }
     }
 }

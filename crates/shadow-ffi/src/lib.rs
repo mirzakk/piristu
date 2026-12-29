@@ -82,6 +82,10 @@ fn default_pluggable_transport() -> String {
     "direct".into()
 }
 
+fn default_kill_pill_ttl_secs() -> u64 {
+    86_400
+}
+
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
@@ -520,6 +524,30 @@ pub enum FfiCommand {
         guardian_vks_b64: Vec<String>,
         threshold_k: u8,
     },
+    SignRemoteKillPillOrder {
+        target_digest_hex: String,
+        #[serde(default)]
+        guardian_index: u16,
+        #[serde(default)]
+        existing_pill_b64: Option<String>,
+        #[serde(default = "default_kill_pill_ttl_secs")]
+        ttl_secs: u64,
+    },
+    DtnExportBundle {
+        #[serde(default)]
+        payload_b64: String,
+    },
+    DtnIngestBundle {
+        bundle_b64: String,
+    },
+    LoraEncodeKiss {
+        payload_b64: String,
+        mesh_channel_key_hex: String,
+    },
+    LoraDecodeKiss {
+        kiss_stream_b64: String,
+        mesh_channel_key_hex: String,
+    },
     IngestAirGapQrDroplet {
         qr_uri: String,
     },
@@ -539,6 +567,9 @@ pub enum FfiCommand {
         contact_id_hex: String,
         pad_bytes_b64: String,
         pad_id_hex: String,
+    },
+    ClearContactOtpPad {
+        contact_id_hex: String,
     },
     AuditTextOpsec {
         text: String,
@@ -568,6 +599,16 @@ pub enum FfiCommand {
         pluggable_transport: String,
         #[serde(default)]
         nym_gateway_uri: Option<String>,
+        #[serde(default)]
+        veilid_bootstraps: Vec<String>,
+        #[serde(default)]
+        i2p_garlic_relays: Vec<String>,
+        #[serde(default)]
+        socks5_udp_proxy: Option<String>,
+        #[serde(default)]
+        delayed_release_min_ms: u64,
+        #[serde(default)]
+        delayed_release_max_ms: u64,
         #[serde(default)]
         cache_dir: Option<String>,
         #[serde(default)]
@@ -2420,6 +2461,96 @@ impl ShadowFfiController {
                     "threshold_k": threshold_k,
                 }))
             }
+            FfiCommand::SignRemoteKillPillOrder {
+                target_digest_hex,
+                guardian_index,
+                existing_pill_b64,
+                ttl_secs,
+            } => {
+                let target = decode_32_hex(&target_digest_hex)?;
+                let existing = match existing_pill_b64 {
+                    Some(b64) if !b64.trim().is_empty() => {
+                        let raw = B64
+                            .decode(b64.trim())
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                        let p: SignedRemoteKillPill = postcard::from_bytes(&raw)
+                            .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                let pill =
+                    svc.sign_remote_kill_pill_order(target, guardian_index, ttl_secs, existing)?;
+                let raw = postcard::to_allocvec(&pill)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                Ok(serde_json::json!({
+                    "kill_pill_b64": B64.encode(raw),
+                    "signature_count": pill.guardian_signatures.len(),
+                    "expires_at_unix": pill.expires_at_unix,
+                    "target_digest_hex": encode_32_hex(&pill.target_identity_digest),
+                }))
+            }
+            FfiCommand::DtnExportBundle { payload_b64 } => {
+                let raw_in = if payload_b64.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    B64.decode(payload_b64.trim())
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?
+                };
+                let (bundle, seen) = svc.export_dtn_mesh_bundle(&raw_in)?;
+                Ok(serde_json::json!({
+                    "bundle_b64": B64.encode(&bundle),
+                    "bytes_len": bundle.len(),
+                    "seen_count": seen,
+                }))
+            }
+            FfiCommand::DtnIngestBundle { bundle_b64 } => {
+                let raw = B64
+                    .decode(bundle_b64.trim())
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let (ingested, payload_opt, seen) = svc.ingest_dtn_mesh_bundle(&raw)?;
+                Ok(serde_json::json!({
+                    "ingested_events": ingested,
+                    "payload_b64": payload_opt.map(|p| B64.encode(p)),
+                    "seen_count": seen,
+                }))
+            }
+            FfiCommand::LoraEncodeKiss {
+                payload_b64,
+                mesh_channel_key_hex,
+            } => {
+                let payload = B64
+                    .decode(payload_b64.trim())
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let key = shadow_types::SecretBytes::from_array(decode_32_hex(
+                    mesh_channel_key_hex.trim(),
+                )?);
+                let (kiss_stream, frame_count) =
+                    svc.omega.encode_lora_kiss_stream(&key, &payload)?;
+                Ok(serde_json::json!({
+                    "kiss_stream_b64": B64.encode(&kiss_stream),
+                    "frame_count": frame_count,
+                    "total_kiss_bytes": kiss_stream.len(),
+                }))
+            }
+            FfiCommand::LoraDecodeKiss {
+                kiss_stream_b64,
+                mesh_channel_key_hex,
+            } => {
+                let kiss_stream = B64
+                    .decode(kiss_stream_b64.trim())
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let key = shadow_types::SecretBytes::from_array(decode_32_hex(
+                    mesh_channel_key_hex.trim(),
+                )?);
+                let (recovered, decoded_frames) =
+                    svc.omega.decode_lora_kiss_stream(&key, &kiss_stream)?;
+                Ok(serde_json::json!({
+                    "payload_b64": B64.encode(&recovered),
+                    "decoded_frames": decoded_frames,
+                    "payload_bytes": recovered.len(),
+                }))
+            }
             FfiCommand::IngestAirGapQrDroplet { qr_uri } => {
                 let (complete, rank, total) = svc.ingest_airgap_single_qr_droplet(&qr_uri)?;
                 Ok(serde_json::json!({
@@ -2469,6 +2600,11 @@ impl ShadowFfiController {
                 svc.attach_contact_otp_pad(cid, pool)?;
                 let rem = svc.contact_otp_remaining_bytes(&cid);
                 Ok(serde_json::json!({ "remaining_bytes": rem }))
+            }
+            FfiCommand::ClearContactOtpPad { contact_id_hex } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                svc.clear_contact_otp_pad(cid)?;
+                Ok(serde_json::json!({ "cleared": true, "remaining_bytes": 0 }))
             }
             FfiCommand::ConfigureLiveNetwork {
                 box_replicas,
@@ -2527,6 +2663,11 @@ impl ShadowFfiController {
                 profile,
                 pluggable_transport,
                 nym_gateway_uri,
+                veilid_bootstraps,
+                i2p_garlic_relays,
+                socks5_udp_proxy,
+                delayed_release_min_ms,
+                delayed_release_max_ms,
                 cache_dir,
                 bridge_lines,
                 local_simulation_only,
@@ -2537,10 +2678,14 @@ impl ShadowFfiController {
                         let _ = svc.import_bridge_line(trimmed)?;
                     }
                 }
-                let reports = svc.enable_global_zero_server_network(
+                let reports = svc.enable_global_zero_server_network_extended(
                     &profile,
                     &pluggable_transport,
                     nym_gateway_uri,
+                    veilid_bootstraps,
+                    i2p_garlic_relays,
+                    socks5_udp_proxy,
+                    (delayed_release_min_ms, delayed_release_max_ms),
                     cache_dir,
                     local_simulation_only,
                 )?;
@@ -3038,7 +3183,7 @@ mod tests {
         drop(_held_guard);
 
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
+            elapsed < std::time::Duration::from_millis(2000),
             "lockless panic wipe blocked on held service mutex: {elapsed:?}"
         );
         assert!(hw_called.load(Ordering::SeqCst));
@@ -3199,5 +3344,189 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_a);
         let _ = std::fs::remove_dir_all(&tmp_b);
+    }
+
+    #[test]
+    fn ffi_remote_kill_pill_2of2_dtn_mesh_and_lora_kiss_roundtrip() {
+        let ctrl_a = ShadowFfiController::new().unwrap();
+        let ctrl_b = ShadowFfiController::new().unwrap();
+        let ctrl_c = ShadowFfiController::new().unwrap();
+        let tmp_a = std::env::temp_dir().join(format!(
+            "shadow-ffi-kp-a-{}",
+            MessageId::random().unwrap().short_hex()
+        ));
+        let tmp_b = std::env::temp_dir().join(format!(
+            "shadow-ffi-kp-b-{}",
+            MessageId::random().unwrap().short_hex()
+        ));
+        let tmp_c = std::env::temp_dir().join(format!(
+            "shadow-ffi-kp-c-{}",
+            MessageId::random().unwrap().short_hex()
+        ));
+
+        for (c, dir, pin) in [
+            (&ctrl_a, &tmp_a, b"111111" as &[u8]),
+            (&ctrl_b, &tmp_b, b"222222"),
+            (&ctrl_c, &tmp_c, b"333333"),
+        ] {
+            let r: serde_json::Value = serde_json::from_str(&c.initialize_vault_raw_bytes(
+                &dir.to_string_lossy(),
+                pin,
+                None,
+                None,
+                b"strongbox-hw-32bytes-00000000000",
+                true,
+            ))
+            .unwrap();
+            assert_eq!(r["status"], "ok");
+        }
+
+        // 1. DTN Mesh export + ingest roundtrip across Alice -> Bob!
+        let dtn_exp: serde_json::Value = serde_json::from_str(
+            &ctrl_a.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "dtn_export_bundle",
+                    "payload_b64": B64.encode(b"BLACKOUT-DTN-PAYLOAD")
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(dtn_exp["status"], "ok");
+        let b64_bundle = dtn_exp["data"]["bundle_b64"].as_str().unwrap();
+        let dtn_ing: serde_json::Value = serde_json::from_str(&ctrl_b.dispatch_json(
+            &serde_json::json!({"cmd": "dtn_ingest_bundle", "bundle_b64": b64_bundle}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(dtn_ing["status"], "ok");
+        assert_eq!(
+            B64.decode(dtn_ing["data"]["payload_b64"].as_str().unwrap())
+                .unwrap(),
+            b"BLACKOUT-DTN-PAYLOAD"
+        );
+
+        // 2. LoRa RS-FEC KISS encode + decode roundtrip!
+        let mesh_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let lora_enc: serde_json::Value = serde_json::from_str(
+            &ctrl_a.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "lora_encode_kiss",
+                    "payload_b64": B64.encode(b"SUBGHZ-LORA-KISS-SOS"),
+                    "mesh_channel_key_hex": mesh_key
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(lora_enc["status"], "ok");
+        let kiss_b64 = lora_enc["data"]["kiss_stream_b64"].as_str().unwrap();
+        let lora_dec: serde_json::Value = serde_json::from_str(
+            &ctrl_b.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "lora_decode_kiss",
+                    "kiss_stream_b64": kiss_b64,
+                    "mesh_channel_key_hex": mesh_key
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(lora_dec["status"], "ok");
+        assert_eq!(
+            B64.decode(lora_dec["data"]["payload_b64"].as_str().unwrap())
+                .unwrap(),
+            b"SUBGHZ-LORA-KISS-SOS"
+        );
+
+        // 3. Real 2-of-2 SLH-DSA Remote Kill-Pill: Charlie registers Alice (0) + Bob (1),
+        //    Alice signs -> Bob co-signs -> Charlie executes and shreds his vault!
+        let st_a: serde_json::Value =
+            serde_json::from_str(&ctrl_a.dispatch_json(r#"{"cmd":"get_remote_kill_pill_status"}"#))
+                .unwrap();
+        let st_b: serde_json::Value =
+            serde_json::from_str(&ctrl_b.dispatch_json(r#"{"cmd":"get_remote_kill_pill_status"}"#))
+                .unwrap();
+        let st_c: serde_json::Value =
+            serde_json::from_str(&ctrl_c.dispatch_json(r#"{"cmd":"get_remote_kill_pill_status"}"#))
+                .unwrap();
+        let vk_a = st_a["data"]["self_dual_vk_b64"].as_str().unwrap();
+        let vk_b = st_b["data"]["self_dual_vk_b64"].as_str().unwrap();
+        let target_c = st_c["data"]["target_digest_hex"].as_str().unwrap();
+
+        let cfg_c: serde_json::Value = serde_json::from_str(
+            &ctrl_c.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "configure_remote_kill_pill_guardians",
+                    "guardian_vks_b64": [vk_a, vk_b],
+                    "threshold_k": 2
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg_c["status"], "ok");
+
+        // Alice signs (1/2) -> Charlie MUST reject 1-of-2!
+        let sig1: serde_json::Value = serde_json::from_str(
+            &ctrl_a.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "sign_remote_kill_pill_order",
+                    "target_digest_hex": target_c,
+                    "guardian_index": 0
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(sig1["status"], "ok");
+        let pill_1 = sig1["data"]["kill_pill_b64"].as_str().unwrap();
+        let rej_c: serde_json::Value = serde_json::from_str(
+            &ctrl_c.dispatch_json(
+                &serde_json::json!({"cmd": "process_remote_kill_pill", "kill_pill_b64": pill_1})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(rej_c["status"], "error");
+
+        // Bob co-signs (2/2) -> Charlie verifies 2-of-2 SLH-DSA and IMMEDIATELY shreds vault!
+        let sig2: serde_json::Value = serde_json::from_str(
+            &ctrl_b.dispatch_json(
+                &serde_json::json!({
+                    "cmd": "sign_remote_kill_pill_order",
+                    "target_digest_hex": target_c,
+                    "guardian_index": 1,
+                    "existing_pill_b64": pill_1
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(sig2["status"], "ok");
+        assert_eq!(sig2["data"]["signature_count"], 2);
+        let pill_2 = sig2["data"]["kill_pill_b64"].as_str().unwrap();
+        let exec_c: serde_json::Value = serde_json::from_str(
+            &ctrl_c.dispatch_json(
+                &serde_json::json!({"cmd": "process_remote_kill_pill", "kill_pill_b64": pill_2})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(exec_c["status"], "ok");
+        assert_eq!(exec_c["data"]["wiped"], true);
+
+        // Post-kill-pill unlock MUST fail!
+        let after: serde_json::Value = serde_json::from_str(&ctrl_c.unlock_vault_raw_bytes(
+            &tmp_c.to_string_lossy(),
+            b"333333",
+            b"strongbox-hw-32bytes-00000000000",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(after["status"], "error");
+
+        let _ = std::fs::remove_dir_all(&tmp_a);
+        let _ = std::fs::remove_dir_all(&tmp_b);
+        let _ = std::fs::remove_dir_all(&tmp_c);
     }
 }

@@ -25,7 +25,7 @@ use shadow_transport::adapters::{
     PersistentPqNoiseClient, PqNoiseEndpointIdentity, PqNoisePublicIdentity, PqNoiseStream,
     write_secret_file_atomic,
 };
-use shadow_transport::obfuscation::ObfuscatedLink;
+use shadow_transport::obfuscation::{ObfuscatedLink, RealQuicMasqueEndpoint, RealTlsWebTunnel};
 use shadow_types::{BlindedEpochId, SecretBytes, ShadowError, UNIFORM_CELL_BYTES, WireEnvelope};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -38,6 +38,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, Semaphore};
 use zeroize::Zeroizing;
 
+/// Maximum envelopes returned in a single `TakeOnceBatch` / `ReadFanoutBatch` RPC (`< 2 MiB` wire cap).
+pub const MAX_BATCH_TAKE_ONCE: usize = 128;
+pub const MAX_BATCH_READ_FANOUT: usize = 64;
+const MAX_BATCH_ENVELOPES_RETURNED: usize = 128;
 /// Default maximum envelopes held in RAM before oldest-slot `O(log N)` LRU eviction triggers.
 pub const DEFAULT_MAX_TOTAL_SLOTS: usize = 65_536;
 /// Maximum fanout envelopes permitted in a single `BlindedEpochId` slot (`VLN-68`).
@@ -186,8 +190,17 @@ pub enum BoxRequest {
         epoch_id: BlindedEpochId,
         is_replicated: bool,
     },
+    /// Batched one-shot fetch eliminating 64x per-epoch PQ-Noise/DPI roundtrip overhead.
+    TakeOnceBatch {
+        epoch_ids: Vec<BlindedEpochId>,
+        is_replicated: bool,
+    },
     ReadFanout {
         epoch_id: BlindedEpochId,
+    },
+    /// Batched fanout read accelerating chunked media & multi-group polls.
+    ReadFanoutBatch {
+        epoch_ids: Vec<BlindedEpochId>,
     },
     /// Deterministic `BTreeMap`-ordered 2-Server Information-Theoretic XOR-PIR query.
     PirSnapshotQuery {
@@ -246,7 +259,9 @@ pub enum BoxResponse {
         state_root: [u8; 32],
     },
     Envelope(Option<WireEnvelope>),
+    EnvelopeBatch(Vec<Option<WireEnvelope>>),
     FanoutEnvelopes(Vec<WireEnvelope>),
+    FanoutBatch(Vec<Vec<WireEnvelope>>),
     PirBytes(Vec<u8>),
     RlwePirResponse(SingleServerLatticePirResponse),
     OmrBoardEntries(Vec<OmrBoardEntry>),
@@ -809,6 +824,10 @@ impl BlindedSlotStore {
                 epoch_id,
                 is_replicated,
             } => {
+                // Fast lock-free read check so empty polls NEVER contend on the write lock!
+                if !self.inner.read().await.one_shot.contains_key(&epoch_id) {
+                    return BoxResponse::Envelope(None);
+                }
                 let now = Instant::now();
                 let mut g = self.inner.write().await;
                 let mut popped_count = 0usize;
@@ -846,6 +865,76 @@ impl BlindedSlotStore {
                 }
                 BoxResponse::Envelope(env)
             }
+            BoxRequest::TakeOnceBatch {
+                epoch_ids,
+                is_replicated,
+            } => {
+                if epoch_ids.len() > MAX_BATCH_TAKE_ONCE {
+                    return BoxResponse::Error(format!(
+                        "TakeOnceBatch exceeds cap {MAX_BATCH_TAKE_ONCE}"
+                    ));
+                }
+                // Fast read-only probe: 99% of idle polls hit ZERO slots and take ZERO write lock!
+                {
+                    let g = self.inner.read().await;
+                    if !epoch_ids.iter().any(|ep| g.one_shot.contains_key(ep)) {
+                        return BoxResponse::EnvelopeBatch(vec![None; epoch_ids.len()]);
+                    }
+                }
+                let now = Instant::now();
+                let mut results = vec![None; epoch_ids.len()];
+                let mut popped_for_repl: Vec<(BlindedEpochId, [u8; 32])> = Vec::new();
+                let mut returned_count = 0usize;
+                {
+                    let mut g = self.inner.write().await;
+                    for (idx, &epoch_id) in epoch_ids.iter().enumerate() {
+                        if returned_count >= MAX_BATCH_ENVELOPES_RETURNED {
+                            break;
+                        }
+                        if !g.one_shot.contains_key(&epoch_id) {
+                            continue;
+                        }
+                        let mut popped_count = 0usize;
+                        let env = g.one_shot.get_mut(&epoch_id).and_then(|q| {
+                            while let Some(front) = q.pop_front() {
+                                popped_count += 1;
+                                if front.expires_at >= now {
+                                    return Some(front.envelope);
+                                }
+                            }
+                            None
+                        });
+                        g.total_envelopes = g.total_envelopes.saturating_sub(popped_count);
+                        if g.one_shot.get(&epoch_id).is_some_and(VecDeque::is_empty) {
+                            g.one_shot.remove(&epoch_id);
+                        }
+                        if let Some(popped) = env {
+                            if !is_replicated {
+                                let dig = *blake3::hash(popped.as_bytes()).as_bytes();
+                                popped_for_repl.push((epoch_id, dig));
+                            }
+                            results[idx] = Some(popped);
+                            returned_count += 1;
+                        }
+                    }
+                }
+                if !popped_for_repl.is_empty() {
+                    let peers_snapshot = self.peers.read().await.clone();
+                    if !peers_snapshot.is_empty() {
+                        for (epoch_id, envelope_digest) in popped_for_repl {
+                            replicate_to_peers(
+                                peers_snapshot.clone(),
+                                BoxRequest::DeleteOneShotByDigest {
+                                    epoch_id,
+                                    envelope_digest,
+                                },
+                                Arc::clone(&self.repl_sem),
+                            );
+                        }
+                    }
+                }
+                BoxResponse::EnvelopeBatch(results)
+            }
             BoxRequest::DeleteOneShotByDigest {
                 epoch_id,
                 envelope_digest,
@@ -880,6 +969,38 @@ impl BlindedSlotStore {
                     })
                     .unwrap_or_default();
                 BoxResponse::FanoutEnvelopes(envs)
+            }
+            BoxRequest::ReadFanoutBatch { epoch_ids } => {
+                if epoch_ids.len() > MAX_BATCH_READ_FANOUT {
+                    return BoxResponse::Error(format!(
+                        "ReadFanoutBatch exceeds cap {MAX_BATCH_READ_FANOUT}"
+                    ));
+                }
+                let now = Instant::now();
+                let g = self.inner.read().await;
+                let mut total_envs = 0usize;
+                let mut batch = Vec::with_capacity(epoch_ids.len());
+                for epoch_id in &epoch_ids {
+                    if total_envs >= MAX_BATCH_ENVELOPES_RETURNED {
+                        batch.push(Vec::new());
+                        continue;
+                    }
+                    let rem = MAX_BATCH_ENVELOPES_RETURNED - total_envs;
+                    let envs: Vec<WireEnvelope> = g
+                        .fanout
+                        .get(epoch_id)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|s| s.expires_at >= now)
+                                .take(rem)
+                                .map(|s| s.envelope.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    total_envs += envs.len();
+                    batch.push(envs);
+                }
+                BoxResponse::FanoutBatch(batch)
             }
             BoxRequest::PirSnapshotQuery { query } => {
                 let Ok(_pir_permit) = Arc::clone(&self.pir_sem).try_acquire_owned() else {
@@ -1248,24 +1369,13 @@ fn load_persisted_slots(
     Ok(())
 }
 
-/// Serve a single authenticated `PQ-Noise` TCP client session with handshake cap, per-IP rate limit,
-/// per-RPC timeout, and hard `MAX_SESSION_LIFETIME` ceiling (`VLN-16` FIXED)!
-pub async fn serve_pq_noise_connection(
-    stream: TcpStream,
-    identity: Arc<PqNoiseEndpointIdentity>,
+pub async fn serve_pq_noise_stream(
+    mut tunnel: PqNoiseStream,
+    peer_ip: Option<IpAddr>,
     store: Arc<BlindedSlotStore>,
-    obfuscator: Option<Arc<dyn ObfuscatedLink>>,
     rate_limiter: Option<Arc<tokio::sync::Mutex<PerIpRateLimiter>>>,
 ) -> Result<(), ShadowError> {
-    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let session_start = Instant::now();
-    let mut tunnel = tokio::time::timeout(
-        CONNECTION_IO_TIMEOUT,
-        PqNoiseStream::accept(stream, &identity, obfuscator),
-    )
-    .await
-    .map_err(|_| ShadowError::Transport("PQ-Noise handshake timeout".into()))??;
-
     loop {
         if session_start.elapsed() >= MAX_SESSION_LIFETIME {
             break;
@@ -1297,6 +1407,9 @@ pub async fn serve_pq_noise_connection(
                     } | BoxRequest::TakeOnce {
                         is_replicated: true,
                         ..
+                    } | BoxRequest::TakeOnceBatch {
+                        is_replicated: true,
+                        ..
                     } | BoxRequest::OmrPostEntry {
                         is_replicated: true,
                         ..
@@ -1320,6 +1433,116 @@ pub async fn serve_pq_noise_connection(
         }
     }
     Ok(())
+}
+
+/// Serve a single authenticated `PQ-Noise` TCP client session with handshake cap, per-IP rate limit,
+/// per-RPC timeout, and hard `MAX_SESSION_LIFETIME` ceiling (`VLN-16` FIXED)!
+pub async fn serve_pq_noise_connection(
+    stream: TcpStream,
+    identity: Arc<PqNoiseEndpointIdentity>,
+    store: Arc<BlindedSlotStore>,
+    obfuscator: Option<Arc<dyn ObfuscatedLink>>,
+    rate_limiter: Option<Arc<tokio::sync::Mutex<PerIpRateLimiter>>>,
+) -> Result<(), ShadowError> {
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let tunnel = tokio::time::timeout(
+        CONNECTION_IO_TIMEOUT,
+        PqNoiseStream::accept(stream, &identity, obfuscator),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("PQ-Noise handshake timeout".into()))??;
+    serve_pq_noise_stream(tunnel, peer_ip, store, rate_limiter).await
+}
+
+/// Spawn a native `tokio-rustls` TLS 1.3 WebTunnel `shadow-box` listener (with active-probe HTML 200 deflection)!
+pub async fn spawn_shadow_box_tls_webtunnel_listener(
+    bind_addr: &str,
+    identity: Arc<PqNoiseEndpointIdentity>,
+    store: Arc<BlindedSlotStore>,
+    webtunnel: Arc<RealTlsWebTunnel>,
+    server_tls: Arc<rustls::ServerConfig>,
+) -> Result<(String, tokio::task::JoinHandle<()>), ShadowError> {
+    store
+        .set_local_static_key(identity.noise_x25519_sk_bytes())
+        .await;
+    let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
+        ShadowError::Transport(format!("bind shadow-box TLS-WebTunnel {bind_addr}: {e}"))
+    })?;
+    let actual_addr = listener
+        .local_addr()
+        .map_err(|e| ShadowError::Transport(e.to_string()))?
+        .to_string();
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let rate_limiter = Arc::new(tokio::sync::Mutex::new(PerIpRateLimiter::default()));
+
+    let handle = tokio::spawn(async move {
+        loop {
+            if let Ok((stream, addr)) = listener.accept().await {
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let id = Arc::clone(&identity);
+                let st = Arc::clone(&store);
+                let wt = Arc::clone(&webtunnel);
+                let tls_cfg = Arc::clone(&server_tls);
+                let rl = Arc::clone(&rate_limiter);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(Ok(tunnel)) = tokio::time::timeout(
+                        CONNECTION_IO_TIMEOUT,
+                        PqNoiseStream::accept_tls_webtunnel(stream, &id, &wt, tls_cfg),
+                    )
+                    .await
+                    {
+                        let _ = serve_pq_noise_stream(tunnel, Some(addr.ip()), st, Some(rl)).await;
+                    }
+                });
+            }
+        }
+    });
+    Ok((actual_addr, handle))
+}
+
+/// Spawn a native `quinn` RFC 9000 UDP QUIC/HTTP3 MASQUE `shadow-box` listener!
+pub async fn spawn_shadow_box_quic_masque_listener(
+    bind_addr: std::net::SocketAddr,
+    identity: Arc<PqNoiseEndpointIdentity>,
+    store: Arc<BlindedSlotStore>,
+    server_tls: Arc<rustls::ServerConfig>,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), ShadowError> {
+    store
+        .set_local_static_key(identity.noise_x25519_sk_bytes())
+        .await;
+    let ep = RealQuicMasqueEndpoint::bind_server(bind_addr, server_tls)?;
+    let local = ep.local_addr();
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let rate_limiter = Arc::new(tokio::sync::Mutex::new(PerIpRateLimiter::default()));
+
+    let handle = tokio::spawn(async move {
+        while let Ok(conn) = ep.accept_connection().await {
+            let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                conn.close(0u32.into(), b"busy");
+                continue;
+            };
+            let peer_ip = conn.remote_address().ip();
+            let id = Arc::clone(&identity);
+            let st = Arc::clone(&store);
+            let rl = Arc::clone(&rate_limiter);
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok(Ok(tunnel)) = tokio::time::timeout(
+                    CONNECTION_IO_TIMEOUT,
+                    PqNoiseStream::accept_quic_masque(conn, &id),
+                )
+                .await
+                {
+                    let _ = serve_pq_noise_stream(tunnel, Some(peer_ip), st, Some(rl)).await;
+                }
+            });
+        }
+    });
+    Ok((local, handle))
 }
 
 /// Helper to send one `BoxRequest` over a live `PQ-Noise` TCP connection to `shadow-box`.

@@ -5,9 +5,12 @@
 
 use shadow_box::{
     BlindedSlotStore, BoxReplicaPeer, DEFAULT_MAX_TOTAL_SLOTS, spawn_shadow_box_listener_with_obfs,
+    spawn_shadow_box_quic_masque_listener, spawn_shadow_box_tls_webtunnel_listener,
 };
 use shadow_transport::adapters::{PqNoiseEndpointIdentity, PqNoisePublicIdentity};
-use shadow_transport::obfuscation::{build_obfuscator_for_mode, parse_dpi_mode_strict};
+use shadow_transport::obfuscation::{
+    RealTlsWebTunnel, build_obfuscator_for_mode, parse_dpi_mode_strict,
+};
 use shadow_types::SecretBytes;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -166,6 +169,54 @@ async fn main() {
     if std::env::var("SHADOW_BOX_LISTEN").as_deref() == Ok("1") {
         let bind_addr =
             std::env::var("SHADOW_BOX_BIND").unwrap_or_else(|_| "127.0.0.1:9443".into());
+        let mut extra_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        if let Ok(wt_bind) = std::env::var("SHADOW_BOX_TLS_WEBTUNNEL_BIND")
+            && !wt_bind.trim().is_empty()
+            && let Ok((srv_tls, _)) =
+                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"http/1.1".to_vec()])
+        {
+            let secret = SecretBytes::from_array(pub_id.derive_dpi_key("SHADOW-PQ-WT-V1"));
+            let wt = Arc::new(RealTlsWebTunnel::new(
+                "localhost".into(),
+                "/ws/v1/stream".into(),
+                secret,
+            ));
+            match spawn_shadow_box_tls_webtunnel_listener(
+                wt_bind.trim(),
+                Arc::clone(&identity),
+                Arc::clone(&store),
+                wt,
+                srv_tls,
+            )
+            .await
+            {
+                Ok((wt_addr, wh)) => {
+                    println!("shadow-box native TLS 1.3 WebTunnel listening on {wt_addr}");
+                    extra_handles.push(wh);
+                }
+                Err(e) => eprintln!("shadow-box warn TLS WebTunnel bind failed: {e}"),
+            }
+        }
+        if let Ok(q_bind) = std::env::var("SHADOW_BOX_QUIC_MASQUE_BIND")
+            && let Ok(q_sock) = q_bind.trim().parse::<std::net::SocketAddr>()
+            && let Ok((srv_tls, _)) =
+                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"h3".to_vec()])
+        {
+            match spawn_shadow_box_quic_masque_listener(
+                q_sock,
+                Arc::clone(&identity),
+                Arc::clone(&store),
+                srv_tls,
+            )
+            .await
+            {
+                Ok((q_addr, qh)) => {
+                    println!("shadow-box native UDP QUIC/H3 MASQUE listening on {q_addr}");
+                    extra_handles.push(qh);
+                }
+                Err(e) => eprintln!("shadow-box warn QUIC MASQUE bind failed: {e}"),
+            }
+        }
         match spawn_shadow_box_listener_with_obfs(
             &bind_addr,
             identity,
@@ -180,6 +231,9 @@ async fn main() {
                 );
                 wait_shutdown_signal().await;
                 handle.abort();
+                for eh in extra_handles {
+                    eh.abort();
+                }
                 let _ = store.flush_to_disk().await;
             }
             Err(e) => {

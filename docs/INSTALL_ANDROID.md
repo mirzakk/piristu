@@ -34,7 +34,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 **Windows PowerShell:**
 ```powershell
-Get-FileHash .\piristu-v1.2.2-android-release-unsigned.apk -Algorithm SHA256
+Get-FileHash .\piristu-v1.2.3-android-release-unsigned.apk -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -48,12 +48,12 @@ Piristu includes cross-platform signing helpers that automatically locate Androi
 
 **Windows PowerShell:**
 ```powershell
-.\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.2-android-release-unsigned.apk
+.\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.3-android-release-unsigned.apk
 ```
 
 **Linux / macOS:**
 ```bash
-./scripts/sign-apk.sh ./piristu-v1.2.2-android-release-unsigned.apk
+./scripts/sign-apk.sh ./piristu-v1.2.3-android-release-unsigned.apk
 ```
 
 <details>
@@ -68,7 +68,7 @@ keytool -genkeypair -v \
   -keyalg RSA -keysize 4096 -validity 10000
 
 # 2. 16 KB page-align native .so libraries (Android 15/16) and sign with APK Signature Scheme v2 + v3
-zipalign -P 16 -f 4 piristu-v1.2.2-android-release-unsigned.apk piristu-aligned.apk
+zipalign -P 16 -f 4 piristu-v1.2.3-android-release-unsigned.apk piristu-aligned.apk
 apksigner sign \
   --ks piristu-personal.jks \
   --ks-key-alias piristu_release \
@@ -85,7 +85,7 @@ apksigner verify --min-sdk-version 28 --verbose piristu-release-signed.apk
 
 </details>
 
-Then install on your device via USB (`adb install -r piristu-v1.2.2-android-release-signed.apk`) or transfer the signed APK offline and install from your device's file manager.
+Then install on your device via USB (`adb install -r piristu-v1.2.3-android-release-signed.apk`) or transfer the signed APK offline and install from your device's file manager.
 
 ---
 
@@ -94,7 +94,7 @@ Then install on your device via USB (`adb install -r piristu-v1.2.2-android-rele
 To independently confirm that the CI Release APK matches the public source tree bit-for-bit:
 
 ```bash
-git checkout v1.2.2
+git checkout v1.2.3
 export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
 export SOURCE_DATE_EPOCH=1735689600
 ./scripts/build-android-jni.sh
@@ -103,7 +103,7 @@ cd android
 sha256sum app/build/outputs/apk/release/app-release-unsigned.apk
 ```
 
-Compare your locally built SHA-256 against `piristu-v1.2.2-android-release-unsigned.apk` in `SHA256SUMS.txt`.
+Compare your locally built SHA-256 against `piristu-v1.2.3-android-release-unsigned.apk` in `SHA256SUMS.txt`.
 
 ---
 

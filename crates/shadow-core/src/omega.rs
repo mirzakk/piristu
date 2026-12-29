@@ -30,6 +30,7 @@ use shadow_stego::{
 };
 use shadow_transport::canary::DisjointNetworkPlane;
 use shadow_transport::multipath::FivePlaneSplitRouter;
+use shadow_transport::obfuscation::{OfflineDtnQueue, OfflineDtnTransport};
 use shadow_tuf::{
     BinaryTransparencyConsistencyProof, BinaryTransparencyProof, SignedTufRelease,
     TufReleaseVerifier,
@@ -93,6 +94,7 @@ pub struct OmegaSubsystem {
     pub qr_decoder: OpticalFountainDecoder,
     pub timezone_scheduler: TimezoneFlatteningScheduler,
     pub lora_mesh_router: LoraMeshRelayRouter,
+    pub dtn_queue: OfflineDtnQueue,
     pub watermarks_neutralized_count: usize,
     pub dcnet_rounds_completed: u64,
     pub external_entropy_injections: u64,
@@ -121,6 +123,7 @@ impl OmegaSubsystem {
             qr_decoder: OpticalFountainDecoder::new(),
             timezone_scheduler: TimezoneFlatteningScheduler::new(),
             lora_mesh_router: LoraMeshRelayRouter::new()?,
+            dtn_queue: OfflineDtnQueue::new(64),
             watermarks_neutralized_count: 0,
             dcnet_rounds_completed: 0,
             external_entropy_injections: 0,
@@ -525,6 +528,53 @@ impl OmegaSubsystem {
             Some(next_hop_frame) => Ok(Some(kiss_encode(&next_hop_frame))),
             None => Ok(None),
         }
+    }
+
+    /// Encode arbitrary payload bytes (up to 32 KiB) into RS-FEC + encrypted-header KISS frames
+    /// ready for transmission over an RNode / SX1262 LoRa KISS TNC serial or TCP link.
+    pub fn encode_lora_kiss_stream(
+        &self,
+        mesh_key: &SecretBytes<32>,
+        payload: &[u8],
+    ) -> Result<(Vec<u8>, usize), ShadowError> {
+        let frames = LoraRadioFragmenter::fragment_with_fec(mesh_key, payload, 4, 4)?;
+        let count = frames.len();
+        let mut kiss_stream = Vec::with_capacity(count * 240);
+        for f in &frames {
+            kiss_stream.extend_from_slice(&kiss_encode(f));
+        }
+        Ok((kiss_stream, count))
+    }
+
+    /// Split a raw KISS byte stream on `0xC0` (`FEND`) delimiters, decode each KISS frame, and
+    /// run Reed-Solomon GF(2^8) erasure reconstruction + MAC verification!
+    pub fn decode_lora_kiss_stream(
+        &self,
+        mesh_key: &SecretBytes<32>,
+        kiss_stream: &[u8],
+    ) -> Result<(Vec<u8>, usize), ShadowError> {
+        const KISS_FEND: u8 = 0xC0;
+        let mut fec_frames = Vec::new();
+        for seg in kiss_stream.split(|&b| b == KISS_FEND) {
+            if seg.len() < 2 {
+                continue;
+            }
+            let mut wrapped = Vec::with_capacity(seg.len() + 2);
+            wrapped.push(KISS_FEND);
+            wrapped.extend_from_slice(seg);
+            wrapped.push(KISS_FEND);
+            if let Ok(raw) = kiss_decode(&wrapped) {
+                fec_frames.push(raw);
+            }
+        }
+        let decoded_count = fec_frames.len();
+        let recovered = LoraRadioFragmenter::reassemble_with_fec(mesh_key, &fec_frames)?;
+        Ok((recovered, decoded_count))
+    }
+
+    pub fn dtn_record_bundle(&self, envelope: &WireEnvelope) -> Result<usize, ShadowError> {
+        self.dtn_queue.broadcast_encrypted_bundle(envelope)?;
+        Ok(self.dtn_queue.seen_count())
     }
 
     pub fn single_server_rlwe_pir_fetch(

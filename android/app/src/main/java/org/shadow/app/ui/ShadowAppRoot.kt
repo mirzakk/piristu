@@ -84,6 +84,7 @@ import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.DeviceSecurityShield
 import org.shadow.app.security.DeviceThreatReport
 import org.shadow.app.security.HardwareKeystore
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.service.MixnetForegroundService
@@ -172,6 +173,7 @@ fun ShadowAppRoot(
     var loadedMsgLimit by remember { mutableIntStateOf(50) }
     var showingChatInfo by remember { mutableStateOf(false) }
     var expertOverlay by remember { mutableStateOf(ExpertOverlay.None) }
+    var profileSubPageKey by remember { mutableStateOf("Main") }
     var activeCall by remember { mutableStateOf<ActiveCallUiState?>(null) }
     var activeCallPttTx by remember { mutableStateOf(false) }
     var incomingCall by remember { mutableStateOf<UiIncomingCall?>(null) }
@@ -244,6 +246,7 @@ fun ShadowAppRoot(
             jumpToMsgIdHex = null
             showingChatInfo = false
             expertOverlay = ExpertOverlay.None
+            profileSubPageKey = "Main"
             selfAvatarBytes?.fill(0)
             selfAvatarBytes = null
             conversations = emptyList()
@@ -514,6 +517,15 @@ fun ShadowAppRoot(
             ShadowCoreBridge.injectHardwareEntropy(rnd)
             rnd.fill(0)
             ShadowCoreBridge.drainLockedSpooler(spoolPath)
+            val camoResp = ShadowCoreBridge.getCamouflageTriggers()
+            if (camoResp.optString("status") == "ok") {
+                val cd = camoResp.optJSONObject("data")
+                val cCode = cd?.optString("unlock_code").orEmpty()
+                val nCode = cd?.optString("notes_trigger").orEmpty()
+                if (cCode.isNotBlank() && nCode.isNotBlank()) {
+                    AppCamouflageManager.saveCustomTriggers(context, cCode, nCode)
+                }
+            }
             val prof = ShadowCoreBridge.getSelfProfile()
             val omega = ShadowCoreBridge.fetchOmegaDefenseStatus()
             if (!prof.globalZeroServerEnabled && !omega.isLiveNetwork && omega.isolationRole != "OfflineAirGappedVault") {
@@ -564,6 +576,10 @@ fun ShadowAppRoot(
             val pollData = withContext(ShadowDispatchers.CryptoIo) {
                 ShadowCoreBridge.pollMixnetInbound()
             }
+            if (pollData.optString("status") == "error" && pollData.optString("code") == "VAULT_AUTH_FAILED") {
+                VaultSessionManager.lockAndZeroizeImmediately(context)
+                break
+            }
             val dataObj = pollData.optJSONObject("data")
             val newContacts = dataObj?.optInt("new_contacts", 0) ?: 0
             val admitted = dataObj?.optInt("admitted_group_members", 0) ?: 0
@@ -601,6 +617,10 @@ fun ShadowAppRoot(
             } else if (idleTicks >= 6) {
                 idleTicks = 0
                 val pair = withContext(ShadowDispatchers.CryptoIo) {
+                    ShadowCoreBridge.tickTimezoneFlattener(System.currentTimeMillis())
+                    contacts.take(4).forEach { ct ->
+                        ShadowCoreBridge.retransmitUnacked(ct.idHex)
+                    }
                     val inc = if (activeCall != null) null else ShadowCoreBridge.listIncomingCallsDetailed().firstOrNull()
                     val hud = ShadowCoreBridge.fetchNetworkHud()
                     inc to hud
@@ -786,6 +806,7 @@ fun ShadowAppRoot(
                         scope.launch {
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
                                 runCatching {
+                                    VaultSessionManager.awaitPendingLocksForUnlock()
                                     val deviceLang = defaultDeviceLang()
                                     ShadowCoreBridge.setLanguageCode(deviceLang)
                                     val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
@@ -877,6 +898,7 @@ fun ShadowAppRoot(
                         scope.launch {
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
                                 runCatching {
+                                    VaultSessionManager.awaitPendingLocksForUnlock()
                                     val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
                                     ShadowCoreBridge.unlockVaultChars(
                                         vaultDir = vaultDir,
@@ -912,6 +934,53 @@ fun ShadowAppRoot(
                                 }
                                 else -> {
                                     authError = trEnNow("PIN kodu hatalı. Lütfen tekrar deneyin.", "Incorrect PIN or passphrase. Please try again.")
+                                }
+                            }
+                        }
+                    },
+                    onUnlockWithFido2Attempt = { pinChars, fido2Secret ->
+                        if (authBusy) {
+                            pinChars.fill('\u0000')
+                            fido2Secret.fill(0)
+                            return@VaultLockScreen
+                        }
+                        authBusy = true
+                        authError = null
+                        scope.launch {
+                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                runCatching {
+                                    VaultSessionManager.awaitPendingLocksForUnlock()
+                                    val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
+                                    ShadowCoreBridge.unlockVaultWithFido2Chars(
+                                        vaultDir = vaultDir,
+                                        pin = pinChars,
+                                        hardwarePepper = hwPepper,
+                                        fido2Secret = fido2Secret,
+                                        fastKdfDev = false,
+                                    )
+                                }.getOrElse { ex ->
+                                    pinChars.fill('\u0000')
+                                    fido2Secret.fill(0)
+                                    JSONObject()
+                                        .put("status", "error")
+                                        .put("code", "KEYSTORE_ERROR")
+                                        .put("message", ex.message ?: "Keystore error")
+                                }
+                            }
+                            authBusy = false
+                            when {
+                                resp.optString("status") == "ok" -> {
+                                    VaultSessionManager.markUnlocked()
+                                    unlocked = true
+                                    launchCryptoRefresh()
+                                }
+                                resp.optString("code") == "VAULT_PANIC_WIPED" -> {
+                                    VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
+                                    isVaultInitialized = false
+                                    unlocked = false
+                                }
+                                else -> {
+                                    authError = trEnNow("PIN veya FIDO2 donanım faktörü hatalı.", "Incorrect PIN or FIDO2 hardware factor.")
                                 }
                             }
                         }
@@ -1062,6 +1131,10 @@ fun ShadowAppRoot(
                                 onToggleFivePlaneAont = { enabled ->
                                     launchCryptoRefresh { ShadowCoreBridge.setFivePlaneAontSplit(enabled) }
                                 },
+                                onRemoteKillPillExecuted = {
+                                    expertOverlay = ExpertOverlay.None
+                                    VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
+                                },
                                 onRefreshStatus = { launchCryptoRefresh() },
                             )
                         }
@@ -1116,6 +1189,25 @@ fun ShadowAppRoot(
                             )
                         }
                     },
+                    onSetEphemeralRamOnly = { enabled ->
+                        launchCryptoRefresh {
+                            ShadowCoreBridge.setConversationEphemeralRamOnly(currentConv.idHex, enabled)
+                        }
+                    },
+                    onProvisionOtpPad = { padB64, padIdHex ->
+                        peerContact?.let { ct ->
+                            launchCryptoRefresh {
+                                ShadowCoreBridge.provisionContactOtpPad(ct.idHex, padB64, padIdHex)
+                            }
+                        }
+                    },
+                    onClearOtpPad = {
+                        peerContact?.let { ct ->
+                            launchCryptoRefresh {
+                                ShadowCoreBridge.clearContactOtpPad(ct.idHex)
+                            }
+                        }
+                    },
                     onStartFriendlyVerification = { q, a ->
                         peerContact?.let {
                             scope.launch {
@@ -1159,6 +1251,21 @@ fun ShadowAppRoot(
                     onRemoveGroupMember = { leafIdx ->
                         currentConv.groupIdHex?.let {
                             launchCryptoRefresh { ShadowCoreBridge.removeGroupMember(it, leafIdx) }
+                        }
+                    },
+                    onBanGroupMember = { leafIdx ->
+                        currentConv.groupIdHex?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.banGroupMember(it, leafIdx) }
+                        }
+                    },
+                    onUnbanGroupMember = { vkHex ->
+                        currentConv.groupIdHex?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.unbanGroupMember(it, vkHex) }
+                        }
+                    },
+                    onRevokeGroupJoinLink = { tokenIdHex ->
+                        currentConv.groupIdHex?.let {
+                            launchCryptoRefresh { ShadowCoreBridge.revokeGroupJoinLink(it, tokenIdHex) }
                         }
                     },
                     onToggleGroupAdmin = { leafIdx, makeAdmin ->
@@ -1532,11 +1639,22 @@ fun ShadowAppRoot(
                                 unviewedStoryContactIds = unviewedStoryContactIds,
                                 searchHits = searchHits,
                                 onOpenConversation = { conv ->
+                                    ShadowDebugTrace.ui("ShadowAppRoot", "open_conversation", "isGroup=${conv.isGroup}")
                                     openConv = conv
                                     jumpToMsgIdHex = null
                                     showingChatInfo = false
                                     loadedMsgLimit = 50
-                                    launchCryptoRefresh { ShadowCoreBridge.markConversationRead(conv.idHex) }
+                                    launchCryptoRefresh {
+                                        ShadowCoreBridge.markConversationRead(conv.idHex)
+                                        conv.contactIdHex?.let { cid ->
+                                            ShadowCoreBridge.fetchContactAvatarOnDemand(cid)
+                                        }
+                                        val latestPeerMsg = ShadowCoreBridge.loadMessages(conv.idHex, 0, 10)
+                                            .lastOrNull { !it.senderIsSelf }
+                                        if (latestPeerMsg != null) {
+                                            ShadowCoreBridge.queueReadReceipt(conv.idHex, latestPeerMsg.idHex)
+                                        }
+                                    }
                                 },
                                 onOpenSearchHit = { conv, msgIdHex ->
                                     openConv = conv
@@ -1684,6 +1802,8 @@ fun ShadowAppRoot(
                                 folders = customFolders,
                                 blockedContacts = contacts.filter { it.blocked },
                                 storageStats = storageStats,
+                                subPageKey = profileSubPageKey,
+                                onSubPageKeyChange = { profileSubPageKey = it },
                                 onUpdateProfile = { name, bio, handle, avatar, theme, accent, scale, expert, camo, ttl, clearTtl, voiceAnon ->
                                     launchCryptoRefresh {
                                         ShadowCoreBridge.updateSelfProfile(

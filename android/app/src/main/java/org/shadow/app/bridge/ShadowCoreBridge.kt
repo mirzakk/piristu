@@ -25,6 +25,7 @@ data class UiConversation(
     val archived: Boolean = false,
     val muted: Boolean = false,
     val disappearingSecs: Long? = null,
+    val ephemeralRamOnly: Boolean = false,
 )
 
 data class UiMessage(
@@ -207,6 +208,14 @@ data class UiGroupMember(
     val role: String,
 )
 
+data class UiGroupJoinLink(
+    val tokenIdHex: String,
+    val currentUses: Int,
+    val maxUses: Int,
+    val expiresAtUnix: Long,
+    val revoked: Boolean,
+)
+
 data class UiGroupMetadata(
     val groupIdHex: String,
     val conversationIdHex: String,
@@ -214,6 +223,20 @@ data class UiGroupMetadata(
     val description: String,
     val epoch: Long,
     val members: List<UiGroupMember>,
+    val bannedVerifyingKeysHex: List<String> = emptyList(),
+    val joinLinks: List<UiGroupJoinLink> = emptyList(),
+)
+
+data class UiGlobalPlaneReport(
+    val planeId: String,
+    val displayName: String,
+    val stateLabel: String,
+    val isReady: Boolean,
+    val circuitHops: Int,
+    val rttMs: Int,
+    val sharesSent: Long,
+    val sharesReceived: Long,
+    val circuitPurges: Long,
 )
 
 data class UiNetworkHud(
@@ -398,22 +421,31 @@ object ShadowCoreBridge {
     }
 
     fun dispatchRaw(command: JSONObject): JSONObject {
+        val cmdName = command.optString("cmd", "unknown")
         if (!ensureLoaded()) {
+            org.shadow.app.security.ShadowDebugTrace.jni(cmdName, 0L, "error", "NATIVE_UNAVAILABLE")
             return failClosedError(
                 "NATIVE_UNAVAILABLE",
                 "libshadow_ffi.so is not loaded — refusing fail-open execution!"
             )
         }
+        val t0 = android.os.SystemClock.elapsedRealtime()
         return runCatching {
             val resp = JSONObject(nativeDispatchJson(command.toString()))
-            if (org.shadow.app.BuildConfig.DEBUG && resp.optString("status") == "error") {
+            val dt = android.os.SystemClock.elapsedRealtime() - t0
+            val status = resp.optString("status", "unknown")
+            val code = if (status == "ok") "" else resp.optString("code", "ERR")
+            org.shadow.app.security.ShadowDebugTrace.jni(cmdName, dt, status, code)
+            if (org.shadow.app.BuildConfig.DEBUG && status == "error") {
                 android.util.Log.w(
                     "ShadowCoreBridge",
-                    "cmd=${command.optString("cmd")} error=${resp.optString("code")}: ${resp.optString("message")}",
+                    "cmd=$cmdName error=$code: ${resp.optString("message")}",
                 )
             }
             resp
         }.getOrElse { ex ->
+            val dt = android.os.SystemClock.elapsedRealtime() - t0
+            org.shadow.app.security.ShadowDebugTrace.jni(cmdName, dt, "error", "JNI_EXCEPTION")
             failClosedError("JNI_EXCEPTION", ex.message ?: "JNI dispatch failure")
         }
     }
@@ -674,6 +706,7 @@ object ShadowCoreBridge {
                         archived = obj.optBoolean("archived", false),
                         muted = obj.optBoolean("muted", false),
                         disappearingSecs = if (obj.isNull("disappearing_ttl_secs")) null else obj.optLong("disappearing_ttl_secs"),
+                        ephemeralRamOnly = obj.optBoolean("ephemeral_ram_only", false),
                     )
                 )
             }
@@ -1088,6 +1121,35 @@ object ShadowCoreBridge {
                 }
             }
         }
+        val bannedArr = d.optJSONArray("banned_verifying_keys")
+        val bannedKeys = buildList {
+            if (bannedArr != null) {
+                for (i in 0 until bannedArr.length()) {
+                    val h = byteArrayJsonToHex(bannedArr.opt(i))
+                    if (h.length == 64) add(h)
+                }
+            }
+        }
+        val linksArr = d.optJSONArray("join_links")
+        val joinLinks = buildList {
+            if (linksArr != null) {
+                for (i in 0 until linksArr.length()) {
+                    val lo = linksArr.optJSONObject(i) ?: continue
+                    val tid = byteArrayJsonToHex(lo.opt("token_id"))
+                    if (tid.length == 32) {
+                        add(
+                            UiGroupJoinLink(
+                                tokenIdHex = tid,
+                                currentUses = lo.optInt("current_uses", 0),
+                                maxUses = lo.optInt("max_uses", 0),
+                                expiresAtUnix = lo.optLong("expires_at_unix", 0L),
+                                revoked = lo.optBoolean("revoked", false),
+                            )
+                        )
+                    }
+                }
+            }
+        }
         return UiGroupMetadata(
             groupIdHex = byteArrayJsonToHex(d.opt("group_id")),
             conversationIdHex = byteArrayJsonToHex(d.opt("conversation_id")),
@@ -1095,6 +1157,8 @@ object ShadowCoreBridge {
             description = d.optString("description", ""),
             epoch = d.optLong("epoch", 0L),
             members = members,
+            bannedVerifyingKeysHex = bannedKeys,
+            joinLinks = joinLinks,
         )
     }
 
@@ -2052,6 +2116,61 @@ object ShadowCoreBridge {
     fun fetchGlobalPlaneStatus(): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "global_plane_status"))
 
+    fun fetchGlobalPlaneReports(): List<UiGlobalPlaneReport> {
+        val resp = fetchGlobalPlaneStatus()
+        if (resp.optString("status") != "ok") return emptyList()
+        val arr = resp.optJSONArray("data") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val stateRaw = o.opt("state")
+                var label = "Disabled"
+                var isReady = false
+                var hops = 0
+                var rtt = 0
+                when (stateRaw) {
+                    is String -> label = stateRaw
+                    is JSONObject -> {
+                        when {
+                            stateRaw.has("Ready") -> {
+                                val r = stateRaw.optJSONObject("Ready")
+                                hops = r?.optInt("circuit_hops", 0) ?: 0
+                                rtt = r?.optInt("rtt_ms", 0) ?: 0
+                                isReady = true
+                                label = "READY (${hops}h · ${rtt}ms)"
+                            }
+                            stateRaw.has("Bootstrapping") -> {
+                                val b = stateRaw.optJSONObject("Bootstrapping")
+                                label = "BOOT ${b?.optInt("percent", 0) ?: 0}%: ${b?.optString("summary", "").orEmpty()}"
+                            }
+                            stateRaw.has("StaggerWaiting") -> {
+                                val w = stateRaw.optJSONObject("StaggerWaiting")
+                                label = "STAGGER ${w?.optLong("remaining_secs", 0L) ?: 0L}s"
+                            }
+                            stateRaw.has("Degraded") -> {
+                                val d = stateRaw.optJSONObject("Degraded")
+                                label = "DEGRADED: ${d?.optString("reason", "").orEmpty()}"
+                            }
+                        }
+                    }
+                }
+                add(
+                    UiGlobalPlaneReport(
+                        planeId = o.optString("plane_id", "plane_$i"),
+                        displayName = o.optString("display_name", "Plane ${i + 1}"),
+                        stateLabel = label,
+                        isReady = isReady,
+                        circuitHops = hops,
+                        rttMs = rtt,
+                        sharesSent = o.optLong("shares_sent", 0L),
+                        sharesReceived = o.optLong("shares_received", 0L),
+                        circuitPurges = o.optLong("circuit_purges", 0L),
+                    )
+                )
+            }
+        }
+    }
+
     fun runLiveCanaryProbe(seq: Long = canarySeqCounter.getAndIncrement()): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "run_live_canary_probe").put("seq", seq))
 
@@ -2077,6 +2196,17 @@ object ShadowCoreBridge {
     fun getRemoteKillPillStatus(): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "get_remote_kill_pill_status"))
 
+    fun getRemoteKillPillTargetDigest(): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "get_remote_kill_pill_target_digest"))
+
+    fun sanitizeMediaBytesIsolated(rawBytes: ByteArray, filename: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "sanitize_media_bytes_isolated")
+                .put("bytes_b64", android.util.Base64.encodeToString(rawBytes, android.util.Base64.NO_WRAP))
+                .put("filename", filename)
+        )
+
     fun configureRemoteKillPillGuardians(vksB64: List<String>, thresholdK: Int): JSONObject =
         dispatchRaw(
             JSONObject()
@@ -2084,6 +2214,164 @@ object ShadowCoreBridge {
                 .put("guardian_vks_b64", JSONArray(vksB64))
                 .put("threshold_k", thresholdK)
         )
+
+    fun signRemoteKillPillOrder(
+        targetDigestHex: String,
+        guardianIndex: Int = 0,
+        existingPillB64: String? = null,
+        ttlSecs: Long = 86_400L,
+    ): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "sign_remote_kill_pill_order")
+                .put("target_digest_hex", targetDigestHex.trim())
+                .put("guardian_index", guardianIndex)
+                .put("ttl_secs", ttlSecs)
+                .apply {
+                    if (!existingPillB64.isNullOrBlank()) {
+                        put("existing_pill_b64", existingPillB64.trim())
+                    }
+                }
+        )
+
+    fun processRemoteKillPill(killPillB64: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "process_remote_kill_pill")
+                .put("kill_pill_b64", killPillB64.trim())
+        )
+
+    fun queueTyping(convIdHex: String, isTyping: Boolean): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "queue_typing")
+                .put("conversation_id_hex", convIdHex)
+                .put("is_typing", isTyping)
+        )
+
+    fun retransmitUnacked(contactIdHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "retransmit_unacked")
+                .put("contact_id_hex", contactIdHex)
+        )
+
+    fun purgeExpiredNow(): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "purge_expired_now"))
+
+    fun tickTimezoneFlattener(nowMs: Long = System.currentTimeMillis()): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "tick_timezone_flattener").put("now_ms", nowMs))
+
+    fun provisionContactOtpPad(contactIdHex: String, padBytesB64: String, padIdHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "provision_contact_otp_pad")
+                .put("contact_id_hex", contactIdHex)
+                .put("pad_bytes_b64", padBytesB64.trim())
+                .put("pad_id_hex", padIdHex.trim())
+        )
+
+    fun clearContactOtpPad(contactIdHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "clear_contact_otp_pad")
+                .put("contact_id_hex", contactIdHex)
+        )
+
+    fun exportMultiDeviceSyncDelta(deviceIdHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "export_multi_device_sync_delta")
+                .put("device_id_hex", deviceIdHex.trim())
+        )
+
+    fun applyMultiDeviceSyncDelta(deviceIdHex: String, syncKeyHex: String, deltaB64: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "apply_multi_device_sync_delta")
+                .put("device_id_hex", deviceIdHex.trim())
+                .put("sync_key_hex", syncKeyHex.trim())
+                .put("delta_b64", deltaB64.trim())
+        )
+
+    fun getCamouflageTriggers(): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "get_camouflage_triggers"))
+
+    fun exportAirGapQrFountain(dropletCount: Int = 48): List<String> {
+        val resp = dispatchRaw(
+            JSONObject().put("cmd", "export_air_gap_qr_fountain").put("droplet_count", dropletCount)
+        )
+        val arr = resp.optJSONObject("data")?.optJSONArray("qr_uris") ?: return emptyList()
+        return List(arr.length()) { arr.optString(it) }
+    }
+
+    fun verifyTufRelease(
+        verifierB64: String,
+        releaseB64: String,
+        btProofB64: String,
+        binaryB64: String,
+        consistencyProofB64: String? = null,
+    ): JSONObject {
+        val cmd = JSONObject()
+            .put("cmd", "verify_tuf_release")
+            .put("verifier_b64", verifierB64.trim())
+            .put("release_b64", releaseB64.trim())
+            .put("bt_proof_b64", btProofB64.trim())
+            .put("binary_b64", binaryB64.trim())
+        if (!consistencyProofB64.isNullOrBlank()) {
+            cmd.put("consistency_proof_b64", consistencyProofB64.trim())
+        }
+        return dispatchRaw(cmd)
+    }
+
+    fun exportDtnMeshBundle(payloadB64: String): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "dtn_export_bundle").put("payload_b64", payloadB64.trim()))
+
+    fun ingestDtnMeshBundle(bundleB64: String): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "dtn_ingest_bundle").put("bundle_b64", bundleB64.trim()))
+
+    fun loraEncodeKissFrames(payloadB64: String, meshChannelKeyHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "lora_encode_kiss")
+                .put("payload_b64", payloadB64.trim())
+                .put("mesh_channel_key_hex", meshChannelKeyHex.trim())
+        )
+
+    fun loraDecodeKissFrames(kissStreamB64: String, meshChannelKeyHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "lora_decode_kiss")
+                .put("kiss_stream_b64", kissStreamB64.trim())
+                .put("mesh_channel_key_hex", meshChannelKeyHex.trim())
+        )
+
+    fun enableGlobalZeroServerNetExtended(
+        profile: String = "max_paranoia",
+        pluggableTransport: String = "direct",
+        bridgeLines: List<String> = emptyList(),
+        nymGatewayUri: String? = null,
+        veilidBootstraps: List<String> = emptyList(),
+        i2pGarlicRelays: List<String> = emptyList(),
+        socks5UdpProxy: String? = null,
+        delayedReleaseMinMs: Long = 0L,
+        delayedReleaseMaxMs: Long = 0L,
+        cacheDir: String? = null,
+    ): JSONObject {
+        val cmd = JSONObject()
+            .put("cmd", "enable_global_zero_server_net")
+            .put("profile", profile)
+            .put("pluggable_transport", pluggableTransport)
+            .put("bridge_lines", JSONArray(bridgeLines))
+            .put("veilid_bootstraps", JSONArray(veilidBootstraps))
+            .put("i2p_garlic_relays", JSONArray(i2pGarlicRelays))
+            .put("delayed_release_min_ms", delayedReleaseMinMs)
+            .put("delayed_release_max_ms", delayedReleaseMaxMs)
+        if (!nymGatewayUri.isNullOrBlank()) cmd.put("nym_gateway_uri", nymGatewayUri.trim())
+        if (!socks5UdpProxy.isNullOrBlank()) cmd.put("socks5_udp_proxy", socks5UdpProxy.trim())
+        if (!cacheDir.isNullOrBlank()) cmd.put("cache_dir", cacheDir)
+        return dispatchRaw(cmd)
+    }
 
     private fun byteArrayJsonToHex(raw: Any?): String {
         if (raw is String) return raw

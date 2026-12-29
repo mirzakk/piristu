@@ -24,6 +24,7 @@ import org.shadow.app.R
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.security.AppCamouflageManager
 import org.shadow.app.security.CamouflageMode
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.security.VaultSessionManager
 import java.io.File
@@ -90,6 +91,7 @@ class MixnetForegroundService : Service() {
                     val gotNew = (tickData?.optBoolean("got_new", false) == true) ||
                         (tickData?.optBoolean("captured_now", false) == true) ||
                         ((tickData?.optInt("captured_now", 0) ?: 0) > 0)
+                    ShadowDebugTrace.lifecycle("MixnetForegroundService", "lockedSpoolerTick", "status=${tick.optString("status")} gotNew=$gotNew")
                     if (gotNew && AppCamouflageManager.currentMode(this@MixnetForegroundService) == CamouflageMode.SHADOW) {
                         postNeutralSyncUpdate()
                     }
@@ -146,9 +148,10 @@ class MixnetForegroundService : Service() {
                 override fun onAvailable(network: Network) {
                     val handle = network.networkHandle
                     if (lastNetworkHandle != -1L && lastNetworkHandle != handle) {
+                        ShadowDebugTrace.net("ROAMING", "networkChanged", "old=$lastNetworkHandle new=$handle")
                         // Wi-Fi <-> 4G/5G roaming detected: purge all PQ-Noise/Tor/I2P pools immediately!
                         serviceScope.launch {
-                            runBestEffort { ShadowCoreBridge.notifyNetworkRoaming() }
+                            runBestEffort("roaming_purge") { ShadowCoreBridge.notifyNetworkRoaming() }
                         }
                     }
                     lastNetworkHandle = handle

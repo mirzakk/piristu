@@ -138,6 +138,7 @@ import org.shadow.app.bridge.UiPollTally
 import org.shadow.app.hardware.AudioCbrEngine
 import org.shadow.app.hardware.VoiceCaptureHandle
 import org.shadow.app.security.ClipboardGuard
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.components.AnimatedSmoothBar
@@ -212,6 +213,27 @@ fun ConversationScreen(
     val listState = rememberLazyListState()
 
     var draft by remember(conversation.idHex) { mutableStateOf(conversation.draftText ?: "") }
+    var lastTypingSent by remember(conversation.idHex) { mutableStateOf(false) }
+    LaunchedEffect(draft, conversation.idHex) {
+        val nowTyping = draft.isNotBlank() && !conversation.isSavedMessages
+        if (nowTyping != lastTypingSent) {
+            delay(if (nowTyping) 350L else 150L)
+            lastTypingSent = nowTyping
+            withContext(ShadowDispatchers.CryptoIo) {
+                ShadowCoreBridge.queueTyping(conversation.idHex, nowTyping)
+            }
+        }
+    }
+    // Live open-chat read receipt: whenever a new peer message arrives while viewing this chat,
+    // immediately queue an encrypted Read Receipt so the peer sees the blue double-tick live!
+    val latestPeerMsgId = messages.lastOrNull { !it.senderIsSelf }?.idHex
+    LaunchedEffect(conversation.idHex, latestPeerMsgId) {
+        if (!latestPeerMsgId.isNullOrBlank() && !conversation.isSavedMessages) {
+            withContext(ShadowDispatchers.CryptoIo) {
+                ShadowCoreBridge.queueReadReceipt(conversation.idHex, latestPeerMsgId)
+            }
+        }
+    }
     // User choice #3: Built-in Zero-Log Private Keyboard ON by default in all chats!
     var useSecureKeyboard by remember(useSecureKeyboardDefault) { mutableStateOf(useSecureKeyboardDefault) }
     var showEmojiBar by remember { mutableStateOf(false) }
@@ -474,6 +496,7 @@ fun ConversationScreen(
     }
 
     fun commitSendDraft(clean: String) {
+        ShadowDebugTrace.ui("ConversationScreen", "send_message", "isEdit=${editingMsg != null} chars=${clean.length}")
         val editTarget = editingMsg
         if (editTarget != null) {
             onEditMessage(editTarget.idHex, clean)

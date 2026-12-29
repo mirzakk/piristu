@@ -9,12 +9,14 @@ import androidx.core.content.ContextCompat
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.security.DeviceSecurityShield
 import org.shadow.app.security.HardwareKeystore
+import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.VaultSessionManager
 
 class ShadowApplication : Application() {
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                ShadowDebugTrace.lifecycle("ShadowApplication", "ACTION_SCREEN_OFF", "inCall=${VaultSessionManager.isInActiveVoiceCall()}")
                 // PRT-15 FIX: Exempt active encrypted voice calls from screen-off lock!
                 if (VaultSessionManager.isInActiveVoiceCall()) return
                 VaultSessionManager.lockAndZeroizeImmediately(this@ShadowApplication)

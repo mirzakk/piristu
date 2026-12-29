@@ -637,3 +637,111 @@ async fn red_team_7_10_live_pq_noise_tcp_servers_xor_pir_rlwe_pir_directory_and_
             .is_err()
     );
 }
+
+#[test]
+fn three_member_group_leave_zero_split_brain_when_backup_polls_first() {
+    let fabric = SimulatedMixnetFabric::new_five_hop_diverse().unwrap();
+    let fabric_dyn: Arc<dyn MixnetFabric> = fabric.clone();
+    let dir_a = tmp_dir("leave-alice");
+    let dir_b = tmp_dir("leave-bob");
+    let dir_c = tmp_dir("leave-charlie");
+    let creds_a = VaultCredentials::pin_only(b"135790");
+    let creds_b = VaultCredentials::pin_only(b"246810");
+    let creds_c = VaultCredentials::pin_only(b"357913");
+
+    let mut alice = ShadowMessengerService::initialize_on_disk(
+        &dir_a,
+        fast_cfg(),
+        PoolConfig::fast_test(),
+        &creds_a,
+        None,
+        None,
+        Arc::clone(&fabric_dyn),
+    )
+    .unwrap();
+    alice.set_self_display_name("Alice".into()).unwrap();
+
+    let mut bob = ShadowMessengerService::initialize_on_disk(
+        &dir_b,
+        fast_cfg(),
+        PoolConfig::fast_test(),
+        &creds_b,
+        None,
+        None,
+        Arc::clone(&fabric_dyn),
+    )
+    .unwrap();
+    bob.set_self_display_name("Bob".into()).unwrap();
+
+    let mut charlie = ShadowMessengerService::initialize_on_disk(
+        &dir_c,
+        fast_cfg(),
+        PoolConfig::fast_test(),
+        &creds_c,
+        None,
+        None,
+        Arc::clone(&fabric_dyn),
+    )
+    .unwrap();
+    charlie.set_self_display_name("Charlie".into()).unwrap();
+
+    // Alice creates group & invites Bob + Charlie via live join link!
+    let (gid, conv_a) = alice
+        .create_group("Triad Group".into(), "Split-brain regression".into())
+        .unwrap();
+    let join_uri = alice.create_group_join_link(gid, 3600, 10).unwrap();
+
+    bob.request_join_group_via_link(&join_uri).unwrap();
+    charlie.request_join_group_via_link(&join_uri).unwrap();
+    assert_eq!(alice.process_pending_group_joins().unwrap(), 2);
+    assert_eq!(bob.poll_group_welcomes().unwrap().len(), 1);
+    assert_eq!(charlie.poll_group_welcomes().unwrap().len(), 1);
+    let _ = bob.poll_all_inbound().unwrap();
+    let _ = charlie.poll_all_inbound().unwrap();
+
+    assert_eq!(alice.vault.store.groups[&gid].members.len(), 3);
+    assert_eq!(bob.vault.store.groups[&gid].members.len(), 3);
+    assert_eq!(charlie.vault.store.groups[&gid].members.len(), 3);
+
+    // Charlie voluntarily leaves (RFC 9420 LeaveProposal).
+    charlie.leave_group(gid).unwrap();
+
+    // CRITICAL RACE CONDITION: Bob (Member, backup rank 1) polls BEFORE Alice (Owner, rank 0)!
+    // Previously BOTH Bob and Alice committed independently and permanently split-brained the group!
+    let _ = bob.poll_all_inbound().unwrap();
+    assert_eq!(
+        bob.vault.store.groups[&gid].members.len(),
+        3,
+        "backup rank 1 must defer commit briefly so rank 0 owner commits cleanly without epoch fork"
+    );
+
+    // Now Alice (Owner, rank 0) polls and commits Charlie's LeaveProposal immediately!
+    let _ = alice.poll_all_inbound().unwrap();
+    assert_eq!(alice.vault.store.groups[&gid].members.len(), 2);
+
+    // Now Bob polls and applies Alice's exact commit cleanly!
+    let _ = bob.poll_all_inbound().unwrap();
+    assert_eq!(bob.vault.store.groups[&gid].members.len(), 2);
+    assert_eq!(
+        alice.vault.store.groups[&gid].epoch,
+        bob.vault.store.groups[&gid].epoch
+    );
+
+    // Post-leave message from Alice MUST decrypt cleanly on Bob (zero split-brain!)
+    let conv_b = bob.vault.store.groups[&gid].conversation_id;
+    alice
+        .send_text(conv_a, "POST_LEAVE_CONVERGED_SECRET".into(), None)
+        .unwrap();
+    let _ = bob.poll_all_inbound().unwrap();
+    let bob_msgs = bob.load_messages_page(conv_b, 0, 20);
+    assert!(
+        bob_msgs
+            .iter()
+            .any(|m| matches!(&m.body, MessageBody::Text { text, .. } if text == "POST_LEAVE_CONVERGED_SECRET")),
+        "Bob failed to receive post-leave message after Charlie departed!"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let _ = std::fs::remove_dir_all(&dir_c);
+}
