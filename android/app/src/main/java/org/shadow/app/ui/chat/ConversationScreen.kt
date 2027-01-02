@@ -244,6 +244,7 @@ fun ConversationScreen(
     var replyToMsg by remember { mutableStateOf<UiMessage?>(null) }
     var editingMsg by remember { mutableStateOf<UiMessage?>(null) }
     var pendingSaveFileMsg by remember { mutableStateOf<UiMessage?>(null) }
+    var pendingQuarantineExportMsg by remember { mutableStateOf<UiMessage?>(null) }
     // In-App RAM-Only Zero-Export Document/File Viewer (`User choice #3`: locked `/Downloads` export!)
     var inAppDocPreviewTitle by remember { mutableStateOf<String?>(null) }
     var inAppDocPreviewText by remember { mutableStateOf<String?>(null) }
@@ -930,10 +931,12 @@ fun ConversationScreen(
                         enter = expandVertically() + fadeIn(),
                         exit = shrinkVertically() + fadeOut(),
                     ) {
-                        SecureInAppQwertyKeyboard(
-                            onChar = { ch -> draft += ch },
+                        org.shadow.app.ui.components.SecureInternalKeyboard(
+                            onCharPressed = { ch -> draft += ch },
                             onBackspace = { draft = draft.dropLast(1) },
-                            onSend = { submitDraft() },
+                            onClearAll = { draft = "" },
+                            onSubmit = { submitDraft() },
+                            submitLabel = trEnNow("Gönder", "Send"),
                         )
                     }
                 }
@@ -1118,10 +1121,15 @@ fun ConversationScreen(
                         },
                         onOpenImage = { lightboxMessage = msg },
                         onDownloadFile = {
+                            val isQuarantinedRaw = !msg.cdrVerified && isQuarantinedBinaryMime(msg.attachmentMime)
                             if (allowPlaintextExport) {
-                                pendingSaveFileMsg = msg
-                                VaultSessionManager.markSystemPickerLaunched()
-                                saveFileLauncher.launch(msg.filename ?: "dosya.bin")
+                                if (isQuarantinedRaw) {
+                                    pendingQuarantineExportMsg = msg
+                                } else {
+                                    pendingSaveFileMsg = msg
+                                    VaultSessionManager.markSystemPickerLaunched()
+                                    saveFileLauncher.launch(msg.filename ?: "dosya.bin")
+                                }
                             } else {
                                 // User choice #3: Zero-Export In-App RAM-Only Viewer (NEVER writes plaintext to /Downloads!)
                                 scope.launch {
@@ -1518,7 +1526,7 @@ fun ConversationScreen(
                             modifier = Modifier.clickable {
                                 showShareContactPicker = false
                                 // FAZ 6 FIX: Share the SELECTED contact's own SAS verification reference (NEVER spoof a self-invite under their name!)
-                                val contactRef = "shadow://contact/${c.idHex.take(16)}?sas=${c.sasFingerprint}"
+                                val contactRef = "${org.shadow.app.security.StealthStorageConfig.legacyContactRefPrefix}${c.idHex.take(16)}?sas=${c.sasFingerprint}"
                                 onSendSharedContact(c.displayName, contactRef)
                             },
                         )
@@ -1588,6 +1596,47 @@ fun ConversationScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showConfirmClearDialog = false }) { Text(trEn("İptal", "Cancel")) }
+            },
+        )
+    }
+
+    pendingQuarantineExportMsg?.let { qMsg ->
+        AlertDialog(
+            onDismissRequest = { pendingQuarantineExportMsg = null },
+            title = {
+                Text(
+                    trEnLang(
+                        currentLang,
+                        "⚠️ Karantina Dosyası Dışa Aktarımı",
+                        "⚠️ Quarantined Raw Binary Export"
+                    )
+                )
+            },
+            text = {
+                Text(
+                    trEnLang(
+                        currentLang,
+                        "Bu dosya (${qMsg.filename ?: "dosya.bin"}) üstveri, dosya adı, zaman damgası ve bilinen hata ayıklama yollarından temizlendi ancak çalıştırılabilir veya ham ikili formatında.\n\nUygulama bu dosyayı asla otomatik açmaz veya çalıştırmaz. Yalnızca kaynağına %100 güveniyorsanız dışa aktarın.",
+                        "This file (${qMsg.filename ?: "dosya.bin"}) was scrubbed of metadata, filename, timestamps, and debug paths, but remains a raw binary container.\n\nThis app never auto-opens or executes files. Export only if you fully trust the sender."
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingQuarantineExportMsg = null
+                        pendingSaveFileMsg = qMsg
+                        VaultSessionManager.markSystemPickerLaunched()
+                        saveFileLauncher.launch(qMsg.filename ?: "dosya.bin")
+                    },
+                ) {
+                    Text(trEnLang(currentLang, "Yine de Dışa Aktar", "Export Anyway"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingQuarantineExportMsg = null }) {
+                    Text(trEnLang(currentLang, "İptal", "Cancel"))
+                }
             },
         )
     }
@@ -1948,6 +1997,25 @@ private fun ModernMessageBubble(
                                     color = bubbleText.copy(alpha = 0.78f),
                                     fontSize = 11.sp,
                                 )
+                                val badgeText = when {
+                                    msg.cdrVerified -> trEnNow("✓ Derin CDR Temizlendi", "✓ Deep CDR Reconstructed")
+                                    isQuarantinedBinaryMime(msg.attachmentMime) -> trEnNow(
+                                        "⚠️ Karantina (Üstveri/Ad/Zaman Temizlendi — Ham İkili)",
+                                        "⚠️ Quarantine (Metadata/Name/Time Scrubbed — Raw Binary)"
+                                    )
+                                    else -> trEnNow(
+                                        "🛡️ Derin Üstveri & Makro Temizlendi",
+                                        "🛡️ Deep Metadata & Macro Scrubbed"
+                                    )
+                                }
+                                Text(
+                                    text = badgeText,
+                                    color = bubbleText.copy(alpha = 0.85f),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                         if (msg.text.isNotBlank()) {
@@ -2119,6 +2187,15 @@ private fun readBoundedAttachmentBytes(stream: java.io.InputStream, maxBytes: In
     } finally {
         buf.fill(0)
     }
+}
+
+private fun isQuarantinedBinaryMime(mime: String?): Boolean {
+    val m = mime?.lowercase() ?: return true
+    return m == "application/octet-stream" ||
+        m.contains("x-dosexec") ||
+        m.contains("x-elf") ||
+        m.contains("android.package-archive") ||
+        m.contains("x-mach-binary")
 }
 
 private fun resolveDisplayFilename(context: Context, uri: android.net.Uri): String? {

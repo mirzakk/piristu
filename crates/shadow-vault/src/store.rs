@@ -50,6 +50,17 @@ pub struct ContactSessionBundle {
     pub otp_pool: Option<OtpPadPool>,
     pub tx_otp_pool: Option<OtpPadPool>,
     pub rx_otp_pool: Option<OtpPadPool>,
+    /// Own per-contact Ed25519 + ML-DSA-87 conversation identity for authenticated `SessionResync` & multi-device (`Y2`/`Y3`).
+    #[serde(default)]
+    pub self_contact_identity: Option<ConversationIdentityExport>,
+    /// Consecutive ratchet decryption failures counter (`Y3` automatic `SessionResyncOffer` trigger at >= 3!).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub consecutive_decrypt_failures: u8,
+    /// True once E2E Category-5 Classic McEliece 6688128f secret has been mixed into this ratchet (`D1b`).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub quad_hybrid_mceliece_verified: bool,
 }
 
 impl core::fmt::Debug for ContactSessionBundle {
@@ -183,6 +194,86 @@ pub struct PersistedPendingGroupJoinLink {
     #[serde(default)]
     #[zeroize(skip)]
     pub last_invite_publish_unix: u64,
+    /// Optional creator-signed delegation certificate authorizing a promoted `Admin` to admit new joiners
+    /// while the original creator is offline (`D2` — preserves strict `MLS-02` cryptographic pinning!).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub admin_delegation_cert: Option<AdminDelegationCert>,
+}
+
+/// Cryptographic delegation certificate signed by a group link's creator authorizing another `Admin`
+/// to sign MLS `Welcome` messages for joiners using that link (`D2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminDelegationCert {
+    pub group_id: GroupId,
+    pub creator_vk: [u8; 32],
+    pub delegated_admin_vk: [u8; 32],
+    pub expires_at_unix: u64,
+    pub signature: Vec<u8>,
+}
+
+/// Signed descriptor of an authorized companion device (`Y2` Signal Sesame multi-device fan-out).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedDeviceEntry {
+    pub device_id: [u8; 16],
+    pub device_name: String,
+    pub rendezvous_epoch_id: BlindedEpochId,
+    pub prekey_bundle: shadow_crypto::pqxdh::SignedPrekeyBundle,
+}
+
+/// Device manifest signed by the user's primary identity so contacts verify and fan-out to sibling devices (`Y2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedDeviceList {
+    pub list_seq: u64,
+    pub primary_vk: [u8; 32],
+    pub devices: Vec<SignedDeviceEntry>,
+    pub signature: Vec<u8>,
+}
+
+/// Independent per-sibling-device PQXDH + TripleRatchet session (`Y2`: zero ratchet collision, no OTP cloning).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct SiblingDeviceSession {
+    pub ratchet: TripleRatchetSnapshot,
+    pub tx_mailbox_secret: [u8; 32],
+    #[zeroize(skip)]
+    pub tx_mailbox_epoch: u64,
+    pub rx_mailbox_secret: [u8; 32],
+    #[zeroize(skip)]
+    pub rx_mailbox_epoch: u64,
+    #[zeroize(skip)]
+    pub rx_consumed_epochs: BTreeSet<u64>,
+    #[zeroize(skip)]
+    pub transcript_hash: [u8; 32],
+}
+
+impl core::fmt::Debug for SiblingDeviceSession {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SiblingDeviceSession")
+            .field("tx_epoch", &self.tx_mailbox_epoch)
+            .field("rx_epoch", &self.rx_mailbox_epoch)
+            .finish()
+    }
+}
+
+/// Persisted pending outbound `SessionResyncOffer` awaiting peer `SessionResyncAccept` (`Y3`).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PendingSessionResyncOffer {
+    #[zeroize(skip)]
+    pub contact_id: ContactId,
+    #[zeroize(skip)]
+    pub resync_nonce: [u8; 16],
+    pub responder_state: ResponderPrekeyExport,
+    #[zeroize(skip)]
+    pub created_at_unix: u64,
+}
+
+impl core::fmt::Debug for PendingSessionResyncOffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingSessionResyncOffer")
+            .field("contact_id", &self.contact_id)
+            .field("created_at_unix", &self.created_at_unix)
+            .finish()
+    }
 }
 
 impl core::fmt::Debug for PersistedPendingGroupJoinLink {
@@ -292,6 +383,34 @@ pub struct PersistedRuntimeState {
     /// Compact `piristu://g/...` group invites awaiting anonymity-network invite delivery.
     #[serde(default)]
     pub pending_compact_group_joins: Vec<PersistedPendingCompactGroupJoin>,
+    /// Unique identifier for THIS device (`Y2` Signal Sesame multi-device).
+    #[serde(default)]
+    pub own_device_id: Option<[u8; 16]>,
+    /// Independent sub-identity & rendezvous mailbox for THIS companion device (`Y2`).
+    #[serde(default)]
+    pub own_sibling_rendezvous_epoch_id: Option<BlindedEpochId>,
+    #[serde(default)]
+    pub own_sibling_responder_state: Option<ResponderPrekeyExport>,
+    /// Authorized sibling devices registered by this vault's primary device (`Y2`).
+    #[serde(default)]
+    pub registered_sibling_entries: Vec<SignedDeviceEntry>,
+    #[serde(default)]
+    pub device_list_seq: u64,
+    /// Verified sibling device lists received from contacts (`Y2`).
+    #[serde(default)]
+    pub peer_device_lists: BTreeMap<ContactId, SignedDeviceList>,
+    /// Independent per-sibling-device PQXDH + TripleRatchet sessions (`Y2`: zero ratchet collision!).
+    #[serde(default)]
+    pub peer_sibling_sessions: BTreeMap<(ContactId, [u8; 16]), SiblingDeviceSession>,
+    /// Pending outbound `SessionResyncOffer` handshakes (`Y3`).
+    #[serde(default)]
+    pub pending_session_resyncs: Vec<PendingSessionResyncOffer>,
+    /// Anti-replay set of processed `SessionResync` nonces (`Y3`).
+    #[serde(default)]
+    pub seen_resync_nonces: Vec<[u8; 16]>,
+    /// Persisted in-progress & recent over-the-network Group DC-Net rounds (`D1a` — survives lock/screen-off!).
+    #[serde(default)]
+    pub group_dcnet_rounds_blob: BTreeMap<(GroupId, u64), Vec<u8>>,
 }
 
 /// Atomically persisted sealed wire cell awaiting mixnet/multi-plane emission (`service.rs` zero-drift outbox!).

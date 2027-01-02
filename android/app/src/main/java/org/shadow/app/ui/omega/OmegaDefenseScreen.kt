@@ -66,8 +66,13 @@ import org.shadow.app.hardware.OfflineDtnMeshManager
 import org.shadow.app.hardware.RNodeLoraTransport
 import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.security.ClipboardGuard
+import org.shadow.app.security.DeviceSecurityShield
+import org.shadow.app.security.MvtProbeSeverity
+import org.shadow.app.security.MvtSpywareAuditReport
+import org.shadow.app.security.PrivateSpaceShield
 import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
+import org.shadow.app.security.StealthStorageConfig
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.components.QrCodeScannerOverlay
 import org.shadow.app.runBestEffort
@@ -82,6 +87,7 @@ fun OmegaDefenseScreen(
     onToggleTimezoneFlattening: (Boolean) -> Unit = {},
     onToggleFivePlaneAont: (Boolean) -> Unit = {},
     onRemoteKillPillExecuted: () -> Unit = {},
+    onOpenAirGapCourier: (() -> Unit)? = null,
     onRefreshStatus: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -199,13 +205,17 @@ fun OmegaDefenseScreen(
     var dtnStatusText by remember { mutableStateOf<String?>(null) }
     var loraHostPort by remember { mutableStateOf("127.0.0.1:8001") }
     var loraChannelKeyHex by remember { mutableStateOf("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff") }
-    var loraTestText by remember { mutableStateOf("PIRISTU-LORA-SOS") }
+    var loraTestText by remember { mutableStateOf("AIRGAP-LORA-SOS") }
     var loraStatusText by remember { mutableStateOf<String?>(null) }
+    var mvtReport by remember { mutableStateOf<MvtSpywareAuditReport?>(null) }
+    var mvtBusy by remember { mutableStateOf(false) }
+    val profileIsolation = remember { PrivateSpaceShield.inspect(context) }
 
     LaunchedEffect(Unit) {
         planeReports = withContext(ShadowDispatchers.CryptoIo) {
             ShadowCoreBridge.fetchGlobalPlaneReports()
         }
+        mvtReport = DeviceSecurityShield.runMvtSpywareSelfAuditAsync(context)
     }
 
     // Smooth camera-friendly Air-Gap QR fountain cadence (default 900ms, pauseable + manual step!)
@@ -256,12 +266,8 @@ fun OmegaDefenseScreen(
             continuousMode = true,
             statusSubtitle = scanProgressText,
             onQrScanned = { rawUri ->
-                val uri = if (rawUri.trim().startsWith("piristu-qr://")) {
-                    "shadow-qr://" + rawUri.trim().removePrefix("piristu-qr://")
-                } else {
-                    rawUri.trim()
-                }
-                if (uri.startsWith("shadow-qr://")) {
+                val uri = StealthStorageConfig.normalizeQrDropletUri(rawUri)
+                if (uri.startsWith(StealthStorageConfig.legacyQrPrefix)) {
                     scope.launch {
                         val resp = withContext(ShadowDispatchers.CryptoIo) {
                             ShadowCoreBridge.ingestAirGapQrDroplet(uri)
@@ -292,7 +298,7 @@ fun OmegaDefenseScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = trEnNow("PİRİSTU · KÜRESEL GÖZLEMCİ KALKANI", "PIRISTU · GLOBAL ADVERSARY SHIELD"),
+            text = trEnNow("${StealthStorageConfig.brandName().uppercase()} · KÜRESEL GÖZLEMCİ KALKANI", "${StealthStorageConfig.brandName().uppercase()} · GLOBAL ADVERSARY SHIELD"),
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
@@ -311,6 +317,108 @@ fun OmegaDefenseScreen(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary
         )
+
+        // Phase 5 & 6 — Anti-Pegasus MVT Local Spyware Self-Audit HUD + OS Profile Hardware Isolation + 2-Device Courier
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    trEnNow("Anti-Pegasus Öz-Denetim (MVT) & OS Profil İzolasyonu", "Anti-Pegasus Self-Audit (MVT) & OS Profile Isolation"),
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "${profileIsolation.label} (API ${profileIsolation.apiLevel})",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (profileIsolation.isHardwareProfileIsolated) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = profileIsolation.guidance,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { PrivateSpaceShield.openProfileIsolationSettings(context) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            if (profileIsolation.supportsPrivateSpace) trEnNow("Özel Alan Ayarları", "Private Space Settings")
+                            else trEnNow("Profil Ayarları", "Profile Settings"),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                        )
+                    }
+                    Button(
+                        enabled = !mvtBusy,
+                        onClick = {
+                            mvtBusy = true
+                            ShadowDebugTrace.ui("OmegaDefenseScreen", "run_mvt_self_audit")
+                            scope.launch {
+                                mvtReport = DeviceSecurityShield.runMvtSpywareSelfAuditAsync(context)
+                                mvtBusy = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            if (mvtBusy) trEnNow("Taranıyor...", "Scanning...")
+                            else trEnNow("MVT Denetimi Yenile", "Re-Run MVT Audit"),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                mvtReport?.let { rep ->
+                    Text(
+                        text = trEnNow(
+                            "Risk Skoru: ${rep.overallRiskScore}/100 · pKVM/AVF=${if (rep.pkvmSupported) "VAR" else "YOK"} · Kritik Sinyal=${rep.hasCriticalCompromiseSignal}",
+                            "Risk Score: ${rep.overallRiskScore}/100 · pKVM/AVF=${if (rep.pkvmSupported) "YES" else "NO"} · Critical Signal=${rep.hasCriticalCompromiseSignal}"
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = if (rep.hasCriticalCompromiseSignal) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    )
+                    rep.probes.forEach { probe ->
+                        val iconTag = when (probe.severity) {
+                            MvtProbeSeverity.PASS -> "✓"
+                            MvtProbeSeverity.WARN -> "⚠"
+                            MvtProbeSeverity.FAIL -> "✖"
+                            MvtProbeSeverity.INFO -> "•"
+                        }
+                        val tint = when (probe.severity) {
+                            MvtProbeSeverity.PASS -> MaterialTheme.colorScheme.primary
+                            MvtProbeSeverity.WARN -> Color(0xFFF59E0B)
+                            MvtProbeSeverity.FAIL -> MaterialTheme.colorScheme.error
+                            MvtProbeSeverity.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            text = "$iconTag ${probe.title}: ${probe.detail}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tint,
+                        )
+                    }
+                    Text(
+                        text = trEnNow(
+                            "Dürüst Güvenlik Notu: Hiçbir kullanıcı-alanı uygulaması çekirdek (EL1) zero-click Pegasus saldırısını %100 engelleyemez. Mutlak koruma için aşağıdaki 2-Cihaz Air-Gap Optik Kurye akışını kullanın.",
+                            "Honest Security Note: No user-space app can stop a full EL1 kernel zero-click Pegasus implant. For absolute key isolation, use the 2-Device Air-Gap Optical Courier below."
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (onOpenAirGapCourier != null) {
+                    Button(
+                        onClick = onOpenAirGapCourier,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(trEnNow("2-Cihaz Air-Gap Optik Kurye İstasyonunu Aç", "Open 2-Device Air-Gap Optical Courier Station"))
+                    }
+                }
+            }
+        }
 
         // 0. Serverless Global Multi-Network Hub (Tor arti-client + I2P Hidden + Veilid + BEP-44 + Pluggable Transports!)
         Card(
@@ -414,7 +522,7 @@ fun OmegaDefenseScreen(
                                 val bridges = bridgeLineInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
                                 val veilids = veilidBootstrapInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
                                 val i2ps = i2pGarlicRelayInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                                val netCacheDir = File(context.filesDir, "shadow_forensic_vault/public_net_cache").absolutePath
+                                val netCacheDir = File(StealthStorageConfig.vaultDir(context), "public_net_cache").absolutePath
                                 val resp = withContext(ShadowDispatchers.CryptoIo) {
                                     ShadowCoreBridge.enableGlobalZeroServerNetExtended(
                                         profile = globalNetProfile,
@@ -1046,7 +1154,7 @@ fun OmegaDefenseScreen(
                     OutlinedButton(
                         onClick = {
                             VaultSessionManager.markSystemPickerLaunched()
-                            saveKillPillLauncher.launch("piristu-order.killpill")
+                            saveKillPillLauncher.launch(if (StealthStorageConfig.isChameleonBuild) "order.kp" else "piristu-order.killpill")
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(trEnNow("İmzalı Kapsülü Dosyaya Kaydet (.killpill)", "Save Signed Pill (.killpill)")) }
@@ -1134,8 +1242,8 @@ fun OmegaDefenseScreen(
                 Text(trEnNow("6. İnternetsiz Karartma DTN Mesh & RNode LoRa KISS Radyo", "6. Off-Grid Blackout DTN Mesh & RNode LoRa KISS Radio"), fontWeight = FontWeight.Bold)
                 Text(
                     trEnNow(
-                        "DTN Durumu: ${if (dtnRunning) "AKTİF" else "KAPALI"} · Gönderilen=${OfflineDtnMeshManager.txCount()} · Alınan=${OfflineDtnMeshManager.rxCount()}",
-                        "DTN State: ${if (dtnRunning) "ACTIVE" else "OFF"} · TX=${OfflineDtnMeshManager.txCount()} · RX=${OfflineDtnMeshManager.rxCount()}"
+                        "DTN Durumu: ${if (dtnRunning) "AKTİF" else "KAPALI"} · Wi-Fi Direct: ${if (OfflineDtnMeshManager.isWifiDirectActive()) "AÇIK (${OfflineDtnMeshManager.wifiDirectPeerCount()} eş)" else "KAPALI"} · Gönderilen=${OfflineDtnMeshManager.txCount()} · Alınan=${OfflineDtnMeshManager.rxCount()}",
+                        "DTN State: ${if (dtnRunning) "ACTIVE" else "OFF"} · Wi-Fi Direct: ${if (OfflineDtnMeshManager.isWifiDirectActive()) "ON (${OfflineDtnMeshManager.wifiDirectPeerCount()} peers)" else "OFF"} · TX=${OfflineDtnMeshManager.txCount()} · RX=${OfflineDtnMeshManager.rxCount()}"
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
@@ -1163,9 +1271,9 @@ fun OmegaDefenseScreen(
                                 dtnStatusText = trEnNow("DTN Mesh dinleyicisi durduruldu.", "DTN Mesh listener stopped.")
                             } else {
                                 OfflineDtnMeshManager.configurePeerTargets(dtnPeersCsv)
-                                OfflineDtnMeshManager.start(scope)
+                                OfflineDtnMeshManager.start(scope, context = context, enableWifiDirect = true)
                                 dtnRunning = OfflineDtnMeshManager.isRunning()
-                                dtnStatusText = trEnNow("✓ DTN Mesh LAN Multicast + Peer dinleyicisi aktif!", "✓ DTN Mesh LAN Multicast + Peer listener active!")
+                                dtnStatusText = trEnNow("✓ DTN Mesh (MulticastLock + Wi-Fi Direct + Dönen Anahtarlı Çerçeve) aktif!", "✓ DTN Mesh (MulticastLock + Wi-Fi Direct + Rotating Keyed Frames) active!")
                             }
                         },
                         modifier = Modifier.weight(1f),
@@ -1265,6 +1373,57 @@ fun OmegaDefenseScreen(
                         },
                         modifier = Modifier.weight(1f),
                     ) { Text(trEnNow("LoRa KISS Test", "LoRa KISS Test")) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = loraChannelKeyHex.trim().length == 64,
+                        onClick = {
+                            scope.launch {
+                                val parts = loraHostPort.trim().split(":")
+                                val host = parts.getOrNull(0)?.takeIf { it.isNotBlank() }
+                                val port = parts.getOrNull(1)?.toIntOrNull() ?: 8001
+                                val res = withContext(ShadowDispatchers.NetworkSyncIo) {
+                                    RNodeLoraTransport.sendQueuedMessagesOverLora(
+                                        context = context,
+                                        tcpHost = host,
+                                        tcpPort = port,
+                                        meshChannelKeyHex = loraChannelKeyHex.trim(),
+                                    )
+                                }
+                                loraStatusText = res.fold(
+                                    onSuccess = { bytes ->
+                                        trEnNow("✓ Kuyruktaki sohbet mesajları LoRa ile iletildi ($bytes B KISS)", "✓ Queued chat messages transmitted over LoRa ($bytes B KISS)")
+                                    },
+                                    onFailure = { err ->
+                                        trEnNow("LoRa kuyruk gönderimi: ${err.message}", "LoRa queue TX: ${err.message}")
+                                    }
+                                )
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(trEnNow("Kuyruğu LoRa Gönder", "Send Queue via LoRa")) }
+                    OutlinedButton(
+                        enabled = loraChannelKeyHex.trim().length == 64,
+                        onClick = {
+                            if (RNodeLoraTransport.isInboundListenerRunning()) {
+                                RNodeLoraTransport.stopLoraInboundListener()
+                                loraStatusText = trEnNow("LoRa dinleyici durduruldu.", "LoRa inbound listener stopped.")
+                            } else {
+                                val parts = loraHostPort.trim().split(":")
+                                val host = parts.getOrNull(0)?.takeIf { it.isNotBlank() }
+                                val port = parts.getOrNull(1)?.toIntOrNull() ?: 8001
+                                RNodeLoraTransport.startLoraInboundListener(
+                                    context = context,
+                                    scope = scope,
+                                    tcpHost = host,
+                                    tcpPort = port,
+                                    meshChannelKeyHex = loraChannelKeyHex.trim(),
+                                )
+                                loraStatusText = trEnNow("✓ LoRa USB-OTG / TCP-KISS gelen mesaj dinleyici aktif!", "✓ LoRa USB-OTG / TCP-KISS inbound listener active!")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (RNodeLoraTransport.isInboundListenerRunning()) trEnNow("LoRa Dinleyici Durdur", "Stop LoRa RX") else trEnNow("LoRa Dinle", "Listen LoRa RX")) }
                 }
                 loraStatusText?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)

@@ -27,25 +27,30 @@ use serde::{Deserialize, Deserializer, Serialize};
 use shadow_airgap::DeviceIsolationRole;
 use shadow_aont::NetworkShare;
 use shadow_cdr::{MediaSanitizer, StrictCdrGuard};
+use shadow_core::airgap_courier::{BlindOpticalCourier, OfflineCarrierBundleDecoder};
 use shadow_core::human_shield::StylometryAndWatermarkGuard;
 use shadow_core::locked_spooler::LockedBackgroundSpooler;
 use shadow_core::service::{
-    ContactAcceptOutcome, GroupJoinOutcome, LiveMixNodeTuple, ProfileUpdatePatch,
+    AttachmentDownloadPlan, ContactAcceptOutcome, GroupJoinOutcome, LiveMixNodeTuple,
+    ProfileUpdatePatch,
 };
 use shadow_core::{MaxParanoiaConfig, ShadowMessengerService};
+use shadow_crypto::diceware::{estimate_passphrase_entropy, generate_diceware_passphrase};
 use shadow_crypto::otp::OtpPadPool;
 use shadow_crypto::slh_dsa::DualVerifyingKey;
+use shadow_ctap2::{Ctap2CredentialRecord, Ctap2SessionStep, Ctap2VaultSession};
 use shadow_media::voice_note::VoiceAnonymizerProfile;
+use shadow_memlock::anti_tamper::run_native_integrity_audit;
 use shadow_transport::loopback_mixnet::{MixnetFabric, SimulatedMixnetFabric};
 use shadow_tuf::{BinaryTransparencyProof, SignedTufRelease, TufReleaseVerifier};
-use shadow_types::ShadowError;
 use shadow_types::model::{
     AttachmentManifest, CallId, CallMode, ChatFolderRecord, ContactId, ConversationId, GroupId,
     GroupRole, MessageId, NetworkHudSnapshot,
 };
+use shadow_types::{SecretBytes, ShadowError};
 use shadow_vault::{
-    HardwareKeyDestructor, PoolConfig, SignedRemoteKillPill, UnifiedExtentPool, VaultCredentials,
-    VaultKdfParams, VaultSlotKind,
+    HardwareKeyDestructor, PoolConfig, SignedRemoteKillPill, UNIFIED_CONTAINER_FILENAME,
+    UnifiedExtentPool, VaultCredentials, VaultKdfParams, VaultSlotKind,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -84,6 +89,10 @@ fn default_pluggable_transport() -> String {
 
 fn default_kill_pill_ttl_secs() -> u64 {
     86_400
+}
+
+fn default_diceware_words() -> usize {
+    6
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -560,6 +569,49 @@ pub enum FfiCommand {
         passphrase: String,
         fast_kdf_dev: bool,
     },
+    /// Zero-OOM 64 KiB streaming `.shdw` v4 export directly to disk path (`Y3`).
+    ExportBackupShdwToPath {
+        path: String,
+        passphrase: String,
+        fast_kdf_dev: bool,
+    },
+    /// Zero-OOM 64 KiB streaming `.shdw` v4 import directly from disk path (`Y3`).
+    ImportBackupShdwFromPath {
+        path: String,
+        passphrase: String,
+        fast_kdf_dev: bool,
+    },
+    /// Authenticated Quad-Hybrid PQXDH ratchet resync preserving 100% chat history (`Y3`).
+    RequestSessionResync {
+        contact_id_hex: String,
+    },
+    /// Companion Device B: generate independent Signal Sesame sub-identity registration (`Y2`).
+    PrepareCompanionDeviceRegistration {
+        device_name: String,
+    },
+    /// Primary Device A: register Companion Device B and broadcast `SignedDeviceList` to contacts (`Y2`).
+    RegisterAndBroadcastCompanionDevice {
+        registration_b64: String,
+    },
+    /// Participate in / initiate real over-the-network multi-member Group DC-Net round (`D1a`).
+    StartGroupDcNetRound {
+        group_id_hex: String,
+        round_id: u64,
+        anonymous_message: Option<String>,
+    },
+    /// Query status of an active over-the-network Group DC-Net round (`D1a`).
+    GetGroupDcNetRoundStatus {
+        group_id_hex: String,
+        round_id: u64,
+    },
+    /// Initiate background E2E Category-5 Classic McEliece 6688128f ratchet upgrade (`D1b`).
+    InitiateContactMcElieceUpgrade {
+        contact_id_hex: String,
+    },
+    /// Sync active group join links + creator-signed `AdminDelegationCert` to all Admins (`D2`).
+    SyncGroupJoinLinksToAdmins {
+        group_id_hex: String,
+    },
     SetTimezoneFlattening {
         enabled: bool,
     },
@@ -694,6 +746,100 @@ pub enum FfiCommand {
     SetLanguageCode {
         language_code: String,
     },
+    /// Phase 1: Configure Chameleon neutral container filename & initial vault slab size (`16`/`64`/`256` MiB).
+    ConfigureStealthStorage {
+        #[serde(default)]
+        container_filename: Option<String>,
+        #[serde(default)]
+        slab_mib: Option<u64>,
+    },
+    /// Phase 3: Generate an unbiased EFF 7,776-word CSPRNG Diceware passphrase (works pre-unlock!).
+    GenerateDicewarePassphrase {
+        #[serde(default = "default_diceware_words")]
+        word_count: usize,
+        #[serde(default)]
+        separator: Option<String>,
+    },
+    /// Phase 3: Conservatively estimate offline cracking entropy of a candidate passphrase or PIN.
+    EstimatePassphraseEntropy {
+        passphrase: String,
+    },
+    /// Phase 5: Run direct-syscall `/proc/self/status`, `/proc/self/maps`, SELinux, `dl_iterate_phdr`,
+    /// and ELF `.text` BLAKE3 runtime integrity self-audit (bypasses ART & libc PLT hooks!).
+    RunNativeIntegrityAudit,
+    /// Phase 2: Begin Zero-GMS hardware FIDO2 CTAP2 `hmac-secret` enrollment (NFC IsoDep / USB-C CTAPHID).
+    Ctap2BeginEnroll {
+        #[serde(default)]
+        rp_id: String,
+        #[serde(default)]
+        fido_pin: Option<String>,
+    },
+    /// Phase 2: Begin Zero-GMS hardware FIDO2 CTAP2 `hmac-secret` unlock using a stored non-secret credential.
+    Ctap2BeginUnlock {
+        rp_id: String,
+        credential_id_b64: String,
+        salt_b64: String,
+        #[serde(default)]
+        aaguid_b64: Option<String>,
+        #[serde(default)]
+        fido_pin: Option<String>,
+    },
+    /// Phase 2: Feed raw CTAP2 CBOR response bytes from NFC/USB-C and return next command or 32-byte secret.
+    Ctap2Step {
+        response_b64: String,
+    },
+    /// Phase 2: Immediately abort and zeroize any active CTAP2 hardware session.
+    Ctap2Abort,
+    /// Phase 6: Initialize a vaultless Online Blind Courier (ZERO keys, ZERO plaintext, ZERO vault!).
+    CourierInit {
+        #[serde(default)]
+        integrity_key_hex: Option<String>,
+    },
+    /// Phase 6: Connect the vaultless Online Blind Courier to a live 5-Plane Global Zero-Server fabric.
+    CourierEnableGlobalNet {
+        #[serde(default = "default_global_profile")]
+        profile: String,
+        #[serde(default = "default_pluggable_transport")]
+        pluggable_transport: String,
+        #[serde(default)]
+        cache_dir: Option<String>,
+        #[serde(default)]
+        local_simulation_only: bool,
+    },
+    /// Phase 6: Connect the vaultless Online Blind Courier to a live 5-Hop Cluster (`shadow-box`/`shadow-mixnode`).
+    CourierConfigureLiveCluster {
+        box_replicas: Vec<LiveBoxEndpointDto>,
+        #[serde(default)]
+        mixnodes: Vec<LiveMixNodeEndpointDto>,
+        delegate: Option<LiveDelegateEndpointDto>,
+        #[serde(default)]
+        dpi_mode: Option<String>,
+    },
+    /// Phase 6: Incrementally scan one `OfflineToCarrier` Fountain-QR droplet on the Online Blind Courier.
+    CourierIngestOfflineDroplet {
+        qr_uri: String,
+    },
+    /// Phase 6: Blindly push outbound `4096 B` ciphertexts & poll blinded epochs, emitting `CarrierToOffline` QRs.
+    CourierExecuteBlindRelay {
+        #[serde(default)]
+        extra_parity_frames: Option<usize>,
+    },
+    /// Phase 6: One-shot batch optical relay on the vaultless Online Blind Courier.
+    CourierRelayBatch {
+        offline_qr_uris: Vec<String>,
+        #[serde(default)]
+        extra_parity_frames: Option<usize>,
+    },
+    /// Phase 6: Reset partial Fountain-QR scan state on the Online Blind Courier.
+    CourierResetScan,
+    /// Phase 6: Return honest zero-key custody audit for the Online Blind Courier.
+    CourierAuditZeroKeyCustody,
+    /// Phase 6: Incrementally scan one `CarrierToOffline` Fountain-QR droplet on the Offline Air-Gapped Vault.
+    OfflineIngestCarrierDroplet {
+        qr_uri: String,
+    },
+    /// Phase 6: Reset partial `CarrierToOffline` Fountain-QR scan state on the Offline Air-Gapped Vault.
+    OfflineResetCarrierScan,
 }
 
 #[derive(Debug, Serialize)]
@@ -720,6 +866,16 @@ pub struct ShadowFfiController {
     canary_seq: AtomicU64,
     /// Preferred device/user language (`"tr"` | `"en"`) applied to newly initialized 3-slot vaults.
     preferred_language: Mutex<String>,
+    /// Phase 1: Configurable Chameleon container filename (defaults to `blob_cache_0.bin`).
+    container_filename: Mutex<String>,
+    /// Phase 1: Configurable initial vault slab size in MiB (`16`/`64`/`256`).
+    slab_mib_override: Mutex<Option<u64>>,
+    /// Phase 2: Active Zero-GMS FIDO2 CTAP2 hardware session (auto-zeroizes PINs & ECDH secrets on drop).
+    ctap2_session: Mutex<Option<Ctap2VaultSession>>,
+    /// Phase 6: Vaultless Online Blind Courier (holds ZERO private keys and ZERO plaintext!).
+    blind_courier: Mutex<Option<BlindOpticalCourier>>,
+    /// Phase 6: Incremental CameraX droplet decoder for `CarrierToOffline` bundles on Offline Vault.
+    offline_carrier_decoder: Mutex<OfflineCarrierBundleDecoder>,
 }
 
 impl core::fmt::Debug for ShadowFfiController {
@@ -745,7 +901,26 @@ impl ShadowFfiController {
             vault_dir_cache: Mutex::new(None),
             canary_seq: AtomicU64::new(0),
             preferred_language: Mutex::new("tr".into()),
+            container_filename: Mutex::new(UNIFIED_CONTAINER_FILENAME.to_string()),
+            slab_mib_override: Mutex::new(None),
+            ctap2_session: Mutex::new(None),
+            blind_courier: Mutex::new(None),
+            offline_carrier_decoder: Mutex::new(OfflineCarrierBundleDecoder::new(None)),
         })
+    }
+
+    fn current_container_filename(&self) -> String {
+        self.container_filename
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn current_slab_mib(&self) -> Option<u64> {
+        *self
+            .slab_mib_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Register a StrongBox hardware key destruction hook invoked on EVERY panic wipe (locked OR unlocked!).
@@ -795,6 +970,20 @@ impl ShadowFfiController {
         Ok(Arc::clone(&g))
     }
 
+    /// Replace the active `MixnetFabric` on both the controller and any unlocked service (integration tests).
+    #[doc(hidden)]
+    pub fn replace_fabric_for_test(&self, new_fabric: Arc<dyn MixnetFabric>) {
+        *self
+            .fabric
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&new_fabric);
+        if let Ok(mut guard) = self.service.lock()
+            && let Some(svc) = guard.as_mut()
+        {
+            svc.switch_mixnet_fabric(new_fabric);
+        }
+    }
+
     fn attach_hw_hook_if_present(&self, svc: &mut ShadowMessengerService) {
         if let Some(hook) = self.clone_hw_destructor() {
             svc.set_hardware_key_destructor(hook);
@@ -813,6 +1002,7 @@ impl ShadowFfiController {
     }
 
     /// Zero-String-Leak raw-byte file attachment sender callable directly from JNI `ByteArray`!
+    /// O2 FIX: Runs CDR + chunk encryption AND mixnet upload 100% OUTSIDE `self.service` mutex!
     pub fn send_file_attachment_raw_bytes(
         &self,
         conversation_id_hex: &str,
@@ -825,13 +1015,37 @@ impl ShadowFfiController {
                 return Err(ShadowError::VaultPanicWiped);
             }
             let cid = ConversationId(decode_32_hex(conversation_id_hex)?);
+            // Phase 1 (LOCK-FREE CPU): CDR sanitization + uniform 4096 B chunk sealing
+            let prepared =
+                ShadowMessengerService::prepare_file_attachment_lockfree(raw_bytes, filename)?;
+            // Phase 2 (SHORT LOCK): snapshot fabric handle & verify unlocked
+            let fabric = {
+                let guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                let svc = guard.as_ref().ok_or(ShadowError::VaultAuthFailed)?;
+                svc.fabric_handle()
+            };
+            // Phase 3 (LOCK-FREE NETWORK I/O): batch upload all attachment chunks
+            let batch_items: Vec<(
+                shadow_types::BlindedEpochId,
+                shadow_types::WireEnvelope,
+                bool,
+                bool,
+            )> = prepared
+                .chunk_pairs
+                .iter()
+                .map(|(ep, env)| (*ep, env.clone(), true, true))
+                .collect();
+            fabric.deposit_batch_through_mixnet(batch_items)?;
+            // Phase 4 (SHORT LOCK): persist blob + send manifest message + commit
             let mut guard = self
                 .service
                 .lock()
                 .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
             let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
-            let (mid, manifest) =
-                svc.send_file_attachment_uniform_4096(cid, raw_bytes, filename, caption)?;
+            let (mid, manifest) = svc.commit_prepared_file_attachment(cid, prepared, caption)?;
             Ok(serde_json::json!({
                 "message_id": encode_32_hex(&mid.0),
                 "cdr_reconstructed": manifest.cdr_reconstructed,
@@ -845,7 +1059,7 @@ impl ShadowFfiController {
     }
 
     /// Zero-Key-Leakage & Zero-String-Leak raw-byte attachment fetcher by `(conv_id, msg_id)`!
-    /// Never exposes `file_encryption_key` or `chunk_capability_seed` to the JVM!
+    /// O2 FIX: Performs fanout chunk downloads 100% OUTSIDE `self.service` mutex!
     pub fn download_attachment_by_message_id_raw_bytes(
         &self,
         conversation_id_hex: &str,
@@ -856,13 +1070,37 @@ impl ShadowFfiController {
         }
         let cid = ConversationId(decode_32_hex(conversation_id_hex)?);
         let mid = MessageId(decode_32_hex(message_id_hex)?);
-        let mut guard = self
-            .service
-            .lock()
-            .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
-        let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
-        let (_fname, _mime, bytes) = svc.download_attachment_by_message_id(cid, mid)?;
-        Ok(bytes)
+        let plan = {
+            let mut guard = self
+                .service
+                .lock()
+                .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+            let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+            svc.prepare_attachment_download_by_message_id_plan(cid, mid)?
+        };
+        match plan {
+            AttachmentDownloadPlan::Cached { bytes, .. } => Ok(bytes),
+            AttachmentDownloadPlan::NeedNetwork {
+                manifest,
+                persist_to_disk,
+                fabric,
+                missing,
+            } => {
+                let fetched = ShadowMessengerService::execute_attachment_download_plan(
+                    manifest,
+                    persist_to_disk,
+                    fabric,
+                    missing,
+                );
+                let mut guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                let (_fname, _mime, bytes) = svc.commit_attachment_download_fetched(fetched)?;
+                Ok(bytes)
+            }
+        }
     }
 
     /// Zero-String-Leak 2-slot vault initialization (backwards-compatible JNI entrypoint).
@@ -907,7 +1145,7 @@ impl ShadowFfiController {
                 .vault_lifecycle_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (cfg, mut pcfg) = build_configs(fast_kdf_dev);
+            let (cfg, mut pcfg) = build_configs_with_slab(fast_kdf_dev, self.current_slab_mib());
             pcfg.deadman_inactivity_ttl_secs =
                 normalize_deadman_ttl_opt(deadman_inactivity_ttl_secs);
             let mut real = VaultCredentials::multi_factor(real_pin, hardware_pepper, None);
@@ -943,8 +1181,10 @@ impl ShadowFfiController {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            let mut svc = ShadowMessengerService::initialize_on_disk_with_hidden_and_lang(
+            let container_name = self.current_container_filename();
+            let mut svc = ShadowMessengerService::initialize_on_disk_named_with_hidden_and_lang(
                 &PathBuf::from(vault_dir),
+                &container_name,
                 cfg,
                 pcfg,
                 &real,
@@ -991,13 +1231,15 @@ impl ShadowFfiController {
                 .vault_lifecycle_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (cfg, pcfg) = build_configs(fast_kdf_dev);
+            let (cfg, pcfg) = build_configs_with_slab(fast_kdf_dev, self.current_slab_mib());
             let mut creds = VaultCredentials::multi_factor(pin, hardware_pepper, None);
             if let Some(f2) = fido2_hmac_secret {
                 creds = creds.with_fido2(f2);
             }
-            let mut svc = ShadowMessengerService::open_on_disk_with_destructor(
+            let container_name = self.current_container_filename();
+            let mut svc = ShadowMessengerService::open_on_disk_named_with_destructor(
                 &PathBuf::from(vault_dir),
+                &container_name,
                 cfg,
                 pcfg,
                 &creds,
@@ -1165,8 +1407,13 @@ impl ShadowFfiController {
             }
         }
         let dir_path = PathBuf::from(vault_dir);
+        let container_name = self.current_container_filename();
         LockedBackgroundSpooler::wipe_spool_file_secure(&dir_path.join("spool.enc"));
-        UnifiedExtentPool::crypto_shred_file_when_locked(&dir_path, hook.as_ref())
+        UnifiedExtentPool::crypto_shred_named_file_when_locked(
+            &dir_path,
+            &container_name,
+            hook.as_ref(),
+        )
     }
 
     /// Lock-free emergency panic wipe callable even while another thread holds `service` mutex!
@@ -1198,8 +1445,13 @@ impl ShadowFfiController {
             Err(TryLockError::WouldBlock) => {}
         }
         if let Some(ref dir) = cached_dir {
+            let container_name = self.current_container_filename();
             LockedBackgroundSpooler::wipe_spool_file_secure(&dir.join("spool.enc"));
-            let _ = UnifiedExtentPool::crypto_shred_file_when_locked(dir, hook.as_ref());
+            let _ = UnifiedExtentPool::crypto_shred_named_file_when_locked(
+                dir,
+                &container_name,
+                hook.as_ref(),
+            );
         }
         match self.locked_spooler.try_lock() {
             Ok(mut sp) => *sp = None,
@@ -1251,7 +1503,8 @@ impl ShadowFfiController {
                     )),
                     _ => None,
                 };
-                let (cfg, mut pcfg) = build_configs(fast_kdf_dev);
+                let (cfg, mut pcfg) =
+                    build_configs_with_slab(fast_kdf_dev, self.current_slab_mib());
                 pcfg.deadman_inactivity_ttl_secs =
                     normalize_deadman_ttl_opt(deadman_inactivity_ttl_secs);
 
@@ -1289,17 +1542,20 @@ impl ShadowFfiController {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                let mut svc = ShadowMessengerService::initialize_on_disk_with_hidden_and_lang(
-                    &PathBuf::from(&vault_dir),
-                    cfg,
-                    pcfg,
-                    &real,
-                    duress.as_ref(),
-                    hidden.as_ref(),
-                    panic.as_ref(),
-                    self.current_fabric()?,
-                    &pref_lang,
-                )?;
+                let container_name = self.current_container_filename();
+                let mut svc =
+                    ShadowMessengerService::initialize_on_disk_named_with_hidden_and_lang(
+                        &PathBuf::from(&vault_dir),
+                        &container_name,
+                        cfg,
+                        pcfg,
+                        &real,
+                        duress.as_ref(),
+                        hidden.as_ref(),
+                        panic.as_ref(),
+                        self.current_fabric()?,
+                        &pref_lang,
+                    )?;
                 self.attach_hw_hook_if_present(&mut svc);
                 self.record_vault_dir(&vault_dir);
                 self.panic_wiped.store(false, Ordering::Release);
@@ -1336,13 +1592,15 @@ impl ShadowFfiController {
                     )),
                     _ => None,
                 };
-                let (cfg, pcfg) = build_configs(fast_kdf_dev);
+                let (cfg, pcfg) = build_configs_with_slab(fast_kdf_dev, self.current_slab_mib());
                 let mut creds = VaultCredentials::multi_factor(pin.as_bytes(), &hw, None);
                 if let Some(ref f2) = fido2 {
                     creds = creds.with_fido2(f2);
                 }
-                let mut svc = ShadowMessengerService::open_on_disk_with_destructor(
+                let container_name = self.current_container_filename();
+                let mut svc = ShadowMessengerService::open_on_disk_named_with_destructor(
                     &PathBuf::from(&vault_dir),
+                    &container_name,
                     cfg,
                     pcfg,
                     &creds,
@@ -1500,6 +1758,700 @@ impl ShadowFfiController {
                 Ok(serde_json::json!({
                     "sanitized_mime": mime,
                     "bytes_b64": B64.encode(clean.as_slice()),
+                }))
+            }
+            FfiCommand::ConfigureStealthStorage {
+                container_filename,
+                slab_mib,
+            } => {
+                if let Some(ref name) = container_filename {
+                    let clean = name.trim();
+                    if clean.is_empty()
+                        || clean.contains('/')
+                        || clean.contains('\\')
+                        || clean.contains("..")
+                    {
+                        return Err(ShadowError::Serialization(
+                            "invalid container_filename".into(),
+                        ));
+                    }
+                    *self
+                        .container_filename
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = clean.to_string();
+                }
+                if let Some(mib) = slab_mib {
+                    let clamped = mib.clamp(1, 512);
+                    *self
+                        .slab_mib_override
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(clamped);
+                }
+                Ok(serde_json::json!({
+                    "container_filename": self.current_container_filename(),
+                    "slab_mib": self.current_slab_mib().unwrap_or(256),
+                }))
+            }
+            FfiCommand::GenerateDicewarePassphrase {
+                word_count,
+                separator,
+            } => {
+                let sep = separator
+                    .as_deref()
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('-');
+                let phrase = generate_diceware_passphrase(word_count, sep)?;
+                let rep = estimate_passphrase_entropy(&phrase);
+                Ok(serde_json::json!({
+                    "passphrase": phrase.as_str(),
+                    "estimated_bits": rep.estimated_bits,
+                    "tier": rep.tier,
+                    "word_count": word_count,
+                }))
+            }
+            FfiCommand::EstimatePassphraseEntropy { passphrase } => {
+                let passphrase = Zeroizing::new(passphrase);
+                let rep = estimate_passphrase_entropy(&passphrase);
+                to_json_val(rep)
+            }
+            FfiCommand::RunNativeIntegrityAudit => {
+                let rep = run_native_integrity_audit();
+                to_json_val(rep)
+            }
+            FfiCommand::Ctap2BeginEnroll { rp_id, fido_pin } => {
+                let pin_z = fido_pin.map(Zeroizing::new);
+                let pin_bytes = pin_z
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.as_bytes());
+                let (sess, cmd_bytes) = Ctap2VaultSession::begin_enroll(&rp_id, pin_bytes)?;
+                *self
+                    .ctap2_session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sess);
+                Ok(serde_json::json!({
+                    "cmd_b64": B64.encode(cmd_bytes),
+                }))
+            }
+            FfiCommand::Ctap2BeginUnlock {
+                rp_id,
+                credential_id_b64,
+                salt_b64,
+                aaguid_b64,
+                fido_pin,
+            } => {
+                let pin_z = fido_pin.map(Zeroizing::new);
+                let cred_id = B64
+                    .decode(credential_id_b64.trim())
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let salt_vec = B64
+                    .decode(salt_b64.trim())
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                if salt_vec.len() != 32 {
+                    return Err(ShadowError::Serialization(
+                        "CTAP2 salt_b64 must decode to 32 bytes".into(),
+                    ));
+                }
+                let mut salt_32 = [0u8; 32];
+                salt_32.copy_from_slice(&salt_vec);
+                let mut aaguid = [0u8; 16];
+                if let Some(a_b64) = aaguid_b64
+                    && !a_b64.trim().is_empty()
+                    && let Ok(av) = B64.decode(a_b64.trim())
+                    && av.len() == 16
+                {
+                    aaguid.copy_from_slice(&av);
+                }
+                let rec = Ctap2CredentialRecord {
+                    rp_id,
+                    credential_id: cred_id,
+                    salt_32,
+                    aaguid,
+                };
+                let pin_bytes = pin_z
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.as_bytes());
+                let (sess, cmd_bytes) = Ctap2VaultSession::begin_unlock(&rec, pin_bytes)?;
+                *self
+                    .ctap2_session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sess);
+                Ok(serde_json::json!({
+                    "cmd_b64": B64.encode(cmd_bytes),
+                }))
+            }
+            FfiCommand::Ctap2Step { response_b64 } => {
+                let raw_resp = B64
+                    .decode(response_b64.trim())
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let mut guard = self
+                    .ctap2_session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let sess = guard
+                    .as_mut()
+                    .ok_or_else(|| ShadowError::NotFound("no active CTAP2 session".into()))?;
+                match sess.step(&raw_resp)? {
+                    Ctap2SessionStep::SendCommand(cmd_bytes) => Ok(serde_json::json!({
+                        "done": false,
+                        "cmd_b64": B64.encode(cmd_bytes),
+                    })),
+                    Ctap2SessionStep::Enrolled {
+                        record,
+                        hardware_secret,
+                    } => {
+                        *guard = None;
+                        Ok(serde_json::json!({
+                            "done": true,
+                            "mode": "enroll",
+                            "secret_b64": B64.encode(hardware_secret.as_slice()),
+                            "record": {
+                                "rp_id": record.rp_id,
+                                "credential_id_b64": B64.encode(&record.credential_id),
+                                "salt_b64": B64.encode(record.salt_32),
+                                "aaguid_b64": B64.encode(record.aaguid),
+                            }
+                        }))
+                    }
+                    Ctap2SessionStep::Unlocked { hardware_secret } => {
+                        *guard = None;
+                        Ok(serde_json::json!({
+                            "done": true,
+                            "mode": "unlock",
+                            "secret_b64": B64.encode(hardware_secret.as_slice()),
+                        }))
+                    }
+                }
+            }
+            FfiCommand::Ctap2Abort => {
+                *self
+                    .ctap2_session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                Ok(serde_json::json!({ "aborted": true }))
+            }
+            FfiCommand::CourierInit { integrity_key_hex } => {
+                let key = match integrity_key_hex.as_deref() {
+                    Some(hex_s) if !hex_s.trim().is_empty() => {
+                        Some(SecretBytes::from_array(decode_32_hex(hex_s.trim())?))
+                    }
+                    _ => None,
+                };
+                let fabric = self.current_fabric()?;
+                let courier = BlindOpticalCourier::new(fabric, key);
+                let audit = courier.audit_zero_key_custody();
+                *self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(courier);
+                to_json_val(audit)
+            }
+            FfiCommand::CourierEnableGlobalNet {
+                profile,
+                pluggable_transport,
+                cache_dir,
+                local_simulation_only,
+            } => {
+                let prof = shadow_public_net::GlobalNetProfile::parse_strict(&profile)
+                    .unwrap_or(shadow_public_net::GlobalNetProfile::MaxParanoiaMultiPlane);
+                let pt = if pluggable_transport.eq_ignore_ascii_case("snowflake") {
+                    shadow_public_net::PluggableTransportConfig::Snowflake {
+                        broker_url: "https://snowflake-broker.torproject.net/".into(),
+                        fronts: vec!["cdn.sstatic.net".into()],
+                        stun_servers: vec!["stun:stun.l.google.com:19302".into()],
+                    }
+                } else if pluggable_transport.eq_ignore_ascii_case("webtunnel") {
+                    shadow_public_net::PluggableTransportConfig::WebTunnel {
+                        bridge_url: "https://wt.torproject.org/".into(),
+                        sni: "wt.torproject.org".into(),
+                        secret_path: "/".into(),
+                    }
+                } else {
+                    shadow_public_net::PluggableTransportConfig::DirectTor
+                };
+                let cfg = shadow_public_net::PublicNetConfig {
+                    profile: prof,
+                    pluggable_transport: pt,
+                    local_simulation_only,
+                    cache_dir: cache_dir.filter(|s| !s.trim().is_empty()),
+                    ..Default::default()
+                };
+                let global_fab = shadow_public_net::GlobalZeroServerFabric::new(cfg)?;
+                global_fab.spawn_staggered_bootstrap();
+                let reports = global_fab.plane_reports();
+                let fab_arc: Arc<dyn MixnetFabric> = global_fab;
+                *self
+                    .fabric
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&fab_arc);
+                let mut cg = self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(c) = cg.as_mut() {
+                    c.set_fabric(fab_arc);
+                } else {
+                    *cg = Some(BlindOpticalCourier::new(fab_arc, None));
+                }
+                to_json_val(reports)
+            }
+            FfiCommand::CourierConfigureLiveCluster {
+                box_replicas,
+                mixnodes,
+                delegate,
+                dpi_mode,
+            } => {
+                let decode_pq_pub = |encoded: &str| -> Result<
+                    shadow_transport::adapters::PqNoisePublicIdentity,
+                    ShadowError,
+                > {
+                    shadow_transport::adapters::PqNoisePublicIdentity::from_b64(encoded).or_else(
+                        |_| {
+                            let raw = B64
+                                .decode(encoded.trim())
+                                .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                            postcard::from_bytes(&raw)
+                                .map_err(|e| ShadowError::Serialization(e.to_string()))
+                        },
+                    )
+                };
+                let parsed_boxes = box_replicas
+                    .into_iter()
+                    .map(
+                        |b| -> Result<shadow_core::live_network::LiveBoxEndpoint, ShadowError> {
+                            let pk = decode_pq_pub(&b.public_identity_b64)?;
+                            Ok(shadow_core::live_network::LiveBoxEndpoint {
+                                addr: b.addr,
+                                public_identity: pk,
+                                pow_bits: b.pow_bits.min(20),
+                            })
+                        },
+                    )
+                    .collect::<Result<Vec<_>, _>>()?;
+                let parsed_mix = mixnodes
+                    .into_iter()
+                    .map(
+                        |m| -> Result<shadow_core::live_network::LiveMixNodeEndpoint, ShadowError> {
+                            let pk = decode_pq_pub(&m.public_identity_b64)?;
+                            Ok(shadow_core::live_network::LiveMixNodeEndpoint {
+                                node_id: m.node_id,
+                                addr: m.addr,
+                                public_identity: pk,
+                                asn: m.asn,
+                                hosting_org: m.hosting_org,
+                                jurisdiction_iso2: m.jurisdiction_iso2,
+                            })
+                        },
+                    )
+                    .collect::<Result<Vec<_>, _>>()?;
+                let parsed_del = match delegate {
+                    Some(d) => {
+                        let pk = decode_pq_pub(&d.public_identity_b64)?;
+                        Some(shadow_core::live_network::LiveDelegateEndpoint {
+                            addr: d.addr,
+                            public_identity: pk,
+                        })
+                    }
+                    None => None,
+                };
+                let dpi = dpi_mode
+                    .as_deref()
+                    .and_then(|s| {
+                        shadow_transport::obfuscation::parse_dpi_mode_strict(s)
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or(shadow_transport::obfuscation::DpiObfuscationMode::AmneziaWg);
+                let route = if parsed_mix.is_empty() {
+                    shadow_core::live_network::LiveNetworkConfig::default_five_hop_route()
+                } else {
+                    parsed_mix.iter().map(|m| m.descriptor()).collect()
+                };
+                let live = shadow_core::live_network::LiveNetworkMixnetFabric::connect_background(
+                    shadow_core::live_network::LiveNetworkConfig {
+                        box_replicas: parsed_boxes,
+                        mixnodes: parsed_mix,
+                        delegate: parsed_del,
+                        dpi_mode: dpi,
+                        latency_profile:
+                            shadow_transport::obfuscation::TransportLatencyProfile::Terrestrial,
+                        shaper_config: shadow_transport::shaper::ShaperConfig::default(),
+                        route,
+                        enable_background_cover: false,
+                        enable_dpi_wrapper: false,
+                        enable_pir_omr: false,
+                    },
+                )?;
+                let endpoints = live.configured_endpoints();
+                let fab_arc: Arc<dyn MixnetFabric> = live;
+                *self
+                    .fabric
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&fab_arc);
+                let mut cg = self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(c) = cg.as_mut() {
+                    c.set_fabric(fab_arc);
+                } else {
+                    *cg = Some(BlindOpticalCourier::new(fab_arc, None));
+                }
+                Ok(serde_json::json!({
+                    "live": true,
+                    "endpoints": endpoints,
+                }))
+            }
+            FfiCommand::CourierIngestOfflineDroplet { qr_uri } => {
+                let mut cg = self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let courier = match cg.as_mut() {
+                    Some(c) => c,
+                    None => {
+                        let fab = self.current_fabric()?;
+                        *cg = Some(BlindOpticalCourier::new(fab, None));
+                        cg.as_mut()
+                            .ok_or_else(|| ShadowError::Storage("courier init failed".into()))?
+                    }
+                };
+                let progress = courier.ingest_offline_droplet(&qr_uri)?;
+                to_json_val(progress)
+            }
+            FfiCommand::CourierExecuteBlindRelay {
+                extra_parity_frames,
+            } => {
+                let mut cg = self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let courier = cg
+                    .as_mut()
+                    .ok_or_else(|| ShadowError::NotFound("blind courier not initialized".into()))?;
+                let res = courier.execute_blind_relay(extra_parity_frames.unwrap_or(8))?;
+                to_json_val(res)
+            }
+            FfiCommand::CourierRelayBatch {
+                offline_qr_uris,
+                extra_parity_frames,
+            } => {
+                let mut cg = self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let courier = match cg.as_mut() {
+                    Some(c) => c,
+                    None => {
+                        let fab = self.current_fabric()?;
+                        *cg = Some(BlindOpticalCourier::new(fab, None));
+                        cg.as_mut()
+                            .ok_or_else(|| ShadowError::Storage("courier init failed".into()))?
+                    }
+                };
+                let res = courier
+                    .relay_offline_qr_batch(&offline_qr_uris, extra_parity_frames.unwrap_or(8))?;
+                to_json_val(res)
+            }
+            FfiCommand::CourierResetScan => {
+                if let Some(c) = self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_mut()
+                {
+                    c.reset_scan();
+                }
+                Ok(serde_json::json!({ "reset": true }))
+            }
+            FfiCommand::CourierAuditZeroKeyCustody => {
+                let cg = self
+                    .blind_courier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(c) = cg.as_ref() {
+                    to_json_val(c.audit_zero_key_custody())
+                } else {
+                    Ok(serde_json::json!({
+                        "role": "UntrustedOnlineCarrier",
+                        "vault_initialized": false,
+                        "holds_private_keys": false,
+                        "holds_plaintext_messages": false,
+                        "holds_contact_identities": false,
+                        "keyed_mac_active": false,
+                        "scanned_rank": 0,
+                        "scanned_total": 0,
+                        "ready_to_relay": false,
+                        "pending_poll_epochs": 0,
+                        "pending_outbound_envelopes": 0,
+                        "total_relays_completed": 0,
+                    }))
+                }
+            }
+            FfiCommand::OfflineResetCarrierScan => {
+                self.offline_carrier_decoder
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .reset();
+                Ok(serde_json::json!({ "reset": true }))
+            }
+            FfiCommand::PollMixnetInbound => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                // O2 FIX: 3-phase lock-split (`snapshot -> lock-free network I/O -> commit`)
+                // so slow Tor/Nostr/Mixnet polls NEVER block UI reads or live voice calls!
+                let plan = {
+                    let guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_ref().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.prepare_inbound_poll_plan()?
+                };
+                let prefetched = ShadowMessengerService::execute_inbound_poll_plan(plan);
+                let mut guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                let res = svc.commit_inbound_poll_data(prefetched);
+                if matches!(res, Err(ShadowError::VaultPanicWiped)) {
+                    self.panic_wiped.store(true, Ordering::Release);
+                    *guard = None;
+                    drop(guard);
+                    self.lock_out_after_panic_wipe();
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let sum = res?;
+                Ok(serde_json::json!({
+                    "new_contacts": sum.new_contacts,
+                    "admitted_group_members": sum.admitted_group_members,
+                    "joined_groups": sum.joined_groups,
+                    "new_events": sum.new_events,
+                    "pending_compact_invites": sum.pending_compact_invites,
+                }))
+            }
+            FfiCommand::SendCbrVoiceFrame {
+                call_id_hex,
+                pcm_samples,
+            } => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                let prepared = {
+                    let mut guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.prepare_cbr_voice_frame_tx(cid, pcm_samples.as_deref())?
+                };
+                if let Some(tx) = prepared {
+                    if tx.use_fanout {
+                        tx.fabric
+                            .deposit_fanout_through_mixnet(tx.epoch_id, tx.envelope)?;
+                    } else {
+                        tx.fabric
+                            .deposit_through_mixnet(tx.epoch_id, tx.envelope, true)?;
+                    }
+                }
+                Ok(serde_json::json!({ "sent": true }))
+            }
+            FfiCommand::PollCbrVoicePlayout { call_id_hex } => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let cid = CallId(decode_32_hex(&call_id_hex)?);
+                let plan = {
+                    let guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_ref().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.prepare_cbr_voice_rx_fetch(cid)?
+                };
+                let pcm = if let Some(rx_plan) = plan {
+                    let fetched = ShadowMessengerService::execute_cbr_voice_rx_plan(rx_plan);
+                    let mut guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.commit_cbr_voice_rx_fetched(cid, fetched)?
+                } else {
+                    None
+                };
+                Ok(serde_json::json!({ "pcm_samples": pcm }))
+            }
+            FfiCommand::CreateContactInvite { reuse_existing } => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let prepared = {
+                    let guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_ref().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.prepare_contact_invite_lockfree(reuse_existing)?
+                };
+                let published_ok = if let Some(card_ep) = prepared.card_epoch_id
+                    && !prepared.cells_to_publish.is_empty()
+                {
+                    let items: Vec<_> = prepared
+                        .cells_to_publish
+                        .iter()
+                        .map(|c| (card_ep, c.clone(), true, true))
+                        .collect();
+                    prepared.fabric.deposit_batch_through_mixnet(items).is_ok()
+                        && (!prepared.fabric.is_live_network()
+                            || prepared.fabric.real_mixnet_hops() > 0)
+                } else {
+                    false
+                };
+                let mut guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                let bundle = svc.commit_contact_invite_published(prepared, published_ok)?;
+                Ok(serde_json::json!({
+                    "uri": bundle.uri,
+                    "offline_uri": bundle.offline_uri,
+                    "display_name": bundle.display_name,
+                    "expires_at_unix": bundle.expires_at_unix,
+                }))
+            }
+            FfiCommand::SendFileAttachment {
+                conversation_id_hex,
+                bytes_b64,
+                filename,
+                caption,
+                uniform_4096: _,
+            } => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let raw = B64
+                    .decode(bytes_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let prepared =
+                    ShadowMessengerService::prepare_file_attachment_lockfree(&raw, &filename)?;
+                let fabric = {
+                    let guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_ref().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.fabric_handle()
+                };
+                let items: Vec<_> = prepared
+                    .chunk_pairs
+                    .iter()
+                    .map(|(ep, env)| (*ep, env.clone(), true, true))
+                    .collect();
+                fabric.deposit_batch_through_mixnet(items)?;
+                let mut guard = self
+                    .service
+                    .lock()
+                    .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                let (mid, manifest) =
+                    svc.commit_prepared_file_attachment(cid, prepared, caption)?;
+                Ok(serde_json::json!({
+                    "message_id": encode_32_hex(&mid.0),
+                    "cdr_reconstructed": manifest.cdr_reconstructed,
+                    "total_chunks": manifest.total_chunks,
+                    "manifest": manifest,
+                }))
+            }
+            FfiCommand::DownloadAttachment { manifest } => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let plan = {
+                    let mut guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.prepare_attachment_download_plan(&manifest, true)?
+                };
+                let bytes = match plan {
+                    AttachmentDownloadPlan::Cached { bytes, .. } => bytes,
+                    AttachmentDownloadPlan::NeedNetwork {
+                        manifest,
+                        persist_to_disk,
+                        fabric,
+                        missing,
+                    } => {
+                        let fetched = ShadowMessengerService::execute_attachment_download_plan(
+                            manifest,
+                            persist_to_disk,
+                            fabric,
+                            missing,
+                        );
+                        let mut guard = self
+                            .service
+                            .lock()
+                            .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                        let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                        svc.commit_attachment_download_fetched(fetched)?.2
+                    }
+                };
+                Ok(serde_json::json!({ "bytes_b64": B64.encode(bytes) }))
+            }
+            FfiCommand::DownloadAttachmentByMessageId {
+                conversation_id_hex,
+                message_id_hex,
+            } => {
+                if self.panic_wiped.load(Ordering::Acquire) {
+                    return Err(ShadowError::VaultPanicWiped);
+                }
+                let cid = ConversationId(decode_32_hex(&conversation_id_hex)?);
+                let mid = MessageId(decode_32_hex(&message_id_hex)?);
+                let plan = {
+                    let mut guard = self
+                        .service
+                        .lock()
+                        .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                    let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                    svc.prepare_attachment_download_by_message_id_plan(cid, mid)?
+                };
+                let (filename, mime, bytes) = match plan {
+                    AttachmentDownloadPlan::Cached {
+                        safe_filename,
+                        sanitized_mime,
+                        bytes,
+                    } => (safe_filename, sanitized_mime, bytes),
+                    AttachmentDownloadPlan::NeedNetwork {
+                        manifest,
+                        persist_to_disk,
+                        fabric,
+                        missing,
+                    } => {
+                        let fetched = ShadowMessengerService::execute_attachment_download_plan(
+                            manifest,
+                            persist_to_disk,
+                            fabric,
+                            missing,
+                        );
+                        let mut guard = self
+                            .service
+                            .lock()
+                            .map_err(|_| ShadowError::Storage("service mutex poisoned".into()))?;
+                        let svc = guard.as_mut().ok_or(ShadowError::VaultAuthFailed)?;
+                        svc.commit_attachment_download_fetched(fetched)?
+                    }
+                };
+                Ok(serde_json::json!({
+                    "safe_filename": filename,
+                    "sanitized_mime": mime,
+                    "bytes_b64": B64.encode(bytes),
                 }))
             }
             other => {
@@ -2581,6 +3533,108 @@ impl ShadowFfiController {
                 let blobs = svc.import_airgapped_backup(&bytes, passphrase.as_bytes(), kdf)?;
                 Ok(serde_json::json!({ "restored_blobs": blobs }))
             }
+            FfiCommand::ExportBackupShdwToPath {
+                path,
+                passphrase,
+                fast_kdf_dev,
+            } => {
+                let passphrase = Zeroizing::new(passphrase);
+                let kdf = select_kdf(fast_kdf_dev);
+                let written = svc.export_airgapped_backup_to_path(
+                    std::path::Path::new(&path),
+                    passphrase.as_bytes(),
+                    kdf,
+                )?;
+                Ok(serde_json::json!({ "written_bytes": written }))
+            }
+            FfiCommand::ImportBackupShdwFromPath {
+                path,
+                passphrase,
+                fast_kdf_dev,
+            } => {
+                let passphrase = Zeroizing::new(passphrase);
+                let kdf = select_kdf(fast_kdf_dev);
+                let blobs = svc.import_airgapped_backup_from_path(
+                    std::path::Path::new(&path),
+                    passphrase.as_bytes(),
+                    kdf,
+                )?;
+                Ok(serde_json::json!({ "restored_blobs": blobs }))
+            }
+            FfiCommand::RequestSessionResync { contact_id_hex } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let nonce = svc.request_session_resync(cid)?;
+                Ok(serde_json::json!({
+                    "resync_requested": true,
+                    "resync_nonce_hex": encode_16_hex(&nonce),
+                }))
+            }
+            FfiCommand::PrepareCompanionDeviceRegistration { device_name } => {
+                let entry = svc.prepare_companion_device_registration(device_name)?;
+                let raw = postcard::to_allocvec(&entry)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                Ok(serde_json::json!({
+                    "device_id_hex": encode_16_hex(&entry.device_id),
+                    "registration_b64": B64.encode(raw),
+                }))
+            }
+            FfiCommand::RegisterAndBroadcastCompanionDevice { registration_b64 } => {
+                let raw = B64
+                    .decode(registration_b64)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let entry: shadow_vault::SignedDeviceEntry = postcard::from_bytes(&raw)
+                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+                let notified = svc.register_and_broadcast_companion_device(entry)?;
+                Ok(serde_json::json!({ "notified_contacts": notified }))
+            }
+            FfiCommand::StartGroupDcNetRound {
+                group_id_hex,
+                round_id,
+                anonymous_message,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let st =
+                    svc.start_or_participate_group_dcnet_round(gid, round_id, anonymous_message)?;
+                Ok(serde_json::json!({
+                    "round_id": st.round_id,
+                    "expected_members": st.expected_members,
+                    "reservations_received": st.reservations_received,
+                    "submissions_received": st.submissions_received,
+                    "completed": st.completed,
+                    "recovered_message": st.recovered_message,
+                    "disruptors_detected": st.disruptors_detected,
+                }))
+            }
+            FfiCommand::GetGroupDcNetRoundStatus {
+                group_id_hex,
+                round_id,
+            } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let st = svc.group_dcnet_round_status(gid, round_id)?;
+                Ok(serde_json::json!({
+                    "round_id": st.round_id,
+                    "expected_members": st.expected_members,
+                    "reservations_received": st.reservations_received,
+                    "submissions_received": st.submissions_received,
+                    "completed": st.completed,
+                    "recovered_message": st.recovered_message,
+                    "disruptors_detected": st.disruptors_detected,
+                }))
+            }
+            FfiCommand::InitiateContactMcElieceUpgrade { contact_id_hex } => {
+                let cid = ContactId(decode_32_hex(&contact_id_hex)?);
+                let st = svc.initiate_contact_mceliece_upgrade(cid)?;
+                Ok(serde_json::json!({
+                    "upgrade_id": st.upgrade_id,
+                    "chunks_sent": st.chunks_sent,
+                    "verified": st.verified,
+                }))
+            }
+            FfiCommand::SyncGroupJoinLinksToAdmins { group_id_hex } => {
+                let gid = GroupId(decode_32_hex(&group_id_hex)?);
+                let synced = svc.sync_group_join_links_to_admins(gid)?;
+                Ok(serde_json::json!({ "synced_admins": synced }))
+            }
             FfiCommand::SetTimezoneFlattening { enabled } => {
                 svc.set_timezone_flattening(enabled)?;
                 Ok(serde_json::json!({ "enabled": enabled }))
@@ -2892,6 +3946,58 @@ impl ShadowFfiController {
                 let released = svc.tick_timezone_flattener(now_ms)?;
                 Ok(serde_json::json!({ "released": released }))
             }
+            FfiCommand::OfflineIngestCarrierDroplet { qr_uri } => {
+                svc.omega.airgap_guard.require_private_key_custody()?;
+                let mac_key = svc
+                    .vault
+                    .store
+                    .runtime
+                    .airgap_integrity_key
+                    .map(SecretBytes::from_array);
+                let mut dec = self
+                    .offline_carrier_decoder
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if mac_key.is_some() && dec.progress() == (0, 0) {
+                    *dec = OfflineCarrierBundleDecoder::new(mac_key);
+                }
+                let (solved_opt, rank, total) = dec.ingest_droplet(&qr_uri)?;
+                if let Some(bundle) = solved_opt {
+                    let shadow_airgap::AirGapTransferBundle::CarrierToOffline {
+                        bundle_seq,
+                        fetched_envelopes,
+                        ..
+                    } = bundle
+                    else {
+                        return Err(ShadowError::Crypto(
+                            "expected CarrierToOffline AirGap bundle",
+                        ));
+                    };
+                    if bundle_seq > 0 && bundle_seq <= svc.vault.store.runtime.airgap_last_seq {
+                        return Err(ShadowError::Crypto(
+                            "replayed or rolled-back Air-Gap Carrier bundle_seq rejected",
+                        ));
+                    }
+                    if bundle_seq > 0 {
+                        svc.vault.store.runtime.airgap_last_seq = bundle_seq;
+                    }
+                    let count = svc.ingest_spooled_envelopes(fetched_envelopes)?;
+                    svc.vault.commit()?;
+                    Ok(serde_json::json!({
+                        "solved": true,
+                        "rank": total,
+                        "total": total,
+                        "ingested_events": count,
+                    }))
+                } else {
+                    Ok(serde_json::json!({
+                        "solved": false,
+                        "rank": rank,
+                        "total": total,
+                        "ingested_events": 0,
+                    }))
+                }
+            }
             FfiCommand::InitializeVault { .. }
             | FfiCommand::UnlockVault { .. }
             | FfiCommand::LockAndZeroize
@@ -2902,7 +4008,24 @@ impl ShadowFfiController {
             | FfiCommand::RunLockedSpoolerTick { .. }
             | FfiCommand::AuditTextOpsec { .. }
             | FfiCommand::SanitizeMediaBytesIsolated { .. }
-            | FfiCommand::SetLanguageCode { .. } => Err(ShadowError::Storage(
+            | FfiCommand::SetLanguageCode { .. }
+            | FfiCommand::ConfigureStealthStorage { .. }
+            | FfiCommand::GenerateDicewarePassphrase { .. }
+            | FfiCommand::EstimatePassphraseEntropy { .. }
+            | FfiCommand::RunNativeIntegrityAudit
+            | FfiCommand::Ctap2BeginEnroll { .. }
+            | FfiCommand::Ctap2BeginUnlock { .. }
+            | FfiCommand::Ctap2Step { .. }
+            | FfiCommand::Ctap2Abort
+            | FfiCommand::CourierInit { .. }
+            | FfiCommand::CourierEnableGlobalNet { .. }
+            | FfiCommand::CourierConfigureLiveCluster { .. }
+            | FfiCommand::CourierIngestOfflineDroplet { .. }
+            | FfiCommand::CourierExecuteBlindRelay { .. }
+            | FfiCommand::CourierRelayBatch { .. }
+            | FfiCommand::CourierResetScan
+            | FfiCommand::CourierAuditZeroKeyCustody
+            | FfiCommand::OfflineResetCarrierScan => Err(ShadowError::Storage(
                 "invalid internal FFI dispatch state".into(),
             )),
         }
@@ -2931,21 +4054,36 @@ fn select_kdf(fast_kdf_dev: bool) -> VaultKdfParams {
     }
 }
 
-fn build_configs(fast_kdf_dev: bool) -> (MaxParanoiaConfig, PoolConfig) {
+fn build_configs_with_slab(
+    fast_kdf_dev: bool,
+    slab_mib_override: Option<u64>,
+) -> (MaxParanoiaConfig, PoolConfig) {
     let kdf = select_kdf(fast_kdf_dev);
     let cfg = MaxParanoiaConfig {
         vault_kdf: kdf,
         ..MaxParanoiaConfig::default()
     };
     #[cfg(any(debug_assertions, test))]
-    let mut pcfg = if fast_kdf_dev {
+    let mut pcfg = if let Some(mib) = slab_mib_override {
+        let mut p = PoolConfig::for_slab_mib(mib, kdf);
+        if fast_kdf_dev {
+            p.shuffle_cover_writes = 0;
+            p.enable_size_jitter = false;
+        }
+        p
+    } else if fast_kdf_dev {
         PoolConfig::fast_test()
     } else {
         PoolConfig::max_paranoia()
     };
-    // Release builds NEVER downgrade PoolConfig (size, cover writes, timing jitter) to fast_test!
+    // Release builds NEVER downgrade PoolConfig (cover writes, timing jitter) to fast_test!
+    // Supports explicit configurable slab sizing (16 MiB compact Chameleon / 64 MiB / 256 MiB).
     #[cfg(not(any(debug_assertions, test)))]
-    let mut pcfg = PoolConfig::max_paranoia();
+    let mut pcfg = if let Some(mib) = slab_mib_override {
+        PoolConfig::for_slab_mib(mib, kdf)
+    } else {
+        PoolConfig::max_paranoia()
+    };
     pcfg.kdf = kdf;
     (cfg, pcfg)
 }
@@ -3528,5 +4666,158 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_a);
         let _ = std::fs::remove_dir_all(&tmp_b);
         let _ = std::fs::remove_dir_all(&tmp_c);
+    }
+
+    #[test]
+    fn ffi_anti_pegasus_diceware_stealth_storage_ctap2_and_vaultless_courier() {
+        let ctrl = ShadowFfiController::new().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "shadow_ffi_stealth_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Vaultless Blind Online Courier initializes & audits with ZERO vault / ZERO private keys!
+        let c_init: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(&serde_json::json!({"cmd": "courier_init"}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(c_init["status"], "ok");
+        let c_audit: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(r#"{"cmd":"courier_audit_zero_key_custody"}"#),
+        )
+        .unwrap();
+        assert_eq!(c_audit["status"], "ok");
+        assert_eq!(c_audit["data"]["role"], "UntrustedOnlineCarrier");
+        assert_eq!(c_audit["data"]["vault_initialized"], false);
+        assert_eq!(c_audit["data"]["holds_private_keys"], false);
+        assert_eq!(c_audit["data"]["holds_plaintext_messages"], false);
+        assert_eq!(c_audit["data"]["holds_contact_identities"], false);
+
+        // 2. 6-word CSPRNG EFF Diceware generator & entropy estimator!
+        let dw: serde_json::Value = serde_json::from_str(&ctrl.dispatch_json(
+            r#"{"cmd":"generate_diceware_passphrase","word_count":6,"separator":"-"}"#,
+        ))
+        .unwrap();
+        assert_eq!(dw["status"], "ok");
+        let phrase = dw["data"]["passphrase"].as_str().unwrap();
+        assert_eq!(phrase.split('-').count(), 6);
+        let ent: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(
+                &serde_json::json!({"cmd": "estimate_passphrase_entropy", "passphrase": phrase})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ent["status"], "ok");
+        assert!(ent["data"]["estimated_bits"].as_f64().unwrap() >= 70.0);
+
+        // 3. Direct-syscall anti-tamper integrity audit!
+        let audit: serde_json::Value =
+            serde_json::from_str(&ctrl.dispatch_json(r#"{"cmd":"run_native_integrity_audit"}"#))
+                .unwrap();
+        assert_eq!(audit["status"], "ok");
+
+        // 4. CTAP2 FIDO2 begin enroll + abort lifecycle!
+        let ctap: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(r#"{"cmd":"ctap2_begin_enroll","rp_id":"vault.local"}"#),
+        )
+        .unwrap();
+        assert_eq!(ctap["status"], "ok");
+        assert!(!ctap["data"]["cmd_b64"].as_str().unwrap().is_empty());
+        let abort: serde_json::Value =
+            serde_json::from_str(&ctrl.dispatch_json(r#"{"cmd":"ctap2_abort"}"#)).unwrap();
+        assert_eq!(abort["status"], "ok");
+
+        // 5. Stealth storage configuration (16 MiB neutral filename `history.dat`) creates exact file on disk!
+        let cfg: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(
+                r#"{"cmd":"configure_stealth_storage","container_filename":"history.dat","slab_mib":16}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg["status"], "ok");
+        let init: serde_json::Value = serde_json::from_str(&ctrl.initialize_vault_raw_bytes(
+            &tmp.to_string_lossy(),
+            phrase.as_bytes(),
+            None,
+            None,
+            b"strongbox-hw-32bytes-00000000000",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(init["status"], "ok");
+        let container_path = tmp.join("history.dat");
+        assert!(container_path.exists());
+        assert_eq!(
+            std::fs::metadata(&container_path).unwrap().len(),
+            (2 + 1024) * 16_384
+        );
+        assert!(!tmp.join("blob_cache_0.bin").exists());
+
+        let _ = ctrl.dispatch_json(r#"{"cmd":"lock_and_zeroize"}"#);
+        let unlock: serde_json::Value = serde_json::from_str(&ctrl.unlock_vault_raw_bytes(
+            &tmp.to_string_lossy(),
+            phrase.as_bytes(),
+            b"strongbox-hw-32bytes-00000000000",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(unlock["status"], "ok");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ffi_courier_configure_live_cluster_accepts_daemon_url_safe_b64() {
+        let ctrl = ShadowFfiController::new().expect("ffi controller");
+        let box_id = shadow_transport::adapters::PqNoiseEndpointIdentity::generate()
+            .expect("box id")
+            .public_identity()
+            .to_b64()
+            .expect("box url_safe b64");
+        let mix_id = shadow_transport::adapters::PqNoiseEndpointIdentity::generate()
+            .expect("mix id")
+            .public_identity()
+            .to_b64()
+            .expect("mix url_safe b64");
+
+        let init: serde_json::Value =
+            serde_json::from_str(&ctrl.dispatch_json(r#"{"cmd":"courier_init"}"#)).unwrap();
+        assert_eq!(init["status"], "ok");
+
+        let payload = serde_json::json!({
+            "cmd": "courier_configure_live_cluster",
+            "box_replicas": [{
+                "addr": "127.0.0.1:19101",
+                "public_identity_b64": box_id,
+                "pow_bits": 10
+            }],
+            "mixnodes": [{
+                "node_id": "mix-ch-01",
+                "addr": "127.0.0.1:19201",
+                "public_identity_b64": mix_id,
+                "asn": 64512,
+                "hosting_org": "SwissPrivacy",
+                "jurisdiction_iso2": "CH"
+            }],
+            "dpi_mode": "amnezia_wg"
+        });
+        let resp: serde_json::Value =
+            serde_json::from_str(&ctrl.dispatch_json(&payload.to_string())).unwrap();
+        assert_eq!(resp["status"], "ok", "resp={resp}");
+        assert_eq!(resp["data"]["live"], true);
+        assert!(!resp["data"]["endpoints"].as_array().unwrap().is_empty());
+
+        let audit: serde_json::Value = serde_json::from_str(
+            &ctrl.dispatch_json(r#"{"cmd":"courier_audit_zero_key_custody"}"#),
+        )
+        .unwrap();
+        assert_eq!(audit["status"], "ok");
+        assert_eq!(audit["data"]["vault_initialized"], false);
+        assert_eq!(audit["data"]["holds_private_keys"], false);
     }
 }

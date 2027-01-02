@@ -1,11 +1,15 @@
 package org.shadow.app.security
 
+import android.app.Activity
 import android.content.Context
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
+import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import androidx.core.content.edit
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -21,7 +25,15 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import org.shadow.app.runBestEffort
+
+sealed class AuthBoundCipherOutcome {
+    data class Ready(val cipher: Cipher) : AuthBoundCipherOutcome()
+    data object KeyInvalidatedNeedsRecovery : AuthBoundCipherOutcome()
+    data object Unavailable : AuthBoundCipherOutcome()
+}
 
 enum class HardwareSecurityLevel {
     STRONGBOX_HSM,
@@ -46,10 +58,18 @@ data class HardwareKeystoreStatus(
  */
 object HardwareKeystore {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-    private const val DEVICE_BINDING_ALIAS = "org.shadow.vault.device_pepper.v2"
-    private const val BIOMETRIC_GATE_ALIAS = "org.shadow.vault.bio_gate.v1"
-    private const val ATTESTATION_PROBE_ALIAS = "org.shadow.vault.attest_probe.v1"
-    private const val WRAPPED_PEPPER_FILE = "device_pepper.enc"
+    private val DEVICE_BINDING_ALIAS: String get() = StealthStorageConfig.keystoreAlias("dp.v2")
+    private val BIOMETRIC_GATE_ALIAS: String get() = StealthStorageConfig.keystoreAlias("bg.v1")
+    private val AUTH_PEPPER_ALIAS: String get() = StealthStorageConfig.keystoreAlias("ap.v1")
+    private val ATTESTATION_PROBE_ALIAS: String get() = StealthStorageConfig.keystoreAlias("apb.v1")
+    private const val LEGACY_DEVICE_BINDING_ALIAS = "org.shadow.vault.device_pepper.v2"
+    private const val LEGACY_BIOMETRIC_GATE_ALIAS = "org.shadow.vault.bio_gate.v1"
+    private const val KEY_AUTH_BOUND_PEPPER_ENABLED = "auth_bound_pepper_enabled"
+    private const val AUTH_BOUND_PEPPER_SUFFIX = ".auth"
+    private const val RECOVERY_PEPPER_SUFFIX = ".rec"
+    private const val RECOVERY_SALT_LEN = 16
+    private const val RECOVERY_PBKDF2_ITERS = 210_000
+    private const val CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
     private const val GCM_IV_LEN = 12
     private const val GCM_TAG_BITS = 128
 
@@ -57,6 +77,20 @@ object HardwareKeystore {
 
     @Volatile
     private var cachedStatus: HardwareKeystoreStatus? = null
+
+    private fun resolveDeviceAlias(ks: KeyStore): String {
+        if (!org.shadow.app.BuildConfig.IS_CHAMELEON && ks.containsAlias(LEGACY_DEVICE_BINDING_ALIAS)) {
+            return LEGACY_DEVICE_BINDING_ALIAS
+        }
+        return DEVICE_BINDING_ALIAS
+    }
+
+    private fun resolveBiometricGateAlias(ks: KeyStore): String {
+        if (!org.shadow.app.BuildConfig.IS_CHAMELEON && ks.containsAlias(LEGACY_BIOMETRIC_GATE_ALIAS)) {
+            return LEGACY_BIOMETRIC_GATE_ALIAS
+        }
+        return BIOMETRIC_GATE_ALIAS
+    }
 
     private fun buildKeySpec(
         alias: String,
@@ -84,8 +118,11 @@ object HardwareKeystore {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 builder.setUserAuthenticationParameters(
                     0,
-                    KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL
+                    KeyProperties.AUTH_BIOMETRIC_STRONG
                 )
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setUserAuthenticationValidityDurationSeconds(-1)
             }
         }
         return builder.build()
@@ -93,14 +130,15 @@ object HardwareKeystore {
 
     private fun getOrCreateWrappingKeyLocked(requireStrongBox: Boolean = true): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (ks.getKey(DEVICE_BINDING_ALIAS, null) as? SecretKey)?.let { return it }
+        val alias = resolveDeviceAlias(ks)
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         if (requireStrongBox) {
             runBestEffort {
                 generator.init(
                     buildKeySpec(
-                        alias = DEVICE_BINDING_ALIAS,
+                        alias = alias,
                         strongBox = true,
                         requireUnlockedDevice = true,
                         requireUserAuth = false,
@@ -111,7 +149,7 @@ object HardwareKeystore {
             runBestEffort {
                 generator.init(
                     buildKeySpec(
-                        alias = DEVICE_BINDING_ALIAS,
+                        alias = alias,
                         strongBox = true,
                         requireUnlockedDevice = false,
                         requireUserAuth = false,
@@ -123,7 +161,7 @@ object HardwareKeystore {
         return runCatching {
             generator.init(
                 buildKeySpec(
-                    alias = DEVICE_BINDING_ALIAS,
+                    alias = alias,
                     strongBox = false,
                     requireUnlockedDevice = true,
                     requireUserAuth = false,
@@ -133,7 +171,7 @@ object HardwareKeystore {
         }.getOrElse {
             generator.init(
                 buildKeySpec(
-                    alias = DEVICE_BINDING_ALIAS,
+                    alias = alias,
                     strongBox = false,
                     requireUnlockedDevice = false,
                     requireUserAuth = false,
@@ -449,8 +487,8 @@ object HardwareKeystore {
      * Caller MUST immediately zeroize (`fill(0)`) the returned ByteArray after JNI handoff!
      */
     fun getOrCreateHardwarePepper(context: Context): ByteArray = synchronized(keyLock) {
-        val pepperFile = File(context.filesDir, WRAPPED_PEPPER_FILE)
-        val vaultFile = File(File(context.filesDir, "shadow_forensic_vault"), "blob_cache_0.bin")
+        val pepperFile = StealthStorageConfig.pepperFile(context)
+        val vaultFile = StealthStorageConfig.vaultContainerFile(context)
 
         val key: SecretKey = try {
             getOrCreateWrappingKeyLocked(requireStrongBox = true)
@@ -461,7 +499,7 @@ object HardwareKeystore {
             runBestEffort {
                 KeyStore.getInstance(ANDROID_KEYSTORE).apply {
                     load(null)
-                    deleteEntry(DEVICE_BINDING_ALIAS)
+                    deleteEntry(resolveDeviceAlias(this))
                 }
             }
             pepperFile.delete()
@@ -488,7 +526,7 @@ object HardwareKeystore {
                 runBestEffort {
                     KeyStore.getInstance(ANDROID_KEYSTORE).apply {
                         load(null)
-                        deleteEntry(DEVICE_BINDING_ALIAS)
+                        deleteEntry(resolveDeviceAlias(this))
                     }
                 }
                 pepperFile.delete()
@@ -511,6 +549,382 @@ object HardwareKeystore {
     }
 
     /**
+     * Phase 2 + K3 FIX — Opt-In StrongBox Auth-Bound Hardware Pepper (`BiometricPrompt.CryptoObject`, API 28–36, Zero GMS):
+     * Wraps the 32-byte hardware pepper under StrongBox/TEE `AUTH_PEPPER_ALIAS` requiring a live hardware-signed
+     * Biometric HAT on EVERY unlock (`validity = 0` on API 30+, `-1` on API 28–29), ALSO wraps a copy under
+     * a 128-bit user-confirmed Hardware Recovery Code (`device_pepper.enc.rec`), AND 3-pass shreds the legacy
+     * un-auth-bound `device_pepper.enc` so silent background spyware CANNOT bypass biometrics, while biometric
+     * re-enrollment (`KeyPermanentlyInvalidatedException`) recovers cleanly with ZERO data loss!
+     */
+    fun isAuthBoundPepperEnabled(context: Context): Boolean =
+        EncryptedShieldPrefs.getBoolean(context, KEY_AUTH_BOUND_PEPPER_ENABLED, false) &&
+            File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX).exists()
+
+    fun hasRecoveryPepperBackup(context: Context): Boolean =
+        File(context.filesDir, StealthStorageConfig.pepperFileName + RECOVERY_PEPPER_SUFFIX).exists()
+
+    /** Mint a 130-bit CSPRNG Crockford Base32 Hardware Recovery Code (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XX`). */
+    fun generateHardwareRecoveryCode(): String {
+        val sr = SecureRandom()
+        val raw = ByteArray(17)
+        val sb = StringBuilder(32)
+        try {
+            sr.nextBytes(raw)
+            // Encode 26 unbiased 5-bit Base32 symbols (130 bits) in readable 4-char groups
+            var bitBuf = 0
+            var bitsLeft = 0
+            var emitted = 0
+            for (b in raw) {
+                bitBuf = (bitBuf shl 8) or (b.toInt() and 0xFF)
+                bitsLeft += 8
+                while (bitsLeft >= 5 && emitted < 26) {
+                    val idx = (bitBuf ushr (bitsLeft - 5)) and 0x1F
+                    bitsLeft -= 5
+                    if (emitted > 0 && emitted % 4 == 0) sb.append('-')
+                    sb.append(CROCKFORD_ALPHABET[idx])
+                    emitted++
+                }
+            }
+            return sb.toString()
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    internal fun normalizeRecoveryCode(code: CharArray): CharArray {
+        val out = ArrayList<Char>(code.size)
+        for (c in code) {
+            when (val u = c.uppercaseChar()) {
+                '-', ' ', '\t', '\n', '\r' -> Unit
+                'O' -> out.add('0')
+                'I', 'L' -> out.add('1')
+                else -> out.add(u)
+            }
+        }
+        return CharArray(out.size) { out[it] }
+    }
+
+    /** Pure testable PBKDF2-HMAC-SHA256 + AES-256-GCM sealing of 32-byte pepper under Hardware Recovery Code. */
+    internal fun sealPepperWithRecoveryCode(rawPepper: ByteArray, recoveryCode: CharArray): ByteArray {
+        val normalized = normalizeRecoveryCode(recoveryCode)
+        val salt = ByteArray(RECOVERY_SALT_LEN).also { SecureRandom().nextBytes(it) }
+        val derivedBytes: ByteArray
+        try {
+            val spec = PBEKeySpec(normalized, salt, RECOVERY_PBKDF2_ITERS, 256)
+            try {
+                val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                derivedBytes = skf.generateSecret(spec).encoded
+            } finally {
+                spec.clearPassword()
+            }
+            try {
+                val aesKey = SecretKeySpec(derivedBytes, "AES")
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, aesKey)
+                val iv = cipher.iv
+                val ct = cipher.doFinal(rawPepper)
+                val out = ByteArray(salt.size + iv.size + ct.size)
+                System.arraycopy(salt, 0, out, 0, salt.size)
+                System.arraycopy(iv, 0, out, salt.size, iv.size)
+                System.arraycopy(ct, 0, out, salt.size + iv.size, ct.size)
+                return out
+            } finally {
+                derivedBytes.fill(0)
+            }
+        } finally {
+            normalized.fill('\u0000')
+            salt.fill(0)
+        }
+    }
+
+    /** Pure testable PBKDF2-HMAC-SHA256 + AES-256-GCM unsealing of 32-byte pepper using Hardware Recovery Code. */
+    internal fun unsealPepperWithRecoveryCode(sealedBlob: ByteArray, recoveryCode: CharArray): ByteArray? {
+        if (sealedBlob.size <= RECOVERY_SALT_LEN + GCM_IV_LEN + 16) return null
+        val normalized = normalizeRecoveryCode(recoveryCode)
+        val salt = sealedBlob.copyOfRange(0, RECOVERY_SALT_LEN)
+        val iv = sealedBlob.copyOfRange(RECOVERY_SALT_LEN, RECOVERY_SALT_LEN + GCM_IV_LEN)
+        val ct = sealedBlob.copyOfRange(RECOVERY_SALT_LEN + GCM_IV_LEN, sealedBlob.size)
+        var derivedBytes: ByteArray? = null
+        return try {
+            val spec = PBEKeySpec(normalized, salt, RECOVERY_PBKDF2_ITERS, 256)
+            try {
+                val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                derivedBytes = skf.generateSecret(spec).encoded
+            } finally {
+                spec.clearPassword()
+            }
+            val aesKey = SecretKeySpec(derivedBytes, "AES")
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(ct)
+        } catch (_: Exception) {
+            null
+        } finally {
+            normalized.fill('\u0000')
+            salt.fill(0)
+            derivedBytes?.fill(0)
+        }
+    }
+
+    private fun shredSingleFileThreePass(file: File) {
+        if (!file.exists() || !file.isFile) return
+        runBestEffort {
+            val len = file.length().coerceIn(64L, 65_536L).toInt()
+            val rnd = ByteArray(len)
+            val sr = SecureRandom()
+            try {
+                RandomAccessFile(file, "rws").use { raf ->
+                    repeat(3) {
+                        sr.nextBytes(rnd)
+                        raf.seek(0)
+                        raf.write(rnd)
+                        raf.fd.sync()
+                    }
+                    raf.setLength(0L)
+                    raf.fd.sync()
+                }
+            } finally {
+                rnd.fill(0)
+            }
+        }
+        runBestEffort { file.delete() }
+    }
+
+    private fun writeStandardWrappedPepperLocked(context: Context, rawPepper: ByteArray) {
+        val freshKey = getOrCreateWrappingKeyLocked(requireStrongBox = true)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, freshKey)
+        val iv = cipher.iv
+        val ct = cipher.doFinal(rawPepper)
+        val wrapped = ByteArray(iv.size + ct.size)
+        System.arraycopy(iv, 0, wrapped, 0, iv.size)
+        System.arraycopy(ct, 0, wrapped, iv.size, ct.size)
+        writeFileAtomic(StealthStorageConfig.pepperFile(context), wrapped)
+    }
+
+    fun disableAuthBoundPepper(context: Context, restoredRawPepper: ByteArray? = null) = synchronized(keyLock) {
+        if (restoredRawPepper != null && restoredRawPepper.size == 32) {
+            runBestEffort { writeStandardWrappedPepperLocked(context, restoredRawPepper) }
+        }
+        EncryptedShieldPrefs.putBoolean(context, KEY_AUTH_BOUND_PEPPER_ENABLED, false)
+        runBestEffort {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(AUTH_PEPPER_ALIAS)) ks.deleteEntry(AUTH_PEPPER_ALIAS)
+        }
+        shredSingleFileThreePass(File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX))
+        shredSingleFileThreePass(File(context.filesDir, StealthStorageConfig.pepperFileName + RECOVERY_PEPPER_SUFFIX))
+        cachedStatus = null
+    }
+
+    private fun getOrCreateAuthPepperKeyLocked(): SecretKey {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (ks.getKey(AUTH_PEPPER_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        return runCatching {
+            gen.init(
+                buildKeySpec(
+                    alias = AUTH_PEPPER_ALIAS,
+                    strongBox = true,
+                    requireUnlockedDevice = true,
+                    requireUserAuth = true,
+                )
+            )
+            gen.generateKey()
+        }.getOrElse {
+            gen.init(
+                buildKeySpec(
+                    alias = AUTH_PEPPER_ALIAS,
+                    strongBox = false,
+                    requireUnlockedDevice = true,
+                    requireUserAuth = true,
+                )
+            )
+            gen.generateKey()
+        }
+    }
+
+    fun prepareAuthBoundEncryptCipher(): Cipher? = synchronized(keyLock) {
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(AUTH_PEPPER_ALIAS)) ks.deleteEntry(AUTH_PEPPER_ALIAS)
+            val key = getOrCreateAuthPepperKeyLocked()
+            Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.ENCRYPT_MODE, key)
+            }
+        }.getOrNull()
+    }
+
+    /** K3 FIX: Distinguishes `KeyPermanentlyInvalidatedException` (biometric re-enrollment!) from missing key. */
+    fun prepareAuthBoundDecryptOutcome(context: Context): AuthBoundCipherOutcome = synchronized(keyLock) {
+        val authFile = File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX)
+        if (!authFile.exists() || authFile.length() <= GCM_IV_LEN + 16) {
+            return@synchronized AuthBoundCipherOutcome.Unavailable
+        }
+        val blob = authFile.readBytes()
+        val iv = blob.copyOfRange(0, GCM_IV_LEN)
+        try {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val key = ks.getKey(AUTH_PEPPER_ALIAS, null) as? SecretKey
+                ?: return@synchronized if (hasRecoveryPepperBackup(context)) {
+                    AuthBoundCipherOutcome.KeyInvalidatedNeedsRecovery
+                } else {
+                    AuthBoundCipherOutcome.Unavailable
+                }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            }
+            AuthBoundCipherOutcome.Ready(cipher)
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            AuthBoundCipherOutcome.KeyInvalidatedNeedsRecovery
+        } catch (_: UnrecoverableKeyException) {
+            AuthBoundCipherOutcome.KeyInvalidatedNeedsRecovery
+        } catch (_: InvalidKeyException) {
+            AuthBoundCipherOutcome.KeyInvalidatedNeedsRecovery
+        } catch (_: Exception) {
+            AuthBoundCipherOutcome.Unavailable
+        }
+    }
+
+    fun prepareAuthBoundDecryptCipher(context: Context): Cipher? =
+        (prepareAuthBoundDecryptOutcome(context) as? AuthBoundCipherOutcome.Ready)?.cipher
+
+    /**
+     * K3 FIX: Seal existing 32-byte hardware pepper under BOTH `authenticatedCipher` (`AUTH_PEPPER_ALIAS`)
+     * AND the user-confirmed `recoveryCode` (`device_pepper.enc.rec`), then 3-pass shred the legacy
+     * un-auth-bound `device_pepper.enc` so silent background spyware cannot bypass biometrics!
+     */
+    fun sealExistingPepperUnderAuthCipher(
+        context: Context,
+        authenticatedCipher: Cipher,
+        recoveryCode: CharArray? = null,
+    ): Boolean = synchronized(keyLock) {
+        val raw = runCatching { getOrCreateHardwarePepper(context) }.getOrNull() ?: return@synchronized false
+        try {
+            val iv = authenticatedCipher.iv
+            val ct = authenticatedCipher.doFinal(raw)
+            val wrapped = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, wrapped, 0, iv.size)
+            System.arraycopy(ct, 0, wrapped, iv.size, ct.size)
+            val authFile = File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX)
+            writeFileAtomic(authFile, wrapped)
+
+            if (recoveryCode != null && recoveryCode.isNotEmpty()) {
+                val recBlob = sealPepperWithRecoveryCode(raw, recoveryCode)
+                val recFile = File(context.filesDir, StealthStorageConfig.pepperFileName + RECOVERY_PEPPER_SUFFIX)
+                writeFileAtomic(recFile, recBlob)
+                // Permanently shred un-auth-bound `device_pepper.enc` so background malware CANNOT unwrap pepper!
+                shredSingleFileThreePass(StealthStorageConfig.pepperFile(context))
+            }
+
+            EncryptedShieldPrefs.putBoolean(context, KEY_AUTH_BOUND_PEPPER_ENABLED, true)
+            cachedStatus = null
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    /**
+     * K3 FIX: Recover the 32-byte hardware pepper using the 130-bit Hardware Recovery Code after
+     * `KeyPermanentlyInvalidatedException` (new fingerprint enrolled / OS lock reset), and optionally
+     * re-bind it immediately under a freshly created `AUTH_PEPPER_ALIAS` (`newAuthEncryptCipher`) or
+     * revert to standard StrongBox wrapping when `newAuthEncryptCipher == null`!
+     */
+    fun recoverAndRebindAuthPepper(
+        context: Context,
+        recoveryCode: CharArray,
+        newAuthEncryptCipher: Cipher? = null,
+    ): ByteArray? = synchronized(keyLock) {
+        val recFile = File(context.filesDir, StealthStorageConfig.pepperFileName + RECOVERY_PEPPER_SUFFIX)
+        if (!recFile.exists()) return@synchronized null
+        val blob = runCatching { recFile.readBytes() }.getOrNull() ?: return@synchronized null
+        val rawPepper = unsealPepperWithRecoveryCode(blob, recoveryCode) ?: return@synchronized null
+        if (rawPepper.size != 32) {
+            rawPepper.fill(0)
+            return@synchronized null
+        }
+        try {
+            if (newAuthEncryptCipher != null) {
+                val iv = newAuthEncryptCipher.iv
+                val ct = newAuthEncryptCipher.doFinal(rawPepper)
+                val wrapped = ByteArray(iv.size + ct.size)
+                System.arraycopy(iv, 0, wrapped, 0, iv.size)
+                System.arraycopy(ct, 0, wrapped, iv.size, ct.size)
+                val authFile = File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX)
+                writeFileAtomic(authFile, wrapped)
+                EncryptedShieldPrefs.putBoolean(context, KEY_AUTH_BOUND_PEPPER_ENABLED, true)
+            } else {
+                writeStandardWrappedPepperLocked(context, rawPepper)
+                EncryptedShieldPrefs.putBoolean(context, KEY_AUTH_BOUND_PEPPER_ENABLED, false)
+                shredSingleFileThreePass(File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX))
+            }
+            cachedStatus = null
+            rawPepper
+        } catch (_: Exception) {
+            rawPepper.fill(0)
+            null
+        }
+    }
+
+    fun openPepperWithAuthCipher(context: Context, authenticatedCipher: Cipher): ByteArray? = synchronized(keyLock) {
+        runCatching {
+            val authFile = File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX)
+            if (!authFile.exists() || authFile.length() <= GCM_IV_LEN + 16) return@runCatching null
+            val blob = authFile.readBytes()
+            val ct = blob.copyOfRange(GCM_IV_LEN, blob.size)
+            authenticatedCipher.doFinal(ct)
+        }.getOrNull()
+    }
+
+    /**
+     * Trigger built-in Android 9–16 framework `BiometricPrompt` with hardware `CryptoObject`
+     * (ZERO GMS, ZERO Jetpack Biometric dependency — works identically on API 28 through API 36!).
+     */
+    fun authenticateWithStrongBoxBiometric(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        cancelLabel: String,
+        cipher: Cipher,
+        onAuthenticated: (Cipher) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        runCatching {
+            val cancellation = CancellationSignal()
+            val prompt = BiometricPrompt.Builder(activity)
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setNegativeButton(cancelLabel, activity.mainExecutor) { _, _ ->
+                    onError(cancelLabel)
+                }
+                .build()
+            prompt.authenticate(
+                BiometricPrompt.CryptoObject(cipher),
+                cancellation,
+                activity.mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                        val authedCipher = result?.cryptoObject?.cipher
+                        if (authedCipher != null) {
+                            onAuthenticated(authedCipher)
+                        } else {
+                            onError("Missing hardware CryptoObject")
+                        }
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        onError(errString?.toString() ?: "Biometric auth error ($errorCode)")
+                    }
+                }
+            )
+        }.onFailure { ex ->
+            onError(ex.message ?: "Biometric hardware unavailable")
+        }
+    }
+
+    /**
      * Irreversible hardware key destruction called synchronously from Rust AND Kotlin on
      * Panic Wipe / Dead-Man TTL / Remote Kill-Pill!
      */
@@ -518,29 +932,46 @@ object HardwareKeystore {
         cachedStatus = null
         runBestEffort {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            for (alias in listOf(DEVICE_BINDING_ALIAS, BIOMETRIC_GATE_ALIAS, ATTESTATION_PROBE_ALIAS)) {
+            val aliases = buildList {
+                add(DEVICE_BINDING_ALIAS)
+                add(BIOMETRIC_GATE_ALIAS)
+                add(AUTH_PEPPER_ALIAS)
+                add(ATTESTATION_PROBE_ALIAS)
+                if (!org.shadow.app.BuildConfig.IS_CHAMELEON) {
+                    add(LEGACY_DEVICE_BINDING_ALIAS)
+                    add(LEGACY_BIOMETRIC_GATE_ALIAS)
+                }
+            }
+            for (alias in aliases) {
                 if (ks.containsAlias(alias)) {
                     ks.deleteEntry(alias)
                 }
             }
         }
-        val pepperFile = File(context.filesDir, WRAPPED_PEPPER_FILE)
-        if (pepperFile.exists()) {
-            runBestEffort {
-                val len = pepperFile.length().coerceIn(64L, 65_536L).toInt()
-                val rnd = ByteArray(len)
-                try {
-                    SecureRandom().nextBytes(rnd)
-                    RandomAccessFile(pepperFile, "rws").use { raf ->
-                        raf.seek(0)
-                        raf.write(rnd)
-                        raf.fd.sync()
+        val filesToShred = listOf(
+            StealthStorageConfig.pepperFile(context),
+            File(context.filesDir, StealthStorageConfig.pepperFileName + AUTH_BOUND_PEPPER_SUFFIX),
+            File(context.filesDir, StealthStorageConfig.pepperFileName + RECOVERY_PEPPER_SUFFIX),
+            File(context.filesDir, "device_pepper.enc"),
+        )
+        for (pepperFile in filesToShred) {
+            if (pepperFile.exists()) {
+                runBestEffort {
+                    val len = pepperFile.length().coerceIn(64L, 65_536L).toInt()
+                    val rnd = ByteArray(len)
+                    try {
+                        SecureRandom().nextBytes(rnd)
+                        RandomAccessFile(pepperFile, "rws").use { raf ->
+                            raf.seek(0)
+                            raf.write(rnd)
+                            raf.fd.sync()
+                        }
+                    } finally {
+                        rnd.fill(0)
                     }
-                } finally {
-                    rnd.fill(0)
                 }
+                pepperFile.delete()
             }
-            pepperFile.delete()
         }
     }
 }

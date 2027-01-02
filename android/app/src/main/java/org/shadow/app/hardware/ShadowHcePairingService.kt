@@ -16,7 +16,7 @@ import java.nio.charset.StandardCharsets
  *   and requires an active `aidSelected` session before serving READ chunks!
  * - Atomically snapshots UTF-8 payload bytes + expiration timestamp and zeroizes bytes on clear/completion!
  */
-class ShadowHcePairingService : HostApduService() {
+open class ShadowHcePairingService : HostApduService() {
     @Volatile
     private var aidSelected: Boolean = false
 

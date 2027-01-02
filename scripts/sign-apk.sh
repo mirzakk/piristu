@@ -8,10 +8,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-INPUT_APK="${1:-${REPO_ROOT}/android/app/build/outputs/apk/release/app-release-unsigned.apk}"
+INPUT_APK="${1:-${REPO_ROOT}/android/app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk}"
 if [[ ! -f "${INPUT_APK}" ]]; then
   echo "ERROR: Unsigned APK not found at ${INPUT_APK}" >&2
-  echo "Build it first with './gradlew :app:assembleRelease' or pass the APK path as arg 1." >&2
+  echo "Build it first with './gradlew :app:assembleStandardRelease' or pass the APK path as arg 1." >&2
   exit 1
 fi
 

@@ -86,17 +86,25 @@ pub fn extract_and_normalize_invite_uri(raw: &str) -> Option<String> {
     let mut b64 = String::new();
     let bytes = rest.as_bytes();
     let mut i = 0usize;
+    let mut wrapped_lines = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii() && is_b64_char(b as char) {
             b64.push(b as char);
             i += 1;
         } else if b == b'\r' || b == b'\n' {
-            // Skip consecutive CR/LF only (NEVER spaces/tabs!) and bridge ONLY if the next line
-            // begins with >= 32 continuous base64url chars (a genuine hard-wrapped base64 payload).
+            // Count newlines: NEVER bridge across a blank line (`\n\n` / `\r\n\r\n`) which marks
+            // the end of a wrapped block before trailing prose!
             let mut j = i;
+            let mut lf_count = 0usize;
             while j < bytes.len() && (bytes[j] == b'\r' || bytes[j] == b'\n') {
+                if bytes[j] == b'\n' {
+                    lf_count += 1;
+                }
                 j += 1;
+            }
+            if lf_count > 1 {
+                break;
             }
             let mut run = 0usize;
             while j + run < bytes.len()
@@ -106,13 +114,19 @@ pub fn extract_and_normalize_invite_uri(raw: &str) -> Option<String> {
                 run += 1;
             }
             let next_after_run = bytes.get(j + run).copied();
-            let clean_line_continuation = run >= 32
+            let full_wrap_line = run >= 32
                 && (next_after_run.is_none()
                     || matches!(
                         next_after_run,
                         Some(b'\r' | b'\n' | b'=' | b' ' | b'\t' | b'.' | b',' | b'!' | b'?')
                     ));
-            if !b64.is_empty() && clean_line_continuation {
+            // Allow the final short remainder line (1..31 chars, strictly pure base64url ending
+            // cleanly at CR/LF/'='/EOF) once we are already inside a multi-line wrapped block!
+            let trailing_short_line = wrapped_lines >= 1
+                && run >= 1
+                && matches!(next_after_run, None | Some(b'\r' | b'\n' | b'='));
+            if !b64.is_empty() && (full_wrap_line || trailing_short_line) {
+                wrapped_lines += 1;
                 i = j;
             } else {
                 break;

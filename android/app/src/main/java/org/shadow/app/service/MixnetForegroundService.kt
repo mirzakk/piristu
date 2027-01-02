@@ -4,11 +4,14 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -20,36 +23,36 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.shadow.app.MainActivity
 import org.shadow.app.R
 import org.shadow.app.bridge.ShadowCoreBridge
 import org.shadow.app.security.AppCamouflageManager
 import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
+import org.shadow.app.security.StealthStorageConfig
 import org.shadow.app.security.VaultSessionManager
 import java.io.File
 import org.shadow.app.runBestEffort
 
 /**
- * Zero-FCM / Zero-GMS Background Mixnet & Cover-Traffic Service (`VLN-57`, `MIS-03` FIXED!).
+ * Zero-FCM / Zero-GMS Background Mixnet, Cover-Traffic & Incoming Call Alert Service (`Y1`, `D3`, `O2`).
  *
- * - NEVER runs before vault unlock or while launcher camouflage is active (`VLN-57`: zero
- *   foreground notification giveaway during border search!).
- * - When locked WITH `LockedBackgroundSpooler` armed (`MIS-03`), ticks `runLockedSpoolerTick`
- *   using ONLY the ephemeral public KEM key (ZERO vault private keys in RAM!).
- * - Promotes to `DATA_SYNC | MICROPHONE` ONLY during active voice calls when `RECORD_AUDIO` granted.
- * - Handles Android 15 `onTimeout` cleanly.
+ * - Runs off `ShadowDispatchers.NetworkSyncIo` (NEVER blocks Vault UI or Live Voice lanes!).
+ * - Scales polling & cover cadence dynamically via `AdaptiveTrafficPolicy` (`D3`).
+ * - Dual channels: silent `local_bg_sync` (`IMPORTANCE_MIN`) + `local_bg_alert` (`IMPORTANCE_HIGH`)
+ *   for background `FullScreenIntent` incoming call alerts & locked-spooler neutral notifications!
+ * - Recovers seamlessly from Android 15+ (`API 35+`) 6-hour `onTimeout` via `MixnetSyncJobService`!
  */
-class MixnetForegroundService : Service() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + ShadowDispatchers.CryptoIo)
+open class MixnetForegroundService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + ShadowDispatchers.NetworkSyncIo)
     private var roamingCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetworkHandle: Long = -1L
 
     override fun onCreate() {
         super.onCreate()
-        ensureNeutralNotificationChannel()
+        ensureNotificationChannels(this)
         if (!VaultSessionManager.isUnlocked() && !VaultSessionManager.isLockedSpoolerArmed()) {
-            // Satisfy startForegroundService() contract briefly if launched as FGS before stopping!
             promoteForegroundType(includeMicrophone = false)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -60,42 +63,59 @@ class MixnetForegroundService : Service() {
             return
         }
         registerRoamingWatcher()
-        val spoolPath = File(File(filesDir, "shadow_forensic_vault"), "spool.enc").absolutePath
+        val spoolPath = File(StealthStorageConfig.vaultDir(this), "spool.enc").absolutePath
 
         serviceScope.launch {
             while (isActive) {
                 if (VaultSessionManager.isUnlocked()) {
-                    // LIVE-BUG-13 FIX: When the Compose UI is in the foreground, ShadowAppRoot
-                    // already owns the poll loop — avoid double-polling & starving CryptoIo!
+                    val budget = AdaptiveTrafficPolicy.evaluate(
+                        this@MixnetForegroundService,
+                        lockedSpooler = false
+                    )
                     if (VaultSessionManager.isAppInForeground()) {
-                        delay(2_500L)
+                        delay(budget.pollIntervalMs.coerceAtLeast(2_500L))
                         continue
                     }
                     val resp = ShadowCoreBridge.pollMixnetInbound()
                     if (resp.optString("status") == "ok") {
                         val data = resp.optJSONObject("data")
                         val newContacts = data?.optInt("new_contacts", 0) ?: 0
+                        val admitted = data?.optInt("admitted_group_members", 0) ?: 0
+                        val joinedGroups = data?.optInt("joined_groups", 0) ?: 0
+                        val events = data?.optInt("new_events", 0) ?: 0
                         if (newContacts > 0) {
                             VaultSessionManager.notifyNewContactPaired()
+                        } else if (events > 0 || admitted > 0 || joinedGroups > 0) {
+                            VaultSessionManager.notifyInboundSyncUpdated()
                         }
-                        val events = data?.optInt("new_events", 0) ?: 0
                         val incomingCalls = ShadowCoreBridge.listIncomingCallsDetailed()
-                        if (incomingCalls.isNotEmpty() || events > 0 || newContacts > 0) {
-                            postNeutralSyncUpdate()
+                        if (incomingCalls.isNotEmpty()) {
+                            VaultSessionManager.notifyInboundSyncUpdated()
+                            postIncomingCallAlert(this@MixnetForegroundService)
+                        } else if (events > 0 || newContacts > 0 || joinedGroups > 0) {
+                            postHighPriorityNeutralAlert(this@MixnetForegroundService)
                         }
                     }
-                    delay(2_000L)
+                    delay(budget.pollIntervalMs)
                 } else if (VaultSessionManager.isLockedSpoolerArmed()) {
+                    val budget = AdaptiveTrafficPolicy.evaluate(
+                        this@MixnetForegroundService,
+                        lockedSpooler = true
+                    )
                     val tick = ShadowCoreBridge.runLockedSpoolerTick(spoolPath)
                     val tickData = tick.optJSONObject("data")
                     val gotNew = (tickData?.optBoolean("got_new", false) == true) ||
                         (tickData?.optBoolean("captured_now", false) == true) ||
                         ((tickData?.optInt("captured_now", 0) ?: 0) > 0)
-                    ShadowDebugTrace.lifecycle("MixnetForegroundService", "lockedSpoolerTick", "status=${tick.optString("status")} gotNew=$gotNew")
+                    ShadowDebugTrace.lifecycle(
+                        "MixnetForegroundService",
+                        "lockedSpoolerTick",
+                        "status=${tick.optString("status")} gotNew=$gotNew pollMs=${budget.pollIntervalMs}"
+                    )
                     if (gotNew && AppCamouflageManager.currentMode(this@MixnetForegroundService) == CamouflageMode.SHADOW) {
-                        postNeutralSyncUpdate()
+                        postHighPriorityNeutralAlert(this@MixnetForegroundService)
                     }
-                    delay(5_000L)
+                    delay(budget.pollIntervalMs.coerceAtLeast(5_000L))
                 } else {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -131,6 +151,9 @@ class MixnetForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        // Y1 FIX: Android 15+ 6-hour DATA_SYNC FGS cap -> hand off seamlessly to JobScheduler!
+        ShadowDebugTrace.lifecycle("MixnetForegroundService", "onTimeout", "fgsType=$fgsType schedulingJobFallback=true")
+        MixnetSyncJobService.scheduleRecoveryJobs(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
@@ -206,35 +229,6 @@ class MixnetForegroundService : Service() {
         }
     }
 
-    private fun ensureNeutralNotificationChannel() {
-        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.sync_channel_name),
-            NotificationManager.IMPORTANCE_MIN
-        ).apply {
-            setShowBadge(false)
-            lockscreenVisibility = Notification.VISIBILITY_SECRET
-        }
-        mgr.createNotificationChannel(channel)
-    }
-
-    private fun postNeutralSyncUpdate() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
-        }
-        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        // Single neutral updating notification (no secondary forensic giveaway notification!)
-        mgr.notify(
-            NOTIFICATION_ID,
-            buildNeutralNotification(getString(R.string.sync_notif_update))
-        )
-    }
-
     private fun buildNeutralNotification(subtitle: String): Notification {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.sync_notif_title))
@@ -245,14 +239,125 @@ class MixnetForegroundService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "shadow_neutral_sync"
+        private const val CHANNEL_ID = "local_bg_sync"
+        private const val ALERT_CHANNEL_ID = "local_bg_alert"
         private const val NOTIFICATION_ID = 4096
-        private const val ACTION_PROMOTE_CALL_MIC = "org.shadow.app.action.PROMOTE_MIC"
-        private const val ACTION_DEMOTE_DATA_SYNC = "org.shadow.app.action.DEMOTE_DATA_SYNC"
-        private const val ACTION_STOP = "org.shadow.app.action.STOP_SYNC"
+        private const val ALERT_NOTIFICATION_ID = 4099
+        private const val CALL_NOTIFICATION_ID = 4100
+        private const val ACTION_PROMOTE_CALL_MIC = "com.localtools.action.PROMOTE_MIC"
+        private const val ACTION_DEMOTE_DATA_SYNC = "com.localtools.action.DEMOTE_DATA_SYNC"
+        private const val ACTION_STOP = "com.localtools.action.STOP_SYNC"
+
+        fun ensureNotificationChannels(context: Context) {
+            val mgr = context.getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val silentChannel = NotificationChannel(
+                CHANNEL_ID,
+                context.getString(R.string.sync_channel_name),
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
+            }
+            mgr.createNotificationChannel(silentChannel)
+
+            val alertChannel = NotificationChannel(
+                ALERT_CHANNEL_ID,
+                context.getString(R.string.sync_notif_title),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
+                enableVibration(true)
+                val ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                setSound(
+                    ringUri,
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+            }
+            mgr.createNotificationChannel(alertChannel)
+        }
+
+        private fun hasPostNotificationsPermission(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        }
+
+        private fun buildLaunchPendingIntent(context: Context, requestCode: Int): PendingIntent {
+            val targetClass = if (StealthStorageConfig.isChameleonBuild) {
+                com.localtools.core.MainHostActivity::class.java
+            } else {
+                MainActivity::class.java
+            }
+            val intent = Intent(context, targetClass).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            return PendingIntent.getActivity(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        /** Y1 FIX: High-priority background incoming-call notification with FullScreenIntent! */
+        fun postIncomingCallAlert(context: Context) {
+            if (!hasPostNotificationsPermission(context)) return
+            ensureNotificationChannels(context)
+            runBestEffort {
+                val mgr = context.getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return@runBestEffort
+                val pi = buildLaunchPendingIntent(context, 4100)
+                val notif = Notification.Builder(context, ALERT_CHANNEL_ID)
+                    .setContentTitle(context.getString(R.string.sync_notif_title))
+                    .setContentText(context.getString(R.string.sync_notif_update))
+                    .setSmallIcon(android.R.drawable.sym_call_incoming)
+                    .setCategory(Notification.CATEGORY_CALL)
+                    .setVisibility(Notification.VISIBILITY_SECRET)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .setFullScreenIntent(pi, true)
+                    .build()
+                mgr.notify(CALL_NOTIFICATION_ID, notif)
+            }
+        }
+
+        /** Y1 FIX: High-priority zero-metadata neutral alert for locked spooler / background messages! */
+        fun postHighPriorityNeutralAlert(context: Context) {
+            if (!hasPostNotificationsPermission(context)) return
+            ensureNotificationChannels(context)
+            runBestEffort {
+                val mgr = context.getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return@runBestEffort
+                val pi = buildLaunchPendingIntent(context, 4099)
+                val notif = Notification.Builder(context, ALERT_CHANNEL_ID)
+                    .setContentTitle(context.getString(R.string.sync_notif_title))
+                    .setContentText(context.getString(R.string.sync_notif_update))
+                    .setSmallIcon(android.R.drawable.stat_notify_sync)
+                    .setCategory(Notification.CATEGORY_MESSAGE)
+                    .setVisibility(Notification.VISIBILITY_SECRET)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                mgr.notify(ALERT_NOTIFICATION_ID, notif)
+            }
+        }
+
+        fun clearTransientAlerts(context: Context) {
+            runBestEffort {
+                val mgr = context.getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return@runBestEffort
+                mgr.cancel(ALERT_NOTIFICATION_ID)
+                mgr.cancel(CALL_NOTIFICATION_ID)
+            }
+        }
 
         fun startDataSync(context: Context) {
-            // VLN-57 FIX: Never launch visible foreground sync before unlock or in camouflage!
             if (!VaultSessionManager.isUnlocked() && !VaultSessionManager.isLockedSpoolerArmed()) {
                 return
             }
@@ -261,17 +366,32 @@ class MixnetForegroundService : Service() {
             ) {
                 return
             }
+            MixnetSyncJobService.scheduleRecoveryJobs(context)
             runBestEffort {
                 ContextCompat.startForegroundService(
                     context,
-                    Intent(context, MixnetForegroundService::class.java)
+                    Intent(context, StealthStorageConfig.syncServiceClass())
+                )
+            }
+        }
+
+        fun startLockedSpooler(context: Context) {
+            if (!VaultSessionManager.isLockedSpoolerArmed()) return
+            if (AppCamouflageManager.currentMode(context) != CamouflageMode.SHADOW) return
+            MixnetSyncJobService.scheduleRecoveryJobs(context)
+            runBestEffort {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, StealthStorageConfig.syncServiceClass())
                 )
             }
         }
 
         fun stop(context: Context) {
+            MixnetSyncJobService.cancelAll(context)
+            clearTransientAlerts(context)
             runBestEffort {
-                val stopIntent = Intent(context, MixnetForegroundService::class.java)
+                val stopIntent = Intent(context, StealthStorageConfig.syncServiceClass())
                 context.stopService(stopIntent)
             }
         }
@@ -279,7 +399,7 @@ class MixnetForegroundService : Service() {
         fun promoteForVoiceCall(context: Context) {
             if (!VaultSessionManager.isUnlocked()) return
             runBestEffort {
-                val intent = Intent(context, MixnetForegroundService::class.java).setAction(ACTION_PROMOTE_CALL_MIC)
+                val intent = Intent(context, StealthStorageConfig.syncServiceClass()).setAction(ACTION_PROMOTE_CALL_MIC)
                 if (VaultSessionManager.isAppInForeground()) {
                     ContextCompat.startForegroundService(context, intent)
                 } else {
@@ -294,7 +414,7 @@ class MixnetForegroundService : Service() {
                 return
             }
             runBestEffort {
-                val intent = Intent(context, MixnetForegroundService::class.java).setAction(ACTION_DEMOTE_DATA_SYNC)
+                val intent = Intent(context, StealthStorageConfig.syncServiceClass()).setAction(ACTION_DEMOTE_DATA_SYNC)
                 if (VaultSessionManager.isAppInForeground()) {
                     ContextCompat.startForegroundService(context, intent)
                 } else {

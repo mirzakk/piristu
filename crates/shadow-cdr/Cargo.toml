@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 blake3.workspace = true
+crc32fast = "1.5"
+flate2 = "1.1"
 getrandom.workspace = true
 gif.workspace = true
 image-webp.workspace = true

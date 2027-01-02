@@ -91,8 +91,8 @@ fun CreateOrJoinGroupDialog(
         if (extracted == null) {
             groupPreview = null
             groupValidationError = trEnNow(
-                "Geçerli bir Piristu grup davet bağlantısı bulunamadı (piristu://g/...).",
-                "No valid Piristu group invite link detected (expected piristu://g/...)."
+                "Geçerli bir grup davet bağlantısı bulunamadı.",
+                "No valid group invite link detected."
             )
             return@LaunchedEffect
         }
@@ -261,7 +261,7 @@ fun CreateOrJoinGroupDialog(
                         OutlinedTextField(
                             value = joinLink,
                             onValueChange = { joinLink = it },
-                            label = { Text(trEnNow("Grup Davet Bağlantısı (piristu://g/...)", "Group Invite Link (piristu://g/...)")) },
+                            label = { Text(trEnNow("Grup Davet Bağlantısı", "Group Invite Link")) },
                             placeholder = { Text(trEnNow("Bağlantıyı yapıştırın...", "Paste invite link...")) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),

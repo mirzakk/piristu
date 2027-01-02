@@ -12,13 +12,14 @@
 //! - Layer 7: Multi-Format Pure-Rust CDR + Non-Rigid Anti-PRNU + MP4 Scrubber + Uniform 4096B Files + LPC-McAdams Voice
 //! - Layer 8: Thin Hardened Android Shell via real `jni` C-ABI (`shadow-ffi`) + `ParcelFileDescriptor` Isolated CDR
 
+pub mod airgap_courier;
 pub mod human_shield;
 pub mod live_network;
 pub mod locked_spooler;
 pub mod omega;
 pub mod service;
 
-pub use service::ShadowMessengerService;
+pub use service::{GroupDcNetRoundStatus, McElieceUpgradeStatus, ShadowMessengerService};
 
 use shadow_cdr::StrictCdrGuard;
 use shadow_crypto::{

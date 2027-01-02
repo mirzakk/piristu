@@ -106,6 +106,7 @@ pub struct GlobalZeroServerFabric {
     dpi_mode: Mutex<DpiObfuscationMode>,
     real_emitted: AtomicU64,
     cover_emitted: AtomicU64,
+    peer_mix_chain_dispatches: AtomicU64,
 }
 
 impl core::fmt::Debug for GlobalZeroServerFabric {
@@ -292,6 +293,7 @@ impl GlobalZeroServerFabric {
             dpi_mode: Mutex::new(DpiObfuscationMode::WebTunnel),
             real_emitted: AtomicU64::new(0),
             cover_emitted: AtomicU64::new(0),
+            peer_mix_chain_dispatches: AtomicU64::new(0),
         }))
     }
 
@@ -314,6 +316,19 @@ impl GlobalZeroServerFabric {
         } else {
             None
         };
+    }
+
+    /// Number of envelopes routed through 2–3 hop Peer-Assisted `ShadowMixChain` PQ-Sphinx relays (`Y9`).
+    pub fn peer_mix_chain_dispatches(&self) -> u64 {
+        self.peer_mix_chain_dispatches.load(Ordering::Relaxed)
+    }
+
+    /// Export any still-pending `DelayedReleaseQueue` items so shutdown/lock persists them without RAM loss (`Y9`).
+    pub fn export_pending_delayed_release(&self) -> Vec<(BlindedEpochId, WireEnvelope)> {
+        self.delayed_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_ready(u64::MAX)
     }
 
     /// Flush any delayed-release envelopes whose randomized release timestamp has arrived!
@@ -457,6 +472,22 @@ impl GlobalZeroServerFabric {
                 let _ = nym.connect_gateway().await;
             });
         }
+
+        // Y9 FIX: Automatic 500ms background Tokio drainer for `DelayedReleaseQueue` so queued
+        // delayed-release cells transmit automatically even when the user is idle!
+        if self.config.delayed_release_window_ms.1 > 0 {
+            let weak_self = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+                loop {
+                    tick.tick().await;
+                    let Some(fab) = weak_self.upgrade() else {
+                        break;
+                    };
+                    let _ = fab.drain_delayed_release_now();
+                }
+            });
+        }
     }
 
     /// Trigger instant circuit & socket purge across all enabled planes (called on Wi-Fi ↔ 4G/5G roaming!).
@@ -547,11 +578,52 @@ impl GlobalZeroServerFabric {
         }
         q.push_back(envelope);
     }
-    fn ready_live_plane_count(&self) -> usize {
-        self.plane_reports()
-            .into_iter()
-            .filter(|r| matches!(r.state, crate::config::PlaneBootstrapState::Ready { .. }))
-            .count()
+    /// Return ONLY the enabled disjoint planes that are genuinely verified `Ready` (`K1` FIX!).
+    pub fn verified_ready_planes(&self) -> Vec<shadow_transport::canary::DisjointNetworkPlane> {
+        use crate::config::PlaneBootstrapState;
+        use shadow_transport::canary::DisjointNetworkPlane;
+        let mut out = Vec::with_capacity(5);
+        if self.enabled.tor
+            && matches!(
+                self.tor_plane.status_report().state,
+                PlaneBootstrapState::Ready { .. }
+            )
+        {
+            out.push(DisjointNetworkPlane::NymFiveHop);
+        }
+        if self.enabled.i2p
+            && matches!(
+                self.i2p_plane.status_report().state,
+                PlaneBootstrapState::Ready { .. }
+            )
+        {
+            out.push(DisjointNetworkPlane::KatzenpostEchomixPq);
+        }
+        if self.enabled.veilid
+            && matches!(
+                self.veilid_plane.status_report().state,
+                PlaneBootstrapState::Ready { .. }
+            )
+        {
+            out.push(DisjointNetworkPlane::VerifiableVrfMix);
+        }
+        if self.enabled.bep44
+            && matches!(
+                self.bep44_plane.status_report().state,
+                PlaneBootstrapState::Ready { .. }
+            )
+        {
+            out.push(DisjointNetworkPlane::StegozoaWebRtc);
+        }
+        if self.enabled.nym
+            && matches!(
+                self.nym_plane.status_report().state,
+                PlaneBootstrapState::Ready { .. }
+            )
+        {
+            out.push(DisjointNetworkPlane::OffGridDtnMesh);
+        }
+        out
     }
 
     fn dispatch_immediate(
@@ -560,19 +632,84 @@ impl GlobalZeroServerFabric {
         envelope: WireEnvelope,
         is_real: bool,
     ) -> Result<(), ShadowError> {
-        // When >= 3 planes are genuinely Ready (either in local simulation OR live WAN!),
-        // execute true verifiable (3, 5) AONT+Shamir splitting across all enabled planes!
-        // While secondary staggered planes are still warming up (or in 1-2 plane profiles),
-        // replicate the outer-AEAD sealed 4096 B cell across every enabled plane so zero
-        // messages are ever lost!
-        let use_split = (self.config.local_simulation_only && self.enabled.count() >= 3)
-            || (!self.config.local_simulation_only
-                && self.enabled.count() >= 3
-                && self.ready_live_plane_count() >= 3);
+        // Y9 FIX: When Peer-Assisted `ShadowMixChain` (>= 2 peer relays) is configured, wrap the
+        // envelope inside a constant-size 13,248 B 2-3 hop PQ-Sphinx packet and dispatch it to the
+        // entry peer relay asynchronously over `.onion` / SAMv3 / TCP!
+        let mix_hop_pkt = {
+            let chain_guard = self
+                .peer_mix_chain
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref chain) = *chain_guard
+                && chain.relay_count() >= 2
+            {
+                let hops = chain.relay_count().clamp(2, 3);
+                let final_drop = self
+                    .config
+                    .nostr_dead_drop_relays
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("deaddrop://tor-nostr");
+                chain
+                    .wrap_for_peer_chain(hops, epoch_id, final_drop, &envelope)
+                    .ok()
+            } else {
+                None
+            }
+        };
+        if let Some((first_addr, sphinx_pkt)) = mix_hop_pkt {
+            self.peer_mix_chain_dispatches
+                .fetch_add(1, Ordering::Relaxed);
+            if !self.config.local_simulation_only
+                && let Some(rt) = self
+                    .runtime
+                    .as_ref()
+                    .map(|r| r.handle().clone())
+                    .or_else(|| tokio::runtime::Handle::try_current().ok())
+                && let Ok(raw_pkt) = postcard::to_allocvec(&sphinx_pkt)
+            {
+                let tor = Arc::clone(&self.tor_plane);
+                rt.spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let framed_len = (raw_pkt.len() as u32).to_be_bytes();
+                    if first_addr.contains(".onion") {
+                        #[cfg(feature = "embedded-tor")]
+                        {
+                            let (h, p) = first_addr
+                                .rsplit_once(':')
+                                .and_then(|(h, p)| p.parse::<u16>().ok().map(|pn| (h, pn)))
+                                .unwrap_or((first_addr.as_str(), 443));
+                            if let Ok(mut s) = tor.open_tor_stream(h, p).await {
+                                let _ = s.write_all(&framed_len).await;
+                                let _ = s.write_all(&raw_pkt).await;
+                                let _ = s.flush().await;
+                            }
+                        }
+                        #[cfg(not(feature = "embedded-tor"))]
+                        let _ = (&tor, framed_len, raw_pkt);
+                    } else if let Ok(Ok(mut tcp)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        tokio::net::TcpStream::connect(&first_addr),
+                    )
+                    .await
+                    {
+                        let _ = tcp.write_all(&framed_len).await;
+                        let _ = tcp.write_all(&raw_pkt).await;
+                        let _ = tcp.flush().await;
+                    }
+                });
+            }
+        }
 
-        if use_split {
+        // K1 FIX: Adaptive Verifiable `(k, m)` dispatch strictly over `verified_ready_planes`!
+        // - >= 3 verified-ready planes -> genuine `(3, m)` Shamir+AONT strictly across ready planes!
+        // - 1 or 2 verified-ready planes -> `k=1` full outer-AEAD cell replication (ZERO blackhole!)
+        // - 0 ready planes during initial Tor bootstrap -> enqueue onto enabled Tor/enabled planes so
+        //   Plane 1 buffers cells in `pending_live_publishes` and flushes automatically upon bootstrap!
+        let ready = self.verified_ready_planes();
+        if !ready.is_empty() {
             let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = r.dispatch_split_3_of_5(epoch_id, &envelope)?;
+            let _ = r.dispatch_split_adaptive(epoch_id, &envelope, &ready)?;
         } else {
             let share = NetworkShare {
                 plane_blinded_tag: epoch_id.0,
@@ -582,17 +719,6 @@ impl GlobalZeroServerFabric {
             };
             let mut sent = 0usize;
             if self.enabled.tor && self.tor_plane.send_share(epoch_id, share.clone()).is_ok() {
-                sent += 1;
-            }
-            if self.enabled.i2p && self.i2p_plane.send_share(epoch_id, share.clone()).is_ok() {
-                sent += 1;
-            }
-            if self.enabled.veilid
-                && self
-                    .veilid_plane
-                    .send_share(epoch_id, share.clone())
-                    .is_ok()
-            {
                 sent += 1;
             }
             if self.enabled.bep44 && self.bep44_plane.send_share(epoch_id, share.clone()).is_ok() {
@@ -653,47 +779,16 @@ impl MixnetFabric for GlobalZeroServerFabric {
 
     fn fetch_once(&self, epoch_id: &BlindedEpochId) -> Option<WireEnvelope> {
         let _ = self.drain_delayed_release_now();
-        let use_split = (self.config.local_simulation_only && self.enabled.count() >= 3)
-            || (!self.config.local_simulation_only
-                && self.enabled.count() >= 3
-                && self.ready_live_plane_count() >= 3);
-        if use_split {
-            let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(Some(env)) = r.receive_reconstructed(epoch_id) {
-                return Some(env);
-            }
-        }
-        // Loop bounded to skip multi-plane replicated copies of envelopes already delivered!
+        // K1 FIX: Always try `FivePlaneSplitRouter::receive_reconstructed` first — it seamlessly
+        // reconstructs BOTH adaptive `(3, m)` Shamir+AONT shares AND `k=1` replicated cells!
         for _ in 0..32 {
-            let candidate = if self.enabled.tor
-                && let Ok(Some(sh)) = self.tor_plane.poll_share(epoch_id)
-                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-            {
-                Some(env)
-            } else if self.enabled.i2p
-                && let Ok(Some(sh)) = self.i2p_plane.poll_share(epoch_id)
-                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-            {
-                Some(env)
-            } else if self.enabled.veilid
-                && let Ok(Some(sh)) = self.veilid_plane.poll_share(epoch_id)
-                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-            {
-                Some(env)
-            } else if self.enabled.bep44
-                && let Ok(Some(sh)) = self.bep44_plane.poll_share(epoch_id)
-                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-            {
-                Some(env)
-            } else if self.enabled.nym
-                && let Ok(Some(sh)) = self.nym_plane.poll_share(epoch_id)
-                && let Ok(env) = WireEnvelope::new_checked(sh.y_bytes.clone())
-            {
-                Some(env)
-            } else {
-                None
+            let candidate = {
+                let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+                r.receive_reconstructed(epoch_id).ok().flatten()
             };
-            let env = candidate?;
+            let Some(env) = candidate else {
+                break;
+            };
             if self.record_envelope_if_fresh(epoch_id, &env) {
                 return Some(env);
             }
@@ -767,6 +862,28 @@ impl MixnetFabric for GlobalZeroServerFabric {
 
     fn set_dpi_mode(&self, mode: DpiObfuscationMode) {
         *self.dpi_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    fn notify_roaming_purge(&self) {
+        let _ = self.notify_network_roaming_change();
+    }
+
+    fn prefers_single_stream_voice_bucket(&self) -> bool {
+        !self.config.local_simulation_only
+    }
+
+    fn estimated_rtt_ms(&self) -> u32 {
+        if self.config.local_simulation_only {
+            return 15;
+        }
+        let mut best: Option<u32> = None;
+        for report in self.plane_reports() {
+            if let crate::config::PlaneBootstrapState::Ready { rtt_ms, .. } = report.state {
+                let r = rtt_ms.max(250);
+                best = Some(best.map_or(r, |b| b.min(r)));
+            }
+        }
+        best.unwrap_or(1_850)
     }
 }
 

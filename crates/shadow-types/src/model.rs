@@ -151,6 +151,9 @@ pub struct ContactRecord {
     pub favorite: bool,
     #[serde(default, deserialize_with = "deserialize_string_max::<_, 1024>")]
     pub bio: String,
+    /// True once background NIST Category-5 Classic McEliece 6688128f E2E ratchet upgrade has completed (`D1b`)!
+    #[serde(default)]
+    pub quad_hybrid_mceliece_verified: bool,
 }
 
 /// Kind of local conversation thread.
@@ -980,6 +983,8 @@ pub struct NetworkHudSnapshot {
     pub pir_omr_enabled: bool,
     #[serde(default)]
     pub anonymity_set_estimate: u32,
+    #[serde(default)]
+    pub estimated_rtt_ms: u32,
 }
 
 /// Consumer-facing self profile & appearance preferences persisted inside the encrypted vault.

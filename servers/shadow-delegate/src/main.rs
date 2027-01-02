@@ -193,12 +193,17 @@ async fn main() {
         let mut extra_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         if let Ok(wt_bind) = std::env::var("SHADOW_DELEGATE_TLS_WEBTUNNEL_BIND")
             && !wt_bind.trim().is_empty()
-            && let Ok((srv_tls, _)) =
-                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"http/1.1".to_vec()])
+            && let Ok((srv_tls, sni, from_pem)) = RealTlsWebTunnel::load_or_self_signed_tls13_server(
+                "shadow-delegate",
+                "SHADOW_DELEGATE_TLS_CERT_PATH",
+                "SHADOW_DELEGATE_TLS_KEY_PATH",
+                "SHADOW_DELEGATE_TLS_SNI",
+                vec![b"http/1.1".to_vec()],
+            )
         {
             let secret = SecretBytes::from_array(pub_id.derive_dpi_key("SHADOW-PQ-WT-V1"));
             let wt = Arc::new(RealTlsWebTunnel::new(
-                "localhost".into(),
+                sni.clone(),
                 "/ws/v1/stream".into(),
                 secret,
             ));
@@ -212,7 +217,9 @@ async fn main() {
             .await
             {
                 Ok((wt_addr, wh)) => {
-                    println!("shadow-delegate native TLS 1.3 WebTunnel listening on {wt_addr}");
+                    println!(
+                        "shadow-delegate native TLS 1.3 WebTunnel listening on {wt_addr} (sni={sni}, pem={from_pem})"
+                    );
                     extra_handles.push(wh);
                 }
                 Err(e) => eprintln!("shadow-delegate warn TLS WebTunnel bind failed: {e}"),
@@ -220,8 +227,13 @@ async fn main() {
         }
         if let Ok(q_bind) = std::env::var("SHADOW_DELEGATE_QUIC_MASQUE_BIND")
             && let Ok(q_sock) = q_bind.trim().parse::<std::net::SocketAddr>()
-            && let Ok((srv_tls, _)) =
-                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"h3".to_vec()])
+            && let Ok((srv_tls, sni, from_pem)) = RealTlsWebTunnel::load_or_self_signed_tls13_server(
+                "shadow-delegate",
+                "SHADOW_DELEGATE_TLS_CERT_PATH",
+                "SHADOW_DELEGATE_TLS_KEY_PATH",
+                "SHADOW_DELEGATE_TLS_SNI",
+                vec![b"h3".to_vec()],
+            )
         {
             match spawn_shadow_delegate_quic_masque_listener(
                 q_sock,
@@ -232,7 +244,9 @@ async fn main() {
             .await
             {
                 Ok((q_addr, qh)) => {
-                    println!("shadow-delegate native UDP QUIC/H3 MASQUE listening on {q_addr}");
+                    println!(
+                        "shadow-delegate native UDP QUIC/H3 MASQUE listening on {q_addr} (sni={sni}, pem={from_pem})"
+                    );
                     extra_handles.push(qh);
                 }
                 Err(e) => eprintln!("shadow-delegate warn QUIC MASQUE bind failed: {e}"),

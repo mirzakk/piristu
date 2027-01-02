@@ -2,8 +2,16 @@ package org.shadow.app.ui.vault
 
 import org.shadow.app.ui.trEnNow
 
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.hardware.usb.UsbManager
+import android.os.Build
 import android.util.Base64
+import androidx.core.content.edit
+import javax.crypto.Cipher
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -32,9 +40,16 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -52,8 +67,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,11 +94,20 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.shadow.app.bridge.ShadowCoreBridge
+import org.shadow.app.hardware.Fido2ExchangeOutcome
+import org.shadow.app.hardware.Fido2HardwareTransport
+import org.shadow.app.hardware.StoredFido2Credential
+import org.shadow.app.security.DeviceSecurityShield
 import org.shadow.app.security.DeviceThreatReport
+import org.shadow.app.security.EncryptedShieldPrefs
+import org.shadow.app.security.HardwareKeystore
 import org.shadow.app.security.ShadowDebugTrace
+import org.shadow.app.security.StealthStorageConfig
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.components.AnimatedPinDot
 import org.shadow.app.ui.components.AnimatedSmoothBar
+import org.shadow.app.ui.components.SecureInternalKeyboard
 import org.shadow.app.ui.components.ShadowAvatar
 import org.shadow.app.ui.components.slideScreenTransform
 import org.shadow.app.ui.security.RandomizedSecurePinPad
@@ -97,12 +123,17 @@ data class OnboardingProfileDraft(
     val avatarBytes: ByteArray?,
     val avatarFilename: String?,
     val restoreShdwB64: String? = null,
+    val restoreShdwUri: android.net.Uri? = null,
     val restoreShdwPassphrase: String? = null,
     val restoreRecoveryBundleB64: String? = null,
     val restoreRecoveryShares: List<String> = emptyList(),
+    val slabMib: Long = StealthStorageConfig.defaultSlabMib,
+    val usedPassphraseMode: Boolean = true,
 )
 
-private class ZeroizablePinBuffer(private val capacity: Int = 64) {
+private const val KEY_PREFER_PASSPHRASE_PAD = "prefer_passphrase_pad"
+
+private class ZeroizablePinBuffer(private val capacity: Int = 128) {
     private val buf = CharArray(capacity)
     var length: Int = 0
         private set
@@ -111,6 +142,14 @@ private class ZeroizablePinBuffer(private val capacity: Int = 64) {
         if (length >= capacity) return false
         buf[length++] = ch
         return true
+    }
+
+    fun setFromChars(chars: CharArray) {
+        clear()
+        for (c in chars) {
+            if (length >= capacity) break
+            buf[length++] = c
+        }
     }
 
     fun backspace() {
@@ -183,12 +222,14 @@ private val AvatarSwatchColors = listOf(
 fun OnboardingWizardScreen(
     errorMessage: String?,
     isBusy: Boolean = false,
+    onOpenBlindCourier: (() -> Unit)? = null,
     onSetupComplete: (
         profile: OnboardingProfileDraft,
         realPin: CharArray,
         duressPin: CharArray?,
         hiddenPin: CharArray?,
         panicPin: CharArray?,
+        fido2Secret: ByteArray?,
     ) -> Unit,
 ) {
     val context = LocalContext.current
@@ -203,6 +244,7 @@ fun OnboardingWizardScreen(
     var avatarBytes by remember { mutableStateOf<ByteArray?>(null) }
     var avatarFilename by remember { mutableStateOf<String?>(null) }
     var restoreShdwB64 by remember { mutableStateOf<String?>(null) }
+    var restoreShdwUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var restoreShdwPass by remember { mutableStateOf("") }
     var showRestoreDialog by remember { mutableStateOf(false) }
     var restoreRecoveryBundleB64 by remember { mutableStateOf<String?>(null) }
@@ -248,30 +290,9 @@ fun OnboardingWizardScreen(
     val backupFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         VaultSessionManager.markSystemPickerFinished()
         if (uri != null) {
-            scope.launch {
-                val encoded = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { stream ->
-                            val raw = readBoundedStream(stream, 64 * 1024 * 1024) ?: return@use null
-                            try {
-                                Base64.encodeToString(raw, Base64.NO_WRAP)
-                            } finally {
-                                raw.fill(0)
-                            }
-                        }
-                    }.getOrNull()
-                }
-                if (!encoded.isNullOrBlank()) {
-                    restoreShdwB64 = encoded
-                    showRestoreDialog = true
-                } else {
-                    android.widget.Toast.makeText(
-                        context,
-                        trEnNow("Yedek dosyası okunamadı veya çok büyük (maks. 64 MB)", "Backup file could not be read or exceeds 64 MB"),
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
+            restoreShdwUri = uri
+            restoreShdwB64 = null
+            showRestoreDialog = true
         }
     }
 
@@ -305,19 +326,28 @@ fun OnboardingWizardScreen(
         }
     }
 
-    // Zero-String-Leak mutable CharArray PIN/Passphrase buffers (up to 64 chars — supports BOTH 6-digit PIN & 12+ char passphrase!)
-    val firstPinBuf = remember { ZeroizablePinBuffer(64) }
-    val confirmPinBuf = remember { ZeroizablePinBuffer(64) }
-    val duressPinBuf = remember { ZeroizablePinBuffer(64) }
-    val hiddenPinBuf = remember { ZeroizablePinBuffer(64) }
-    val emergencyPinBuf = remember { ZeroizablePinBuffer(64) }
+    // Zero-String-Leak mutable CharArray PIN/Passphrase buffers (up to 128 chars — supports 6-word EFF Diceware & strong passphrases!)
+    val firstPinBuf = remember { ZeroizablePinBuffer(128) }
+    val confirmPinBuf = remember { ZeroizablePinBuffer(128) }
+    val duressPinBuf = remember { ZeroizablePinBuffer(128) }
+    val hiddenPinBuf = remember { ZeroizablePinBuffer(128) }
+    val emergencyPinBuf = remember { ZeroizablePinBuffer(128) }
     var firstPinLen by remember { mutableIntStateOf(0) }
     var confirmPinLen by remember { mutableIntStateOf(0) }
     var duressPinLen by remember { mutableIntStateOf(0) }
     var hiddenPinLen by remember { mutableIntStateOf(0) }
     var emergencyPinLen by remember { mutableIntStateOf(0) }
-    // User choice #1: BOTH 6+ digit quick numeric PIN AND 12+ char strong alphanumeric passphrase!
-    var useStrongPassphraseMode by remember { mutableStateOf(false) }
+    // Phase 3 Policy: 6-Word EFF Diceware / 16+ char Strong Passphrase is the DEFAULT;
+    // 6-16 Digit Numeric PIN remains selectable behind an explicit red nation-state warning!
+    var useStrongPassphraseMode by remember { mutableStateOf(true) }
+    var generatedDicewarePreview by remember { mutableStateOf<String?>(null) }
+    var revealGeneratedWords by remember { mutableStateOf(true) }
+    var entropyBits by remember { mutableStateOf<Double?>(null) }
+    var entropyRating by remember { mutableStateOf<String?>(null) }
+    var selectedSlabMib by remember { mutableLongStateOf(StealthStorageConfig.defaultSlabMib) }
+    var enrolledFido2Secret by remember { mutableStateOf<ByteArray?>(null) }
+    var enrolledFido2Record by remember { mutableStateOf<StoredFido2Credential?>(null) }
+    var showFido2EnrollDialog by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -326,6 +356,30 @@ fun OnboardingWizardScreen(
             duressPinBuf.clear()
             hiddenPinBuf.clear()
             emergencyPinBuf.clear()
+            enrolledFido2Secret?.fill(0)
+            enrolledFido2Secret = null
+            generatedDicewarePreview = null
+        }
+    }
+
+    fun refreshEntropyEstimate() {
+        if (firstPinBuf.length == 0) {
+            entropyBits = null
+            entropyRating = null
+            return
+        }
+        val copy = firstPinBuf.copyChars()
+        scope.launch {
+            val res = withContext(ShadowDispatchers.CryptoIo) {
+                val s = String(copy)
+                Arrays.fill(copy, '\u0000')
+                ShadowCoreBridge.estimatePassphraseEntropy(s)
+            }
+            val d = res.optJSONObject("data")
+            if (d != null) {
+                entropyBits = d.optDouble("estimated_bits", 0.0)
+                entropyRating = d.optString("tier", "")
+            }
         }
     }
 
@@ -502,7 +556,7 @@ fun OnboardingWizardScreen(
                                 }
                             }
 
-                            if (restoreShdwB64 != null) {
+                            if (restoreShdwUri != null || restoreShdwB64 != null) {
                                 Text(
                                     text = trEn(
                                         "✓ .shdw yedeği seçildi — kurulum tamamlanınca otomatik geri yüklenecek",
@@ -549,12 +603,30 @@ fun OnboardingWizardScreen(
                                 Text(trEn("Shamir (2/3) Paylarla Kurtar", "Recover via Shamir (2/3) Shares"))
                             }
 
+                            if (onOpenBlindCourier != null) {
+                                OutlinedButton(
+                                    onClick = onOpenBlindCourier,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        trEn(
+                                            "Online Kör Kurye Modu (Kasa Yok · Pegasus Koruması)",
+                                            "Online Blind Courier Mode (Zero-Vault · Anti-Pegasus)"
+                                        ),
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
+
                             Button(
                                 onClick = {
                                     pinPadShuffle += 1
                                     step = 2
                                 },
-                                enabled = displayName.trim().length >= 2 || restoreShdwB64 != null ||
+                                enabled = displayName.trim().length >= 2 || restoreShdwUri != null || restoreShdwB64 != null ||
                                     (restoreRecoveryBundleB64 != null && restoreRecoveryShare1.isNotBlank() && restoreRecoveryShare2.isNotBlank()),
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
@@ -573,56 +645,192 @@ fun OnboardingWizardScreen(
                                     if (useStrongPassphraseMode) trEn("Güçlü Parolanızı Doğrulayın", "Confirm Strong Passphrase")
                                     else trEn("PIN Kodunuzu Doğrulayın", "Confirm Your PIN")
                                 } else {
-                                    trEn("Uygulama Kilidi Oluşturun", "Create App Lock")
+                                    trEn("Kasa Kilidi Oluşturun", "Create Vault Lock")
                                 },
                                 style = MaterialTheme.typography.headlineSmall,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
                                 text = if (useStrongPassphraseMode) {
-                                    if (confirmingPin) trEn("Aynı 12+ karakterlik parolayı tekrar girin.", "Re-enter the same 12+ character passphrase.")
-                                    else trEn("En az 12 karakterli harf+rakam+sembol parolası oluşturun (Maksimum KDF direnci).", "Create a 12+ char alphanumeric+symbol passphrase (Maximum KDF entropy).")
+                                    if (confirmingPin) trEn("Aynı Diceware / güçlü parolayı dahili Zero-IME klavye ile doğrulayın.", "Re-enter the same Diceware / strong passphrase using the Zero-IME keyboard.")
+                                    else trEn("Varsayılan: 6 kelimeli CSPRNG EFF Diceware (~77.5 bit) veya 12+ karakterli güçlü parola. Sistem klavyesi (Gboard) asla açılmaz.", "Default: 6-word CSPRNG EFF Diceware (~77.5 bits) or 12+ char passphrase. System IME (Gboard) is never opened.")
                                 } else {
                                     if (confirmingPin) trEn("Aynı 6-16 haneli PIN kodunu tekrar girin.", "Re-enter the same 6–16 digit PIN.")
-                                    else trEn("6-16 haneli sayısal PIN veya 12+ karakterli güçlü parola seçebilirsiniz.", "Choose either a 6–16 digit numeric PIN or a 12+ char strong passphrase.")
+                                    else trEn("6-16 haneli sayısal PIN veya önerilen 6 kelimeli EFF Diceware parolası seçebilirsiniz.", "Choose a 6–16 digit PIN or the recommended 6-word EFF Diceware passphrase.")
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
 
-                            // Lock Mode Switcher: 6-Digit PIN vs 12+ Char Strong Passphrase
+                            // Lock Mode Switcher: Default 6-Word EFF Diceware / Strong Passphrase vs 6-16 Digit PIN
                             if (!confirmingPin) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     FilterChip(
-                                        selected = !useStrongPassphraseMode,
-                                        onClick = {
-                                            useStrongPassphraseMode = false
-                                            firstPinBuf.clear(); firstPinLen = 0
-                                            confirmPinBuf.clear(); confirmPinLen = 0
-                                            localPinError = null
-                                            pinPadShuffle += 1
-                                        },
-                                        label = { Text(trEn("6-16 Haneli PIN", "6–16 Digit PIN"), fontSize = 12.sp) },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    FilterChip(
                                         selected = useStrongPassphraseMode,
                                         onClick = {
                                             useStrongPassphraseMode = true
                                             firstPinBuf.clear(); firstPinLen = 0
                                             confirmPinBuf.clear(); confirmPinLen = 0
+                                            generatedDicewarePreview = null
+                                            entropyBits = null; entropyRating = null
                                             localPinError = null
                                         },
-                                        label = { Text(trEn("12+ Güçlü Parola", "12+ Passphrase"), fontSize = 12.sp) },
-                                        modifier = Modifier.weight(1f),
+                                        label = { Text(trEn("Diceware / Parola (Önerilen)", "Diceware / Passphrase"), fontSize = 11.sp) },
+                                        modifier = Modifier.weight(1.25f),
+                                    )
+                                    FilterChip(
+                                        selected = !useStrongPassphraseMode,
+                                        onClick = {
+                                            useStrongPassphraseMode = false
+                                            firstPinBuf.clear(); firstPinLen = 0
+                                            confirmPinBuf.clear(); confirmPinLen = 0
+                                            generatedDicewarePreview = null
+                                            entropyBits = null; entropyRating = null
+                                            localPinError = null
+                                            pinPadShuffle += 1
+                                        },
+                                        label = { Text(trEn("6-16 Haneli PIN", "6–16 Digit PIN"), fontSize = 11.sp) },
+                                        modifier = Modifier.weight(0.95f),
                                     )
                                 }
                             }
 
+                            // Mandatory Explicit RED Nation-State Warning when user chooses short numeric PIN!
+                            if (!useStrongPassphraseMode) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                                            Text(
+                                                text = trEn(
+                                                    "DEVLET SEVİYESİ ÇEVRİMDIŞI KIRMA UYARISI",
+                                                    "NATION-STATE OFFLINE CRACKING WARNING"
+                                                ),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.error,
+                                            )
+                                        }
+                                        Text(
+                                            text = trEn(
+                                                "6 haneli sayısal PIN (~19.9 bit entropi) cihaz adli olarak ele geçirilirse yüksek hızlı donanımla kırılabilir. En güçlü koruma için 6 kelimeli Diceware (~77.5 bit) kullanın veya 3. adımda harici NFC/USB-C FIDO2 donanım anahtarı eşleştirin!",
+                                                "A 6-digit numeric PIN (~19.9 bits) can be cracked offline if your phone is forensically extracted. Use 6-word EFF Diceware (~77.5 bits) or pair an external NFC/USB-C FIDO2 hardware key in Step 3!"
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 1-Tap 6-Word EFF Diceware CSPRNG Generator (when in Passphrase mode & not yet confirming)
+                            if (useStrongPassphraseMode && !confirmingPin) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                                ShadowCoreBridge.generateDicewarePassphrase(6, "-")
+                                            }
+                                            val phrase = resp.optJSONObject("data")?.optString("passphrase").orEmpty()
+                                            if (phrase.isNotBlank()) {
+                                                val chars = phrase.toCharArray()
+                                                firstPinBuf.setFromChars(chars)
+                                                Arrays.fill(chars, '\u0000')
+                                                firstPinLen = firstPinBuf.length
+                                                generatedDicewarePreview = phrase
+                                                revealGeneratedWords = true
+                                                entropyBits = resp.optJSONObject("data")?.optDouble("estimated_bits", 77.5)
+                                                entropyRating = resp.optJSONObject("data")?.optString("tier", "nation_state_resistant")
+                                                localPinError = null
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(trEn("6 Kelimeli EFF Diceware Üret (~77.5 bit)", "Generate 6-Word EFF Diceware (~77.5 bits)"), fontSize = 12.sp)
+                                }
+
+                                generatedDicewarePreview?.let { words ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = trEn("Kağıda Yazın (Bir sonraki adımda silinir):", "Write Down (Cleared on next step):"),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                                IconButton(
+                                                    onClick = { revealGeneratedWords = !revealGeneratedWords },
+                                                    modifier = Modifier.size(28.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (revealGeneratedWords) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = if (revealGeneratedWords) words else "•".repeat(words.length.coerceAtMost(36)),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             PinDotsRow(length = activeLen, targetLength = minTarget)
+
+                            // Live Offline Entropy Telemetry Badge
+                            if (!confirmingPin && entropyBits != null && firstPinLen > 0) {
+                                val bits = entropyBits ?: 0.0
+                                val strong = bits >= 70.0
+                                val moderate = bits >= 45.0
+                                Text(
+                                    text = trEn(
+                                        "Tahmini Entropi: ~${String.format(java.util.Locale.US, "%.1f", bits)} bit · ${when { strong -> "Devlet Seviyesi Dirençli ✓"; moderate -> "Orta (Daha uzun parola önerilir)"; else -> "Zayıf — Çevrimdışı Kırma Riski!" }}",
+                                        "Estimated Entropy: ~${String.format(java.util.Locale.US, "%.1f", bits)} bits · ${when { strong -> "Nation-State Resistant ✓"; moderate -> "Moderate (Longer recommended)"; else -> "Weak — Offline Cracking Risk!" }}"
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = when {
+                                        strong -> MaterialTheme.colorScheme.primary
+                                        moderate -> Color(0xFFF59E0B)
+                                        else -> MaterialTheme.colorScheme.error
+                                    },
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
 
                             if (localPinError != null) {
                                 Text(
@@ -642,27 +850,52 @@ fun OnboardingWizardScreen(
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                org.shadow.app.ui.security.SecureInAppQwertyKeyboard(
-                                    actionLabel = if (confirmingPin) trEn("Onayla", "Verify") else trEn("İleri", "Next"),
-                                    onChar = { ch ->
+                                SecureInternalKeyboard(
+                                    submitLabel = if (confirmingPin) trEn("Onayla", "Verify") else trEn("İleri", "Next"),
+                                    onCharPressed = { ch ->
                                         localPinError = null
                                         if (!confirmingPin) {
-                                            if (firstPinBuf.append(ch)) firstPinLen = firstPinBuf.length
+                                            generatedDicewarePreview = null
+                                            if (firstPinBuf.append(ch)) {
+                                                firstPinLen = firstPinBuf.length
+                                                refreshEntropyEstimate()
+                                            }
                                         } else {
                                             if (confirmPinBuf.append(ch)) confirmPinLen = confirmPinBuf.length
                                         }
                                     },
                                     onBackspace = {
                                         if (!confirmingPin) {
-                                            firstPinBuf.backspace(); firstPinLen = firstPinBuf.length
+                                            generatedDicewarePreview = null
+                                            firstPinBuf.backspace()
+                                            firstPinLen = firstPinBuf.length
+                                            refreshEntropyEstimate()
                                         } else {
-                                            confirmPinBuf.backspace(); confirmPinLen = confirmPinBuf.length
+                                            confirmPinBuf.backspace()
+                                            confirmPinLen = confirmPinBuf.length
                                         }
                                     },
-                                    onSend = {
+                                    onClearAll = {
+                                        if (!confirmingPin) {
+                                            generatedDicewarePreview = null
+                                            firstPinBuf.clear()
+                                            firstPinLen = 0
+                                            entropyBits = null
+                                            entropyRating = null
+                                        } else {
+                                            confirmPinBuf.clear()
+                                            confirmPinLen = 0
+                                        }
+                                    },
+                                    onSubmit = {
                                         if (!confirmingPin) {
                                             if (firstPinBuf.length < 12) {
                                                 localPinError = trEnLang(lang, "Güçlü parola en az 12 karakter olmalıdır.", "Strong passphrase must be at least 12 characters.")
+                                            } else if (generatedDicewarePreview != null) {
+                                                generatedDicewarePreview = null
+                                                confirmPinBuf.clear()
+                                                confirmPinLen = 0
+                                                step = 3
                                             } else {
                                                 confirmingPin = true
                                                 confirmPinBuf.clear()
@@ -689,6 +922,7 @@ fun OnboardingWizardScreen(
                                         if (!confirmingPin) {
                                             if (firstPinBuf.length < 16 && firstPinBuf.append(ch)) {
                                                 firstPinLen = firstPinBuf.length
+                                                refreshEntropyEstimate()
                                             }
                                         } else {
                                             if (confirmPinBuf.length < 16 && confirmPinBuf.append(ch)) {
@@ -700,6 +934,7 @@ fun OnboardingWizardScreen(
                                         if (!confirmingPin) {
                                             firstPinBuf.backspace()
                                             firstPinLen = firstPinBuf.length
+                                            refreshEntropyEstimate()
                                         } else {
                                             confirmPinBuf.backspace()
                                             confirmPinLen = confirmPinBuf.length
@@ -709,6 +944,8 @@ fun OnboardingWizardScreen(
                                         if (!confirmingPin) {
                                             firstPinBuf.clear()
                                             firstPinLen = 0
+                                            entropyBits = null
+                                            entropyRating = null
                                         } else {
                                             confirmPinBuf.clear()
                                             confirmPinLen = 0
@@ -887,6 +1124,77 @@ fun OnboardingWizardScreen(
                                 }
                             }
 
+                            // Phase 2: Optional FIDO2 NFC / USB-C Hardware Security Key + Stealth Vault Slab Size
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                trEn("FIDO2 Donanım Anahtarı (NFC / USB-C OTG)", "FIDO2 Hardware Security Key (NFC / USB-C)"),
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                if (enrolledFido2Record != null) {
+                                                    trEn("✓ YubiKey/Nitrokey hmac-secret donanım faktörü bağlandı!", "✓ Hardware hmac-secret factor paired!")
+                                                } else {
+                                                    trEn("İsteğe bağlı: YubiKey / Nitrokey / SoloKey ile 256-bit donanım kilidi ekleyin.", "Optional: Bind a physical YubiKey / Nitrokey / SoloKey 256-bit hmac-secret.")
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (enrolledFido2Record != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = { showFido2EnrollDialog = true },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(
+                                                if (enrolledFido2Record != null) trEn("Anahtarı Değiştir", "Re-Pair Key")
+                                                else trEn("FIDO2 Anahtar Eşleştir", "Pair FIDO2 Key"),
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                        if (enrolledFido2Record != null) {
+                                            TextButton(
+                                                onClick = {
+                                                    enrolledFido2Secret?.fill(0)
+                                                    enrolledFido2Secret = null
+                                                    enrolledFido2Record = null
+                                                    Fido2HardwareTransport.clearStoredCredential(context)
+                                                },
+                                            ) { Text(trEn("Kaldır", "Remove"), fontSize = 12.sp) }
+                                        }
+                                    }
+
+                                    Text(
+                                        trEn("Şifreli Kasa Boyutu (Adli Gizlilik Profili)", "Encrypted Vault Container Size"),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        listOf(16L to "16 MiB", 64L to "64 MiB", 256L to "256 MiB").forEach { (mib, label) ->
+                                            FilterChip(
+                                                selected = selectedSlabMib == mib,
+                                                onClick = { selectedSlabMib = mib },
+                                                label = { Text(label, fontSize = 11.sp) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             if (localPinError != null) {
                                 Text(
                                     text = localPinError!!,
@@ -955,11 +1263,22 @@ fun OnboardingWizardScreen(
                                         avatarBytes = avatarBytes,
                                         avatarFilename = avatarFilename,
                                         restoreShdwB64 = restoreShdwB64,
+                                        restoreShdwUri = restoreShdwUri,
                                         restoreShdwPassphrase = restoreShdwPass.takeIf { it.length >= 6 },
                                         restoreRecoveryBundleB64 = restoreRecoveryBundleB64,
                                         restoreRecoveryShares = listOf(restoreRecoveryShare1.trim(), restoreRecoveryShare2.trim()).filter { it.length >= 16 },
+                                        slabMib = selectedSlabMib,
+                                        usedPassphraseMode = useStrongPassphraseMode,
                                     )
-                                    onSetupComplete(draft, rChars, dChars, hChars, pChars)
+                                    org.shadow.app.security.EncryptedShieldPrefs.putBoolean(
+                                        context,
+                                        KEY_PREFER_PASSPHRASE_PAD,
+                                        useStrongPassphraseMode,
+                                    )
+                                    val f2Copy = enrolledFido2Secret?.copyOf()
+                                    enrolledFido2Secret?.fill(0)
+                                    enrolledFido2Secret = null
+                                    onSetupComplete(draft, rChars, dChars, hChars, pChars, f2Copy)
                                 },
                                 enabled = !isBusy && firstPinLen >= 4,
                                 shape = RoundedCornerShape(14.dp),
@@ -1009,6 +1328,7 @@ fun OnboardingWizardScreen(
             dismissButton = {
                 TextButton(onClick = {
                     restoreShdwB64 = null
+                    restoreShdwUri = null
                     restoreShdwPass = ""
                     showRestoreDialog = false
                 }) { Text(trEn("İptal", "Cancel")) }
@@ -1054,6 +1374,21 @@ fun OnboardingWizardScreen(
             },
         )
     }
+    if (showFido2EnrollDialog) {
+        Fido2HardwareKeyDialog(
+            enrollMode = true,
+            storedRecord = null,
+            onEnrolled = { record, secret32 ->
+                Fido2HardwareTransport.saveStoredCredential(context, record)
+                enrolledFido2Secret?.fill(0)
+                enrolledFido2Secret = secret32
+                enrolledFido2Record = record
+                showFido2EnrollDialog = false
+            },
+            onUnlocked = { secret -> secret.fill(0) },
+            onDismiss = { showFido2EnrollDialog = false },
+        )
+    }
 }
 
 @Composable
@@ -1061,18 +1396,110 @@ fun VaultLockScreen(
     errorMessage: String?,
     isBusy: Boolean = false,
     threatReport: DeviceThreatReport? = null,
+    onOpenBlindCourier: (() -> Unit)? = null,
     onUnlockAttempt: (pin: CharArray) -> Unit,
     onUnlockWithFido2Attempt: ((pin: CharArray, fido2Secret: ByteArray) -> Unit)? = null,
+    onUnlockWithAuthCipherAttempt: ((pin: CharArray, authCipher: Cipher, fido2Secret: ByteArray?) -> Unit)? = null,
+    onUnlockWithRecoveredPepperAttempt: ((pin: CharArray, recoveredPepper: ByteArray, fido2Secret: ByteArray?) -> Unit)? = null,
 ) {
-    val pinBuf = remember { ZeroizablePinBuffer(64) }
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val pinBuf = remember { ZeroizablePinBuffer(128) }
     var pinLen by remember { mutableIntStateOf(0) }
     var reshuffleCounter by remember { mutableIntStateOf(0) }
-    var passphraseUnlockMode by remember { mutableStateOf(false) }
-    var showFido2Factor by remember { mutableStateOf(false) }
+    var passphraseUnlockMode by remember {
+        mutableStateOf(
+            org.shadow.app.security.EncryptedShieldPrefs.getBoolean(context, KEY_PREFER_PASSPHRASE_PAD, true)
+        )
+    }
+    val storedFido2 = remember { Fido2HardwareTransport.loadStoredCredential(context) }
+    var showFido2Factor by remember { mutableStateOf(storedFido2 != null) }
+    var showFido2TapDialog by remember { mutableStateOf(false) }
+    var scannedFido2Secret by remember { mutableStateOf<ByteArray?>(null) }
     var fido2SecretB64 by remember { mutableStateOf("") }
+    var localBioError by remember { mutableStateOf<String?>(null) }
+    var showBioRecoveryDialog by remember { mutableStateOf(false) }
+    var pendingRecoveryPin by remember { mutableStateOf<CharArray?>(null) }
+    var pendingRecoveryFido2 by remember { mutableStateOf<ByteArray?>(null) }
+    var recoveryCodeInput by remember { mutableStateOf("") }
+    var recoveryError by remember { mutableStateOf<String?>(null) }
+    val usbGraceSecs by DeviceSecurityShield.usbGraceCountdownSecs.collectAsState()
+    val authBoundPepperActive = remember { HardwareKeystore.isAuthBoundPepperEnabled(context) }
 
     DisposableEffect(Unit) {
-        onDispose { pinBuf.clear() }
+        onDispose {
+            pinBuf.clear()
+            scannedFido2Secret?.fill(0)
+            scannedFido2Secret = null
+            pendingRecoveryPin?.fill('\u0000')
+            pendingRecoveryPin = null
+            pendingRecoveryFido2?.fill(0)
+            pendingRecoveryFido2 = null
+        }
+    }
+
+    fun submitUnlock() {
+        if (isBusy || pinLen < 4) return
+        val chars = pinBuf.exportAndZeroize()
+        pinLen = 0
+        reshuffleCounter += 1
+        localBioError = null
+        val hwFido = scannedFido2Secret?.copyOf()
+        scannedFido2Secret?.fill(0)
+        scannedFido2Secret = null
+        val f2Raw = hwFido ?: if (showFido2Factor && fido2SecretB64.isNotBlank()) {
+            runCatching { Base64.decode(fido2SecretB64.trim(), Base64.DEFAULT) }.getOrNull()
+        } else null
+        fido2SecretB64 = ""
+
+        if (authBoundPepperActive && activity != null && onUnlockWithAuthCipherAttempt != null) {
+            when (val outcome = HardwareKeystore.prepareAuthBoundDecryptOutcome(context)) {
+                is org.shadow.app.security.AuthBoundCipherOutcome.Ready -> {
+                    HardwareKeystore.authenticateWithStrongBoxBiometric(
+                        activity = activity,
+                        title = trEnNow("StrongBox Donanım Onayı", "StrongBox Hardware Verification"),
+                        subtitle = trEnNow("Kasa donanım anahtarını çözmek için doğrulayın", "Authenticate to unwrap hardware vault pepper"),
+                        cancelLabel = trEnNow("İptal", "Cancel"),
+                        cipher = outcome.cipher,
+                        onAuthenticated = { authedCipher ->
+                            onUnlockWithAuthCipherAttempt(chars, authedCipher, f2Raw)
+                        },
+                        onError = { err ->
+                            chars.fill('\u0000')
+                            f2Raw?.fill(0)
+                            localBioError = err
+                        },
+                    )
+                }
+                org.shadow.app.security.AuthBoundCipherOutcome.KeyInvalidatedNeedsRecovery -> {
+                    // K3 FIX: Biometric key was invalidated (new fingerprint added) -> open Recovery Code dialog!
+                    pendingRecoveryPin?.fill('\u0000')
+                    pendingRecoveryFido2?.fill(0)
+                    pendingRecoveryPin = chars
+                    pendingRecoveryFido2 = f2Raw
+                    recoveryCodeInput = ""
+                    recoveryError = null
+                    showBioRecoveryDialog = true
+                }
+                org.shadow.app.security.AuthBoundCipherOutcome.Unavailable -> {
+                    chars.fill('\u0000')
+                    f2Raw?.fill(0)
+                    localBioError = trEnNow(
+                        "StrongBox biyometrik anahtarına erişilemiyor.",
+                        "StrongBox biometric key unavailable."
+                    )
+                }
+            }
+            return
+        }
+
+        if (f2Raw != null && f2Raw.isNotEmpty() && onUnlockWithFido2Attempt != null) {
+            ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit_fido2")
+            onUnlockWithFido2Attempt(chars, f2Raw)
+        } else {
+            ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit")
+            onUnlockAttempt(chars)
+        }
     }
 
     Surface(
@@ -1091,6 +1518,30 @@ fun VaultLockScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // K4 FIX: Live USB data-host / FIDO2 10-second verification countdown banner
+                usbGraceSecs?.let { secs ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                            Text(
+                                text = trEnNow(
+                                    "USB veri bağlantısı tespit edildi — $secs sn içinde kasa açılmazsa veya kablo çıkarılmazsa güvenlik imhası tetiklenir.",
+                                    "USB data connection detected — security wipe in ${secs}s unless unlocked or unplugged."
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
                 // VLN-72 FIX: Display active DeviceSecurityShield threat warnings right on Lock Screen!
                 threatReport?.takeIf { it.hasActiveThreat }?.let { rep ->
                     Surface(
@@ -1111,6 +1562,7 @@ fun VaultLockScreen(
                                     if (rep.selinuxPermissive) append(trEn("SELinux permissive/devre dışı. ", "SELinux permissive/disabled. "))
                                     if (rep.debuggerOrFridaDetected) append(trEn("Debugger/Frida aktif. ", "Debugger/Frida active. "))
                                     if (rep.tracerPidAttached) append(trEn("Süreç izleyici (TracerPid) bağlı. ", "Process tracer attached. "))
+                                    if (rep.elfTextTampered) append(trEn("Native kod bütünlüğü bozuldu! ", "Native ELF integrity mismatch! "))
                                     if (rep.cellularDowngradeSuspected) append(trEn("2G/GSM düşürme şüphesi. ", "2G/GSM downgrade suspected. "))
                                     if (rep.externalOrVirtualDisplaysActive) append(trEn("Ekran yansıtma aktif. ", "Screen capture active. "))
                                     if (rep.suspiciousAccessibilityServices.isNotEmpty()) append("A11y: ${rep.suspiciousAccessibilityServices.joinToString()}")
@@ -1122,27 +1574,42 @@ fun VaultLockScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = Color(0xFF090D14),
                     shadowElevation = 6.dp,
-                    modifier = Modifier.size(84.dp),
+                    modifier = Modifier.size(76.dp),
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_piristu_mark),
-                        contentDescription = "Piristu",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    if (StealthStorageConfig.isChameleonBuild) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(36.dp),
+                            )
+                        }
+                    } else {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_brand_badge),
+                            contentDescription = StealthStorageConfig.brandName(),
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
                 Text(
-                    text = "Piristu",
+                    text = StealthStorageConfig.brandName(),
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = trEn("Sohbetlerinize erişmek için PIN kodunuzu girin", "Enter your PIN to unlock your chats"),
+                    text = if (authBoundPepperActive) {
+                        trEn("Parolanızı girin + StrongBox biyometrik onay verin", "Enter passphrase + verify StrongBox biometric")
+                    } else {
+                        trEn("Kasayı açmak için parolanızı veya PIN kodunuzu girin", "Enter your passphrase or PIN to unlock")
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -1153,6 +1620,16 @@ fun VaultLockScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FilterChip(
+                        selected = passphraseUnlockMode,
+                        onClick = {
+                            passphraseUnlockMode = true
+                            pinBuf.clear(); pinLen = 0
+                            ShadowDebugTrace.ui("VaultLockScreen", "mode_passphrase")
+                        },
+                        label = { Text(trEn("Parola (Zero-IME)", "Passphrase"), fontSize = 11.sp) },
+                        modifier = Modifier.weight(1.1f),
+                    )
+                    FilterChip(
                         selected = !passphraseUnlockMode,
                         onClick = {
                             passphraseUnlockMode = false
@@ -1160,16 +1637,6 @@ fun VaultLockScreen(
                             ShadowDebugTrace.ui("VaultLockScreen", "mode_pin")
                         },
                         label = { Text(trEn("6+ Sayısal PIN", "6+ Numeric PIN"), fontSize = 11.sp) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilterChip(
-                        selected = passphraseUnlockMode,
-                        onClick = {
-                            passphraseUnlockMode = true
-                            pinBuf.clear(); pinLen = 0
-                            ShadowDebugTrace.ui("VaultLockScreen", "mode_passphrase")
-                        },
-                        label = { Text(trEn("12+ Parola", "12+ Passphrase"), fontSize = 11.sp) },
                         modifier = Modifier.weight(1f),
                     )
                     if (onUnlockWithFido2Attempt != null) {
@@ -1184,20 +1651,44 @@ fun VaultLockScreen(
                     }
                 }
                 if (showFido2Factor && onUnlockWithFido2Attempt != null) {
-                    OutlinedTextField(
-                        value = fido2SecretB64,
-                        onValueChange = { fido2SecretB64 = it },
-                        label = { Text(trEn("FIDO2 NFC HMAC-Secret (Base64)", "FIDO2 NFC HMAC-Secret (Base64)")) },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = { showFido2TapDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (scannedFido2Secret != null) {
+                                    trEn("✓ FIDO2 Donanım Faktörü Okundu (Hazır)", "✓ FIDO2 Hardware Factor Ready")
+                                } else {
+                                    trEn("NFC / USB-C FIDO2 Anahtar Okut", "Tap NFC / Plug USB-C FIDO2 Key")
+                                },
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                    if (scannedFido2Secret == null) {
+                        OutlinedTextField(
+                            value = fido2SecretB64,
+                            onValueChange = { fido2SecretB64 = it },
+                            label = { Text(trEn("veya Manuel FIDO2 HMAC-Secret (Base64)", "or Manual FIDO2 HMAC-Secret (Base64)")) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
                 PinDotsRow(length = pinLen, targetLength = if (passphraseUnlockMode) 12 else 6)
 
-                if (!errorMessage.isNullOrBlank()) {
+                val displayError = localBioError ?: errorMessage
+                if (!displayError.isNullOrBlank()) {
                     Text(
-                        text = errorMessage,
+                        text = displayError,
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                         textAlign = TextAlign.Center,
@@ -1205,11 +1696,11 @@ fun VaultLockScreen(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (passphraseUnlockMode) {
-                    org.shadow.app.ui.security.SecureInAppQwertyKeyboard(
-                        actionLabel = trEn("Aç", "Unlock"),
-                        onChar = { ch ->
+                    SecureInternalKeyboard(
+                        submitLabel = trEn("Aç", "Unlock"),
+                        onCharPressed = { ch ->
                             if (!isBusy && pinBuf.append(ch)) pinLen = pinBuf.length
                         },
                         onBackspace = {
@@ -1217,23 +1708,12 @@ fun VaultLockScreen(
                                 pinBuf.backspace(); pinLen = pinBuf.length
                             }
                         },
-                        onSend = {
-                            if (!isBusy && pinLen >= 4) {
-                                val chars = pinBuf.exportAndZeroize()
-                                pinLen = 0
-                                val f2Raw = if (showFido2Factor && fido2SecretB64.isNotBlank()) {
-                                    runCatching { Base64.decode(fido2SecretB64.trim(), Base64.DEFAULT) }.getOrNull()
-                                } else null
-                                fido2SecretB64 = ""
-                                if (f2Raw != null && f2Raw.isNotEmpty() && onUnlockWithFido2Attempt != null) {
-                                    ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit_fido2")
-                                    onUnlockWithFido2Attempt(chars, f2Raw)
-                                } else {
-                                    ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit")
-                                    onUnlockAttempt(chars)
-                                }
+                        onClearAll = {
+                            if (!isBusy) {
+                                pinBuf.clear(); pinLen = 0
                             }
                         },
+                        onSubmit = { submitUnlock() },
                     )
                 } else {
                     RandomizedSecurePinPad(
@@ -1262,42 +1742,12 @@ fun VaultLockScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (passphraseUnlockMode && pinLen > 0 && !isBusy) {
-                        OutlinedButton(
-                            onClick = {
-                                pinBuf.clear()
-                                pinLen = 0
-                                reshuffleCounter += 1
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp),
-                        ) {
-                            Text(trEn("Temizle", "Clear"))
-                        }
-                    }
                     Button(
-                        onClick = {
-                            val chars = pinBuf.exportAndZeroize()
-                            pinLen = 0
-                            reshuffleCounter += 1
-                            val f2Raw = if (showFido2Factor && fido2SecretB64.isNotBlank()) {
-                                runCatching { Base64.decode(fido2SecretB64.trim(), Base64.DEFAULT) }.getOrNull()
-                            } else null
-                            fido2SecretB64 = ""
-                            if (f2Raw != null && f2Raw.isNotEmpty() && onUnlockWithFido2Attempt != null) {
-                                ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit_fido2")
-                                onUnlockWithFido2Attempt(chars, f2Raw)
-                            } else {
-                                ShadowDebugTrace.ui("VaultLockScreen", "unlock_submit")
-                                onUnlockAttempt(chars)
-                            }
-                        },
+                        onClick = { submitUnlock() },
                         enabled = !isBusy && pinLen >= 4,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
-                            .weight(2f)
+                            .fillMaxWidth()
                             .height(50.dp),
                     ) {
                         if (isBusy) {
@@ -1309,24 +1759,294 @@ fun VaultLockScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(trEn("Açılıyor...", "Unlocking..."), fontWeight = FontWeight.SemiBold)
                         } else {
+                            if (authBoundPepperActive) {
+                                Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
                             Text(trEn("Kilidi Aç", "Unlock"), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         }
+                    }
+                }
+                if (onOpenBlindCourier != null) {
+                    TextButton(
+                        onClick = onOpenBlindCourier,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(trEn("Online Kör Kurye (Kasa Açmadan)", "Online Blind Courier (Vaultless)"), fontSize = 12.sp)
                     }
                 }
             }
         }
     }
+
+    // K3 FIX: Biometric Key Invalidation Recovery Dialog (zero data loss after fingerprint re-enrollment!)
+    if (showBioRecoveryDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showBioRecoveryDialog = false
+                pendingRecoveryPin?.fill('\u0000')
+                pendingRecoveryPin = null
+                pendingRecoveryFido2?.fill(0)
+                pendingRecoveryFido2 = null
+            },
+            title = { Text(trEnNow("Biyometrik Anahtar Değişti", "Biometric Key Invalidated"), fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        trEnNow(
+                            "Cihazdaki biyometrik kayıt değiştiği için StrongBox anahtarı geçersizleşti. Kasanızı sıfır veri kaybıyla açmak ve yeni biyometriye bağlamak için 130-bit Donanım Kurtarma Kodunuzu girin:",
+                            "Biometric enrollment changed and invalidated the StrongBox key. Enter your 130-bit Hardware Recovery Code to re-bind and unlock with zero data loss:"
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = recoveryCodeInput,
+                        onValueChange = { recoveryCodeInput = it.uppercase() },
+                        label = { Text(trEnNow("Donanım Kurtarma Kodu (XXXX-XXXX-...)", "Hardware Recovery Code (XXXX-XXXX-...)")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    recoveryError?.let { err ->
+                        Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val codeChars = recoveryCodeInput.trim().toCharArray()
+                        recoveryError = null
+                        val act = activity
+                        val newEncCipher = HardwareKeystore.prepareAuthBoundEncryptCipher()
+                        if (act != null && newEncCipher != null) {
+                            HardwareKeystore.authenticateWithStrongBoxBiometric(
+                                activity = act,
+                                title = trEnNow("Yeni Biyometriye Bağla", "Re-bind New Biometric Key"),
+                                subtitle = trEnNow("Kurtarılan donanım anahtarını yeni biyometrinize mühürleyin", "Seal recovered pepper under new biometric key"),
+                                cancelLabel = trEnNow("İptal", "Cancel"),
+                                cipher = newEncCipher,
+                                onAuthenticated = { authedEnc ->
+                                    val recovered = HardwareKeystore.recoverAndRebindAuthPepper(context, codeChars, authedEnc)
+                                    codeChars.fill('\u0000')
+                                    if (recovered != null && onUnlockWithRecoveredPepperAttempt != null && pendingRecoveryPin != null) {
+                                        val pinCopy = pendingRecoveryPin!!
+                                        val f2Copy = pendingRecoveryFido2
+                                        pendingRecoveryPin = null
+                                        pendingRecoveryFido2 = null
+                                        showBioRecoveryDialog = false
+                                        onUnlockWithRecoveredPepperAttempt(pinCopy, recovered, f2Copy)
+                                    } else {
+                                        recovered?.fill(0)
+                                        recoveryError = trEnNow("Kurtarma kodu geçersiz!", "Invalid Hardware Recovery Code!")
+                                    }
+                                },
+                                onError = { err ->
+                                    codeChars.fill('\u0000')
+                                    recoveryError = err
+                                },
+                            )
+                        } else {
+                            val recovered = HardwareKeystore.recoverAndRebindAuthPepper(context, codeChars, null)
+                            codeChars.fill('\u0000')
+                            if (recovered != null && onUnlockWithRecoveredPepperAttempt != null && pendingRecoveryPin != null) {
+                                val pinCopy = pendingRecoveryPin!!
+                                val f2Copy = pendingRecoveryFido2
+                                pendingRecoveryPin = null
+                                pendingRecoveryFido2 = null
+                                showBioRecoveryDialog = false
+                                onUnlockWithRecoveredPepperAttempt(pinCopy, recovered, f2Copy)
+                            } else {
+                                recovered?.fill(0)
+                                recoveryError = trEnNow("Kurtarma kodu geçersiz!", "Invalid Hardware Recovery Code!")
+                            }
+                        }
+                    },
+                    enabled = recoveryCodeInput.replace("-", "").trim().length >= 16,
+                ) {
+                    Text(trEnNow("Kurtar ve Kilidi Aç", "Recover & Unlock"))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showBioRecoveryDialog = false
+                        pendingRecoveryPin?.fill('\u0000')
+                        pendingRecoveryPin = null
+                        pendingRecoveryFido2?.fill(0)
+                        pendingRecoveryFido2 = null
+                    }
+                ) {
+                    Text(trEnNow("İptal", "Cancel"))
+                }
+            },
+        )
+    }
+
+    if (showFido2TapDialog) {
+        Fido2HardwareKeyDialog(
+            enrollMode = false,
+            storedRecord = storedFido2,
+            onEnrolled = { _, sec -> sec.fill(0) },
+            onUnlocked = { secret32 ->
+                scannedFido2Secret?.fill(0)
+                scannedFido2Secret = secret32
+                showFido2TapDialog = false
+            },
+            onDismiss = { showFido2TapDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun Fido2HardwareKeyDialog(
+    enrollMode: Boolean,
+    storedRecord: StoredFido2Credential?,
+    onEnrolled: (StoredFido2Credential, ByteArray) -> Unit,
+    onUnlocked: (ByteArray) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var fidoPin by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var statusText by remember {
+        mutableStateOf(
+            trEnNow(
+                "YubiKey / Nitrokey / SoloKey anahtarınızı telefonun arkasına (NFC) yaklaştırın veya USB-C ile takın.",
+                "Hold your YubiKey / Nitrokey / SoloKey to the back of the phone (NFC) or plug it into USB-C."
+            )
+        )
+    }
+
+    DisposableEffect(enrollMode, storedRecord) {
+        Fido2HardwareTransport.activeNfcTagCallback = { tag ->
+            if (!busy) {
+                busy = true
+                statusText = trEnNow("NFC FIDO2 CTAP2 hmac-secret okunuyor...", "Exchanging NFC FIDO2 CTAP2 hmac-secret...")
+                scope.launch {
+                    val outcome = withContext(ShadowDispatchers.CryptoIo) {
+                        Fido2HardwareTransport.exchangeOverNfcTag(
+                            tag = tag,
+                            enrollMode = enrollMode,
+                            storedRecord = storedRecord,
+                            fidoPin = fidoPin.takeIf { it.isNotEmpty() },
+                        )
+                    }
+                    busy = false
+                    when (outcome) {
+                        is Fido2ExchangeOutcome.Enrolled -> onEnrolled(outcome.record, outcome.secret32)
+                        is Fido2ExchangeOutcome.Unlocked -> onUnlocked(outcome.secret32)
+                        is Fido2ExchangeOutcome.Failure -> statusText = outcome.message
+                    }
+                }
+            }
+        }
+        onDispose {
+            Fido2HardwareTransport.activeNfcTagCallback = null
+            ShadowCoreBridge.ctap2Abort()
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = {
+            Text(
+                text = if (enrollMode) trEn("FIDO2 Donanım Anahtarı Eşleştir", "Pair FIDO2 Hardware Key")
+                else trEn("FIDO2 Donanım Anahtarı Doğrula", "Verify FIDO2 Hardware Key"),
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(statusText, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    value = fidoPin,
+                    onValueChange = { fidoPin = it },
+                    label = { Text(trEn("Anahtar CTAP2 PIN (varsa)", "Security Key CTAP2 PIN (if set)")) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        val usbDev = Fido2HardwareTransport.findConnectedUsbFidoDevice(context)
+                        if (usbDev == null) {
+                            statusText = trEnNow("USB-C FIDO2 anahtarı bulunamadı. Anahtarı takıp tekrar deneyin veya NFC kullanın.", "No USB-C FIDO2 key detected. Plug in your key or tap NFC.")
+                            return@OutlinedButton
+                        }
+                        val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+                        if (mgr != null && !mgr.hasPermission(usbDev)) {
+                            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                PendingIntent.FLAG_IMMUTABLE
+                            } else 0
+                            val pi = PendingIntent.getBroadcast(context, 0, Intent("${context.packageName}.USB_FIDO2_PERM"), flags)
+                            mgr.requestPermission(usbDev, pi)
+                            statusText = trEnNow("USB izni istendi — onayladıktan sonra tekrar dokunun.", "USB permission requested — tap again after approving.")
+                            return@OutlinedButton
+                        }
+                        busy = true
+                        statusText = trEnNow("USB-C CTAPHID okunuyor (anahtar düğmesine dokunun)...", "Running USB-C CTAPHID (touch your security key)...")
+                        scope.launch {
+                            val outcome = withContext(ShadowDispatchers.CryptoIo) {
+                                Fido2HardwareTransport.exchangeOverUsbDevice(
+                                    context = context,
+                                    device = usbDev,
+                                    enrollMode = enrollMode,
+                                    storedRecord = storedRecord,
+                                    fidoPin = fidoPin.takeIf { it.isNotEmpty() },
+                                )
+                            }
+                            busy = false
+                            when (outcome) {
+                                is Fido2ExchangeOutcome.Enrolled -> {
+                                    // K4: Persist enrolled USB FIDO2 (VID, PID, serial) encrypted in k0 for strict 10s CTAP2 grace!
+                                    val ser = runCatching { usbDev.serialNumber }.getOrNull().orEmpty()
+                                    if (ser.isNotBlank()) {
+                                        DeviceSecurityShield.enrollTrustedFido2UsbKey(
+                                            context,
+                                            usbDev.vendorId,
+                                            usbDev.productId,
+                                            ser,
+                                        )
+                                    }
+                                    onEnrolled(outcome.record, outcome.secret32)
+                                }
+                                is Fido2ExchangeOutcome.Unlocked -> onUnlocked(outcome.secret32)
+                                is Fido2ExchangeOutcome.Failure -> statusText = outcome.message
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(trEn("USB-C OTG Anahtarını Oku", "Read USB-C OTG Key"), fontSize = 12.sp)
+                }
+                if (busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) { Text(trEn("Kapat", "Close")) }
+        },
+    )
 }
 
 @Composable
 private fun PinDotsRow(length: Int, targetLength: Int) {
-    val visibleCap = 16
+    // Fixed-height single-line dot row (max 12 dots + non-wrapping "+N" badge) so typing a long
+    // 6-word EFF Diceware passphrase (40-60+ chars) NEVER shifts the Zero-IME keyboard vertically!
+    val visibleCap = 12
     val totalDots = maxOf(targetLength, length).coerceAtMost(visibleCap)
     val overflow = (length - visibleCap).coerceAtLeast(0)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp),
+            .height(44.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1339,6 +2059,8 @@ private fun PinDotsRow(length: Int, targetLength: Int) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier.padding(start = 6.dp),
             )
         }

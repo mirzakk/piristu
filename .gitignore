@@ -20,6 +20,7 @@
 
 # Android build outputs, prebuilt JNI libs & machine-local files
 /android/.gradle/
+/android/.kotlin/
 /android/build/
 /android/app/build/
 /android/app/src/main/jniLibs/

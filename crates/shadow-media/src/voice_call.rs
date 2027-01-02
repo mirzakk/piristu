@@ -372,6 +372,22 @@ impl CbrVoiceCallSession {
         derive_call_frame_epoch(&self.tx_epoch_seed, self.next_tx_seq)
     }
 
+    /// Single persistent blinded stream bucket for high-latency Tor/Nostr voice calls (`O1` FIX):
+    /// multiplexes all voice frames in one direction onto a single persistent WS subscription while
+    /// preserving full per-frame forward-secret ratcheted AEAD keys & AAD sequence binding!
+    pub fn call_stream_bucket_epoch_id(&self, is_tx: bool) -> BlindedEpochId {
+        let seed = if is_tx {
+            &self.tx_epoch_seed
+        } else {
+            &self.rx_epoch_seed
+        };
+        let tag = dual_prf_combine_parts(
+            "SHADOW-VOICE-CBR-SINGLE-STREAM-BUCKET-V3",
+            &[seed.as_bytes(), &self.call_id.0],
+        );
+        BlindedEpochId(*tag.as_bytes())
+    }
+
     pub fn rx_window_epoch_ids(&self, lookahead: u64) -> Vec<(u64, BlindedEpochId)> {
         (0..lookahead)
             .map(|off| {

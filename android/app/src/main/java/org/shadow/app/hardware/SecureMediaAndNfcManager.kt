@@ -46,6 +46,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import org.shadow.app.runBestEffort
+import org.shadow.app.security.StealthStorageConfig
 
 /**
  * Zero-Disk RAM-Only Camera Redactor, `rowStride`-Aware ISO-18004 QR Encoder/Decoder (`ZXing`),
@@ -76,20 +77,22 @@ object SecureMediaAndNfcManager {
         UNKNOWN,
     }
 
-    private val PAIRING_PREFIXES = listOf(
-        "piristu://i/",
-        "shadow://i/",
-        "piristu://invite/",
-        "shadow://invite/",
-        "piristu://g/",
-        "shadow://g/",
-        "piristu://group-join/",
-        "shadow://group-join/",
-        "piristu-qr://",
-        "shadow-qr://",
-        "piristu-qr-part://",
-        "shadow-qr-part://",
-    )
+    private val PAIRING_PREFIXES: List<String> by lazy {
+        listOf(
+            StealthStorageConfig.primaryInviteCompactPrefix,
+            StealthStorageConfig.legacyInviteCompactPrefix,
+            StealthStorageConfig.primaryInviteFullPrefix,
+            StealthStorageConfig.legacyInviteFullPrefix,
+            StealthStorageConfig.primaryGroupCompactPrefix,
+            StealthStorageConfig.legacyGroupCompactPrefix,
+            StealthStorageConfig.primaryGroupFullPrefix,
+            StealthStorageConfig.legacyGroupFullPrefix,
+            StealthStorageConfig.primaryQrPrefix,
+            StealthStorageConfig.legacyQrPrefix,
+            StealthStorageConfig.primaryQrPartPrefix,
+            StealthStorageConfig.legacyQrPartPrefix,
+        )
+    }
 
     /**
      * Extract a Piristu/Shadow pairing URI even when embedded inside surrounding chat prose
@@ -129,22 +132,32 @@ object SecureMediaAndNfcManager {
         val rest = raw.substring(bestPos + matchedPrefix.length)
         val sb = StringBuilder(rest.length.coerceAtMost(2048))
         var i = 0
+        var wrappedLines = 0
         while (i < rest.length) {
             val ch = rest[i]
             if (isAsciiB64Char(ch)) {
                 sb.append(ch)
             } else if (ch == '\r' || ch == '\n') {
-                // Bridge CR/LF ONLY for genuine hard-wrapped base64 blocks (>= 32 unbroken ASCII b64 chars)
+                // Never bridge across a blank line (\n\n / \r\n\r\n) which separates prose!
                 var j = i
-                while (j < rest.length && (rest[j] == '\r' || rest[j] == '\n')) j++
+                var lfCount = 0
+                while (j < rest.length && (rest[j] == '\r' || rest[j] == '\n')) {
+                    if (rest[j] == '\n') lfCount++
+                    j++
+                }
+                if (lfCount > 1) break
                 var run = 0
                 while (j + run < rest.length && isAsciiB64Unpadded(rest[j + run])) run++
                 val afterRun = if (j + run < rest.length) rest[j + run] else null
-                val cleanWrap = run >= 32 &&
+                val fullWrapLine = run >= 32 &&
                     (afterRun == null || afterRun == '\r' || afterRun == '\n' || afterRun == '=' ||
                         afterRun == ' ' || afterRun == '\t' || afterRun == '.' || afterRun == ',' ||
                         afterRun == '!' || afterRun == '?')
-                if (sb.isNotEmpty() && cleanWrap) {
+                val trailingShortLine = wrappedLines >= 1 &&
+                    run >= 1 &&
+                    (afterRun == null || afterRun == '\r' || afterRun == '\n' || afterRun == '=')
+                if (sb.isNotEmpty() && (fullWrapLine || trailingShortLine)) {
+                    wrappedLines++
                     i = j - 1
                 } else {
                     break
@@ -168,12 +181,12 @@ object SecureMediaAndNfcManager {
         val uri = extractPairingUri(raw) ?: return PairingUriKind.UNKNOWN
         val lower = uri.lowercase()
         return when {
-            lower.startsWith("piristu://i/") || lower.startsWith("shadow://i/") -> PairingUriKind.CONTACT_COMPACT
-            lower.startsWith("piristu://invite/") || lower.startsWith("shadow://invite/") -> PairingUriKind.CONTACT_FULL
-            lower.startsWith("piristu://g/") || lower.startsWith("shadow://g/") -> PairingUriKind.GROUP_COMPACT
-            lower.startsWith("piristu://group-join/") || lower.startsWith("shadow://group-join/") -> PairingUriKind.GROUP_FULL
-            lower.startsWith("piristu-qr://") || lower.startsWith("shadow-qr://") -> PairingUriKind.AIRGAP_DROPLET
-            lower.startsWith("piristu-qr-part://") || lower.startsWith("shadow-qr-part://") -> PairingUriKind.MULTIPART_FRAME
+            lower.startsWith(StealthStorageConfig.primaryInviteCompactPrefix) || lower.startsWith(StealthStorageConfig.legacyInviteCompactPrefix) -> PairingUriKind.CONTACT_COMPACT
+            lower.startsWith(StealthStorageConfig.primaryInviteFullPrefix) || lower.startsWith(StealthStorageConfig.legacyInviteFullPrefix) -> PairingUriKind.CONTACT_FULL
+            lower.startsWith(StealthStorageConfig.primaryGroupCompactPrefix) || lower.startsWith(StealthStorageConfig.legacyGroupCompactPrefix) -> PairingUriKind.GROUP_COMPACT
+            lower.startsWith(StealthStorageConfig.primaryGroupFullPrefix) || lower.startsWith(StealthStorageConfig.legacyGroupFullPrefix) -> PairingUriKind.GROUP_FULL
+            lower.startsWith(StealthStorageConfig.primaryQrPrefix) || lower.startsWith(StealthStorageConfig.legacyQrPrefix) -> PairingUriKind.AIRGAP_DROPLET
+            lower.startsWith(StealthStorageConfig.primaryQrPartPrefix) || lower.startsWith(StealthStorageConfig.legacyQrPartPrefix) -> PairingUriKind.MULTIPART_FRAME
             else -> PairingUriKind.UNKNOWN
         }
     }
@@ -224,13 +237,13 @@ object SecureMediaAndNfcManager {
     }
 
     fun splitIntoAnimatedQrFrames(payload: String, maxChunkChars: Int = 600): List<String> {
-        val safe = payload.ifBlank { "piristu://empty" }
+        val safe = payload.ifBlank { StealthStorageConfig.primaryEmptyUri }
         // Compact invites (~265 chars) and standard links (<= 1,400 chars) ALWAYS render as ONE
         // 100% STATIC QR code — ZERO flickering!
         if (safe.length <= 1400) return listOf(safe)
         val chunks = safe.chunked(maxChunkChars)
         val total = chunks.size
-        return chunks.mapIndexed { idx, chunk -> "shadow-qr-part://${idx + 1}/$total/$chunk" }
+        return chunks.mapIndexed { idx, chunk -> "${StealthStorageConfig.legacyQrPartPrefix}${idx + 1}/$total/$chunk" }
     }
 
     class QrMultipartAssembler {
@@ -246,8 +259,8 @@ object SecureMediaAndNfcManager {
 
         fun ingest(raw: String): String? {
             val rest = when {
-                raw.startsWith("shadow-qr-part://") -> raw.removePrefix("shadow-qr-part://")
-                raw.startsWith("piristu-qr-part://") -> raw.removePrefix("piristu-qr-part://")
+                raw.startsWith(StealthStorageConfig.legacyQrPartPrefix) -> raw.removePrefix(StealthStorageConfig.legacyQrPartPrefix)
+                raw.startsWith(StealthStorageConfig.primaryQrPartPrefix) -> raw.removePrefix(StealthStorageConfig.primaryQrPartPrefix)
                 else -> return raw
             }
             val firstSlash = rest.indexOf('/')
@@ -280,7 +293,7 @@ object SecureMediaAndNfcManager {
      * (standard ECC `Q` for <= 220 chars, `M` for <= 700 chars, `L` for larger payloads).
      */
     fun renderOpticalCodeMatrix(payload: String, gridSize: Int = 0): Array<BooleanArray> {
-        val safePayload = payload.ifBlank { "piristu://empty" }
+        val safePayload = payload.ifBlank { StealthStorageConfig.primaryEmptyUri }
         val ecLevel = when {
             safePayload.length <= 220 -> ErrorCorrectionLevel.Q
             safePayload.length <= 700 -> ErrorCorrectionLevel.M
@@ -382,7 +395,7 @@ object SecureMediaAndNfcManager {
                 isDither = false
             }
             canvas.drawBitmap(qrBmp, qrLeft, qrTop, imgPaint)
-            canvas.drawText("PIRISTU · Post-Quantum Verified", cardW / 2f, cardH - 58f, footPaint)
+            canvas.drawText("${StealthStorageConfig.brandName().uppercase()} · Post-Quantum Verified", cardW / 2f, cardH - 58f, footPaint)
 
             val baos = ByteArrayOutputStream()
             outBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
@@ -1300,6 +1313,11 @@ object SecureMediaAndNfcManager {
             NfcAdapter.FLAG_READER_NFC_F or
             NfcAdapter.FLAG_READER_NFC_V
         adapter.enableReaderMode(activity, { tag ->
+            val fidoCb = Fido2HardwareTransport.activeNfcTagCallback
+            if (fidoCb != null) {
+                fidoCb(tag)
+                return@enableReaderMode
+            }
             var handled = false
             val isoDep = IsoDep.get(tag)
             if (isoDep != null) {
@@ -1369,9 +1387,12 @@ object SecureMediaAndNfcManager {
 
     private fun normalizeBrandUri(raw: String?): String? {
         val extracted = extractPairingUri(raw) ?: return null
+        val p1 = "${StealthStorageConfig.schemePrimary}://"
+        val p2 = "${StealthStorageConfig.schemeLegacy}://"
         return when {
-            extracted.startsWith("piristu-qr://") -> "shadow-qr://" + extracted.removePrefix("piristu-qr://")
-            extracted.startsWith("piristu://") || extracted.startsWith("shadow://") || extracted.startsWith("shadow-qr://") -> extracted
+            extracted.startsWith(StealthStorageConfig.primaryQrPrefix) ->
+                StealthStorageConfig.legacyQrPrefix + extracted.removePrefix(StealthStorageConfig.primaryQrPrefix)
+            extracted.startsWith(p1) || extracted.startsWith(p2) || extracted.startsWith(StealthStorageConfig.legacyQrPrefix) -> extracted
             else -> null
         }
     }

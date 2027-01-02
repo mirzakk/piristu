@@ -1,8 +1,11 @@
 package org.shadow.app.security
 
+import android.app.Activity
 import android.content.Context
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
+import androidx.core.content.edit
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,23 +16,43 @@ import org.shadow.app.hardware.ShadowHcePairingService
 import org.shadow.app.service.MixnetForegroundService
 import java.io.File
 import java.io.RandomAccessFile
+import java.lang.ref.WeakReference
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.system.exitProcess
 import org.shadow.app.runBestEffort
 
 /**
- * Dedicated off-main-thread single-lane dispatcher for ALL Rust JNI / Argon2id / Vault I/O calls.
- * Uses an explicit 4 MiB stack (4x Android's 1 MiB default) as defense-in-depth for post-quantum
- * cryptography and eliminates Android UI ANRs while serializing stateful vault mutations cleanly!
+ * 3-Lane Dedicated Off-Main-Thread Dispatchers (`O2` FIX) with explicit 4 MiB stack:
+ * - `VaultUiIo` (aliased by `CryptoIo`): Fast local vault reads, unlock/init, message loads (<5 ms).
+ * - `VoiceMediaIo`: Real-time CBR voice frames & playout (NEVER blocked by Tor sync or file uploads!).
+ * - `NetworkSyncIo`: Slow Tor/I2P/Mixnet polling, contact invites, multi-MB attachments, streaming backups.
  */
 object ShadowDispatchers {
     private const val CRYPTO_IO_STACK_BYTES = 4L * 1024L * 1024L
 
-    val CryptoIo: CoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
-        Thread(null, runnable, "shadow-crypto-io", CRYPTO_IO_STACK_BYTES).apply { isDaemon = true }
+    val VaultUiIo: CoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        val tName = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "worker-ui-io" else "shadow-vault-ui-io"
+        Thread(null, runnable, tName, CRYPTO_IO_STACK_BYTES).apply { isDaemon = true }
     }.asCoroutineDispatcher()
+
+    val VoiceMediaIo: CoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        val tName = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "worker-audio-io" else "shadow-voice-media-io"
+        Thread(null, runnable, tName, CRYPTO_IO_STACK_BYTES).apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY - 1
+        }
+    }.asCoroutineDispatcher()
+
+    val NetworkSyncIo: CoroutineDispatcher = Executors.newFixedThreadPool(2) { runnable ->
+        val tName = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "worker-net-io" else "shadow-network-sync-io"
+        Thread(null, runnable, tName, CRYPTO_IO_STACK_BYTES).apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+
+    /** Backwards-compatible alias routed to `VaultUiIo`. */
+    val CryptoIo: CoroutineDispatcher get() = VaultUiIo
 }
 
 /**
@@ -39,8 +62,74 @@ object ShadowDispatchers {
  * destruction on Emergency Panic Wipe (`SHADOW-Ω APEX` Phase 1)!
  */
 object VaultSessionManager {
+    private const val KEY_HARD_KILL_ON_LOCK = "hard_kill_on_lock"
+    private const val KEY_LOCK_DURING_CALLS = "lock_on_screen_off_calls"
+
+    private val lockTransitionMonitor = Any()
+
+    @Volatile
+    private var activeActivityRef: WeakReference<Activity>? = null
+
     @Volatile
     private var unlocked: Boolean = false
+
+    fun registerActiveActivity(activity: Activity) {
+        activeActivityRef = WeakReference(activity)
+    }
+
+    /** K5 FIX: Unified spooler arming rule shared across onStop, SCREEN_OFF, TRIM_MEMORY_UI_HIDDEN, and Anti-Snatch. */
+    fun shouldArmSpoolerOnLock(context: Context): Boolean =
+        AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW &&
+            !isHardKillOnLockEnabled(context)
+
+    /** Phase 4 + Y6 FIX: Zero-Residue Hard-Kill Lock stored strictly in encrypted `k0` prefs. */
+    fun isHardKillOnLockEnabled(context: Context): Boolean =
+        EncryptedShieldPrefs.getBoolean(context, KEY_HARD_KILL_ON_LOCK, false)
+
+    fun setHardKillOnLockEnabled(context: Context, enabled: Boolean) {
+        EncryptedShieldPrefs.putBoolean(context, KEY_HARD_KILL_ON_LOCK, enabled)
+    }
+
+    /** Phase 4 + Y6 FIX: Strict Call-Lock Hardening toggle stored strictly in encrypted `k0` prefs. */
+    fun isLockOnScreenOffDuringCallsEnabled(context: Context): Boolean =
+        EncryptedShieldPrefs.getBoolean(context, KEY_LOCK_DURING_CALLS, false)
+
+    fun setLockOnScreenOffDuringCallsEnabled(context: Context, enabled: Boolean) {
+        EncryptedShieldPrefs.putBoolean(context, KEY_LOCK_DURING_CALLS, enabled)
+    }
+
+    /**
+     * Phase 4: Zero-Residue Hard Process Termination (`ART Heap Wipe`):
+     * 1. Synchronously zeroizes Rust `PinnedSecret`s + clipboard + stops foreground services.
+     * 2. Calls `finishAndRemoveTask()` on the foreground Activity.
+     * 3. Calls `Process.killProcess(myPid())` + `exitProcess(0)` so the Linux kernel immediately
+     *    reclaims & zeroes EVERY ART heap `String` page and GPU texture buffer!
+     */
+    fun hardKillLockNow(context: Context, reason: String = "hard_kill_lock") {
+        ShadowDebugTrace.lifecycle("VaultSessionManager", "hardKillLockNow", "reason=$reason pid=${Process.myPid()}")
+        val appCtx = context.applicationContext
+        org.shadow.app.hardware.OfflineDtnMeshManager.stop()
+        org.shadow.app.hardware.RNodeLoraTransport.stopLoraInboundListener()
+        ShadowHcePairingService.clearPairingUri()
+        _hceBroadcastMode.value = false
+        unlocked = false
+        _unlockedState.value = false
+        activeVoiceCall = false
+        lockedSpoolerArmed = false
+        ClipboardGuard.clearNow(appCtx)
+        MixnetForegroundService.stop(appCtx)
+        AppCamouflageManager.flushPendingAliasDisable(appCtx)
+        _lockEvents.value = _lockEvents.value + 1
+
+        val act = activeActivityRef?.get()
+        runBestEffort { act?.finishAndRemoveTask() }
+        panicExecutor.execute {
+            runBestEffort { ShadowCoreBridge.lockAndZeroizeNative() }
+            runBestEffort { Thread.sleep(45L) }
+            Process.killProcess(Process.myPid())
+            exitProcess(0)
+        }
+    }
 
     @Volatile
     private var activeVoiceCall: Boolean = false
@@ -69,11 +158,15 @@ object VaultSessionManager {
     private val _contactPairedEvents = MutableStateFlow(0)
     val contactPairedEvents: StateFlow<Int> = _contactPairedEvents.asStateFlow()
 
+    private val _inboundSyncEvents = MutableStateFlow(0L)
+    val inboundSyncEvents: StateFlow<Long> = _inboundSyncEvents.asStateFlow()
+
     private val _privacyCurtainActive = MutableStateFlow(false)
     val privacyCurtainActive: StateFlow<Boolean> = _privacyCurtainActive.asStateFlow()
 
     private val panicExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "shadow-panic-wipe").apply {
+        val tName = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "worker-flush" else "shadow-panic-wipe"
+        Thread(r, tName).apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY
         }
@@ -81,6 +174,11 @@ object VaultSessionManager {
 
     fun notifyNewContactPaired() {
         _contactPairedEvents.value = _contactPairedEvents.value + 1
+        _inboundSyncEvents.value = _inboundSyncEvents.value + 1L
+    }
+
+    fun notifyInboundSyncUpdated() {
+        _inboundSyncEvents.value = _inboundSyncEvents.value + 1L
     }
 
     fun setPrivacyCurtain(active: Boolean) {
@@ -112,10 +210,13 @@ object VaultSessionManager {
     }
 
     fun markUnlocked() {
-        unlocked = true
-        _unlockedState.value = true
-        lockedSpoolerArmed = false
-        lastInteractionMs = SystemClock.elapsedRealtime()
+        synchronized(lockTransitionMonitor) {
+            unlocked = true
+            _unlockedState.value = true
+            lockedSpoolerArmed = false
+            lastInteractionMs = SystemClock.elapsedRealtime()
+        }
+        DeviceSecurityShield.cancelUsbGraceCountdown()
         ShadowDebugTrace.lifecycle("VaultSessionManager", "markUnlocked")
     }
 
@@ -147,23 +248,48 @@ object VaultSessionManager {
         runBestEffort { panicExecutor.submit {}.get() }
     }
 
-    fun lockAndZeroizeImmediately(context: Context? = null, armBackgroundSpooler: Boolean = false) {
-        val lockGen = sessionGeneration.incrementAndGet()
-        val wasUnlocked = unlocked
-        ShadowDebugTrace.lifecycle("VaultSessionManager", "lockAndZeroizeImmediately", "wasUnlocked=$wasUnlocked armSpooler=$armBackgroundSpooler gen=$lockGen")
+    fun lockAndZeroizeImmediately(
+        context: Context? = null,
+        armBackgroundSpooler: Boolean = false,
+        forceHardKill: Boolean = false,
+    ) {
         val appCtx = context?.applicationContext
+        DeviceSecurityShield.setRNodeUnlockedConnectApproved(false)
+        val shouldHardKill = appCtx != null &&
+            (forceHardKill || (unlocked && !armBackgroundSpooler && isHardKillOnLockEnabled(appCtx)))
+        if (shouldHardKill) {
+            hardKillLockNow(appCtx, reason = if (forceHardKill) "forced_tamper_hard_kill" else "hard_kill_on_lock")
+            return
+        }
+
+        // K5 FIX: Synchronize transition so simultaneous SCREEN_OFF + TRIM_MEMORY_UI_HIDDEN + onStop
+        // NEVER race with `wasUnlocked=false` to kill an already-armed MixnetForegroundService spooler!
+        val (wasUnlocked, lockGen, preserveSpooler) = synchronized(lockTransitionMonitor) {
+            val prevUnlocked = unlocked
+            if (!prevUnlocked && lockedSpoolerArmed && armBackgroundSpooler) {
+                ShadowDebugTrace.lifecycle("VaultSessionManager", "preserveArmedSpooler", "alreadyLocked=true")
+                return
+            }
+            val gen = sessionGeneration.incrementAndGet()
+            unlocked = false
+            _unlockedState.value = false
+            activeVoiceCall = false
+            val keepSpooler = (armBackgroundSpooler && prevUnlocked) ||
+                (armBackgroundSpooler && lockedSpoolerArmed)
+            if (!keepSpooler) {
+                lockedSpoolerArmed = false
+            }
+            Triple(prevUnlocked, gen, keepSpooler)
+        }
+
+        ShadowDebugTrace.lifecycle("VaultSessionManager", "lockAndZeroizeImmediately", "wasUnlocked=$wasUnlocked armSpooler=$armBackgroundSpooler preserve=$preserveSpooler gen=$lockGen")
         org.shadow.app.hardware.OfflineDtnMeshManager.stop()
+        org.shadow.app.hardware.RNodeLoraTransport.stopLoraInboundListener()
         ShadowHcePairingService.clearPairingUri()
         _hceBroadcastMode.value = false
-        unlocked = false
-        _unlockedState.value = false
-        activeVoiceCall = false
-        if (!armBackgroundSpooler || !wasUnlocked) {
-            lockedSpoolerArmed = false
-        }
         if (appCtx != null) {
             ClipboardGuard.clearNow(appCtx)
-            if (!armBackgroundSpooler || !wasUnlocked) {
+            if (!preserveSpooler) {
                 MixnetForegroundService.stop(appCtx)
             }
         }
@@ -178,16 +304,20 @@ object VaultSessionManager {
                 val r = ShadowCoreBridge.armLockedSpooler()
                 r.optString("status") == "ok"
             } else {
-                false
+                preserveSpooler && lockedSpoolerArmed
             }
             if (sessionGeneration.get() != lockGen) {
                 ShadowDebugTrace.lifecycle("VaultSessionManager", "skipStaleZeroize", "lockGen=$lockGen cur=${sessionGeneration.get()}")
                 return@Runnable
             }
-            lockedSpoolerArmed = armed
+            synchronized(lockTransitionMonitor) {
+                lockedSpoolerArmed = armed
+            }
             ShadowDebugTrace.lifecycle("VaultSessionManager", "nativeLockComplete", "spoolerArmed=$armed gen=$lockGen")
             ShadowCoreBridge.lockAndZeroizeNative()
-            if (appCtx != null && !armed) {
+            if (appCtx != null && armed) {
+                MixnetForegroundService.startLockedSpooler(appCtx)
+            } else if (appCtx != null && !armed) {
                 MixnetForegroundService.stop(appCtx)
             }
         }
@@ -207,6 +337,7 @@ object VaultSessionManager {
     fun triggerEmergencyPanicWipeAsync(context: Context) {
         ShadowDebugTrace.lifecycle("VaultSessionManager", "triggerEmergencyPanicWipeAsync", "wasUnlocked=$unlocked")
         org.shadow.app.hardware.OfflineDtnMeshManager.stop()
+        org.shadow.app.hardware.RNodeLoraTransport.stopLoraInboundListener()
         val appCtx = context.applicationContext
         val wasUnlocked = unlocked
         unlocked = false
@@ -305,7 +436,7 @@ object VaultSessionManager {
     }
 
     private fun executePanicWipeSync(context: Context, wasUnlocked: Boolean) {
-        val vaultDirFile = File(context.filesDir, "shadow_forensic_vault")
+        val vaultDirFile = StealthStorageConfig.vaultDir(context)
         val vaultDir = vaultDirFile.absolutePath
         if (wasUnlocked) {
             ShadowCoreBridge.emergencyPanicWipeNative()
@@ -317,8 +448,12 @@ object VaultSessionManager {
         AppCamouflageManager.wipeCamouflagePrefsOnPanic(context)
         DeviceSecurityShield.wipeShieldPrefsOnPanic(context)
         runBestEffort { context.deleteSharedPreferences(AppCamouflageManager.PREFS_NAME) }
-        runBestEffort { context.deleteSharedPreferences("shadow_shield_prefs") }
-        runBestEffort { context.deleteSharedPreferences("shadow_camouflage_prefs") }
+        runBestEffort { context.deleteSharedPreferences(StealthStorageConfig.shieldPrefsName) }
+        runBestEffort { context.deleteSharedPreferences(StealthStorageConfig.fido2PrefsName) }
+        if (!org.shadow.app.BuildConfig.IS_CHAMELEON) {
+            runBestEffort { context.deleteSharedPreferences("shadow_shield_prefs") }
+            runBestEffort { context.deleteSharedPreferences("shadow_camouflage_prefs") }
+        }
         // Forensic sweep of ALL remaining shared_prefs XML files in app data directory!
         runBestEffort {
             val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
@@ -332,18 +467,28 @@ object VaultSessionManager {
         }
         // Forensic cleanup of ALL residual files in filesDir & cacheDir (including Air-Gap exports & spool!)
         runBestEffort {
-            shredAndDeleteFile(File(vaultDirFile, "blob_cache_0.bin"))
+            shredAndDeleteFile(StealthStorageConfig.vaultContainerFile(context))
             shredAndDeleteFile(File(vaultDirFile, "spool.enc"))
             shredAndDeleteFile(File(context.filesDir, "spool.enc"))
-            shredAndDeleteFile(File(context.filesDir, "shadow_airgap_export.shdw.b64"))
-            shredAndDeleteFile(File(context.cacheDir, "shadow_airgap_export.shdw.b64"))
+            shredAndDeleteFile(File(context.filesDir, StealthStorageConfig.airgapExportFileName))
+            shredAndDeleteFile(File(context.cacheDir, StealthStorageConfig.airgapExportFileName))
             vaultDirFile.listFiles()?.forEach { shredAndDeleteFile(it) }
             vaultDirFile.deleteRecursively()
+            if (!org.shadow.app.BuildConfig.IS_CHAMELEON) {
+                shredAndDeleteFile(File(vaultDirFile, "blob_cache_0.bin"))
+                shredAndDeleteFile(File(context.filesDir, "shadow_airgap_export.shdw.b64"))
+                shredAndDeleteFile(File(context.cacheDir, "shadow_airgap_export.shdw.b64"))
+                val legacyVaultDir = File(context.filesDir, "shadow_forensic_vault")
+                if (legacyVaultDir.exists()) {
+                    legacyVaultDir.listFiles()?.forEach { shredAndDeleteFile(it) }
+                    legacyVaultDir.deleteRecursively()
+                }
+            }
             context.cacheDir.listFiles()?.forEach { f ->
                 if (f.isFile) shredAndDeleteFile(f) else f.deleteRecursively()
             }
             context.filesDir.listFiles()?.forEach { f ->
-                if (f.name.endsWith(".shdw") || f.name.endsWith(".b64") || f.name.endsWith(".enc") || f.name.endsWith(".tmp")) {
+                if (f.name.endsWith(".shdw") || f.name.endsWith(".b64") || f.name.endsWith(".enc") || f.name.endsWith(".dat") || f.name.endsWith(".tmp")) {
                     shredAndDeleteFile(f)
                 }
             }

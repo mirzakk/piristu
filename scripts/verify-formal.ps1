@@ -8,8 +8,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== 1. Cargo Clippy (-D warnings, zero production unwrap/expect) ===" -ForegroundColor Cyan
 cargo clippy --workspace --all-targets --locked -- -D warnings
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo clippy -p shadow-ffi --features chameleon_symbols --all-targets --locked -- -D warnings
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== 2. #![forbid(unsafe_code)] Boundary Audit (All 21 Crates & Servers) ===" -ForegroundColor Cyan
+Write-Host "=== 2. #![forbid(unsafe_code)] Boundary Audit (All 22 Crates & Servers) ===" -ForegroundColor Cyan
 $roots = Get-ChildItem -Path crates,servers -Recurse -Include lib.rs,main.rs
 foreach ($f in $roots) {
     $isExempt = ($f.FullName -like "*shadow-memlock*") -or ($f.FullName -like "*shadow-ffi*")
@@ -43,7 +45,7 @@ cargo test --workspace --release --locked -j 4
 Remove-Item Env:CARGO_PROFILE_RELEASE_LTO -ErrorAction SilentlyContinue
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== 5. Verify All 30 LibFuzzer Targets Compile Cleanly ===" -ForegroundColor Cyan
+Write-Host "=== 5. Verify All 32 LibFuzzer Targets Compile Cleanly ===" -ForegroundColor Cyan
 cargo check --manifest-path fuzz/Cargo.toml --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -364,7 +364,7 @@ fun CamouflageSetupWizardDialog(
                                 ) {
                                     Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                     Text(
-                                        text = trEnNow("Piristu'ya Nasıl Geri Dönülür?", "How to Unlock Piristu Later"),
+                                        text = trEnNow("${org.shadow.app.security.StealthStorageConfig.brandName()} Uygulamasına Nasıl Geri Dönülür?", "How to Unlock ${org.shadow.app.security.StealthStorageConfig.brandName()} Later"),
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 14.sp,
                                     )
@@ -372,13 +372,13 @@ fun CamouflageSetupWizardDialog(
                                 Text(
                                     text = if (isCalc) {
                                         trEnNow(
-                                            "Uygulama ana ekranda Hesap Makinesi olarak gizlenir. Piristu'yu açmak için Hesap Makinesinde aşağıda belirleyeceğiniz işlemi birebir yapmanız gerekir. Yanlışlıkla kilitli kalmamak için 3 adımda doğrulayın.",
-                                            "The app disguises itself as a working Calculator on your home screen. To return to Piristu, perform the exact operation you record below. Verify it 3 times so you never lock yourself out.",
+                                            "Uygulama ana ekranda Hesap Makinesi olarak gizlenir. Gizli kasayı açmak için Hesap Makinesinde aşağıda belirleyeceğiniz işlemi birebir yapmanız gerekir. Yanlışlıkla kilitli kalmamak için 3 adımda doğrulayın.",
+                                            "The app disguises itself as a working Calculator on your home screen. To return to the vault, perform the exact operation you record below. Verify it 3 times so you never lock yourself out.",
                                         )
                                     } else {
                                         trEnNow(
-                                            "Uygulama ana ekranda Notlar olarak gizlenir. Piristu'yu açmak için Notlar içinde belirleyeceğiniz Başlık ve İçerik ile birebir aynı notu kaydetmeniz gerekir (gizli not listeye eklenmez). 3 adımda doğrulayın.",
-                                            "The app disguises itself as a working Notes app on your home screen. To return to Piristu, save a note with the exact Title and Content you record below (it is never added to the notes list). Verify it 3 times.",
+                                            "Uygulama ana ekranda Notlar olarak gizlenir. Gizli kasayı açmak için Notlar içinde belirleyeceğiniz Başlık ve İçerik ile birebir aynı notu kaydetmeniz gerekir (gizli not listeye eklenmez). 3 adımda doğrulayın.",
+                                            "The app disguises itself as a working Notes app on your home screen. To return to the vault, save a note with the exact Title and Content you record below (it is never added to the notes list). Verify it 3 times.",
                                         )
                                     },
                                     style = MaterialTheme.typography.bodySmall,
@@ -990,8 +990,8 @@ private fun NotesKeyRecorderView(
                     )
                 } else {
                     trEnNow(
-                        "Not defterinde hem Başlık hem de Metin İçeriği birebir aynı yazıldığında Piristu açılır (en az 2'şer karakter, büyük/küçük harf duyarlı).",
-                        "Piristu opens only when BOTH Title and Content match identically (min 2 chars each, case-sensitive).",
+                        "Not defterinde hem Başlık hem de Metin İçeriği birebir aynı yazıldığında kasa açılır (en az 2'şer karakter, büyük/küçük harf duyarlı).",
+                        "The vault opens only when BOTH Title and Content match identically (min 2 chars each, case-sensitive).",
                     )
                 },
                 style = MaterialTheme.typography.labelSmall,

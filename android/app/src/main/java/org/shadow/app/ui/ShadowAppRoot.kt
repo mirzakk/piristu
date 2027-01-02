@@ -1,8 +1,10 @@
 package org.shadow.app.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.content.edit
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,8 +89,10 @@ import org.shadow.app.security.DeviceThreatReport
 import org.shadow.app.security.HardwareKeystore
 import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
+import org.shadow.app.security.StealthStorageConfig
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.service.MixnetForegroundService
+import org.shadow.app.ui.airgap.AirGapCourierScreen
 import org.shadow.app.ui.calls.ActiveCallUiState
 import org.shadow.app.ui.calls.CallsHistoryScreen
 import org.shadow.app.ui.calls.IncomingCallOverlay
@@ -153,17 +158,19 @@ fun ShadowAppRoot(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val vaultDir = remember { File(context.filesDir, "shadow_forensic_vault").absolutePath }
-    val containerFile = remember { File(vaultDir, "blob_cache_0.bin") }
+    val vaultDir = remember { StealthStorageConfig.vaultDir(context).absolutePath }
+    val containerFile = remember { StealthStorageConfig.vaultContainerFile(context) }
 
     var isVaultInitialized by remember { mutableStateOf(containerFile.exists()) }
     var unlocked by remember { mutableStateOf(VaultSessionManager.isUnlocked()) }
     var camouflagePassed by remember {
         mutableStateOf(
             VaultSessionManager.isUnlocked() ||
-                AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW
+                (!StealthStorageConfig.isChameleonBuild &&
+                    AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW)
         )
     }
+    var showBlindCourierOverlay by remember { mutableStateOf(false) }
     var authBusy by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
 
@@ -229,12 +236,7 @@ fun ShadowAppRoot(
     // VLN-28 FIX: Observe OS/lifecycle lock events & IMMEDIATELY WIPE ALL SENSITIVE COMPOSE RAM STATE!
     val lockEventCounter by VaultSessionManager.lockEvents.collectAsState()
     val contactPairedCounter by VaultSessionManager.contactPairedEvents.collectAsState()
-    LaunchedEffect(contactPairedCounter) {
-        if (contactPairedCounter > 0) {
-            lastContactInviteBundle = null
-            ShadowHcePairingService.activePairingUri = null
-        }
-    }
+    val inboundSyncCounter by VaultSessionManager.inboundSyncEvents.collectAsState()
     LaunchedEffect(lockEventCounter) {
         if (lockEventCounter > 0) {
             unlocked = false
@@ -266,12 +268,17 @@ fun ShadowAppRoot(
             pendingCompactInviteCount = 0
             ShadowHcePairingService.activePairingUri = null
             isVaultInitialized = containerFile.exists()
-            camouflagePassed = (AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW)
+            camouflagePassed = (!StealthStorageConfig.isChameleonBuild &&
+                AppCamouflageManager.currentMode(context) == CamouflageMode.SHADOW)
+            showBlindCourierOverlay = false
             threatReport = DeviceSecurityShield.inspectDeviceThreatsAsync(context)
         }
     }
 
     // Predictive Back navigation handling across overlays, Chat Info, Conversation, and tabs
+    BackHandler(enabled = showBlindCourierOverlay) {
+        showBlindCourierOverlay = false
+    }
     BackHandler(enabled = unlocked && (expertOverlay != ExpertOverlay.None || showingChatInfo || openConv != null || selectedTab != 0)) {
         when {
             expertOverlay != ExpertOverlay.None -> expertOverlay = ExpertOverlay.None
@@ -355,6 +362,16 @@ fun ShadowAppRoot(
                     activePendingSmpQuestion = snap.activePendingSmpQuestion
                 }
             }
+        }
+    }
+
+    LaunchedEffect(contactPairedCounter, inboundSyncCounter) {
+        if (contactPairedCounter > 0) {
+            lastContactInviteBundle = null
+            ShadowHcePairingService.activePairingUri = null
+        }
+        if (unlocked && (contactPairedCounter > 0 || inboundSyncCounter > 0)) {
+            launchCryptoRefresh()
         }
     }
 
@@ -483,7 +500,7 @@ fun ShadowAppRoot(
                     rawErr.contains("signature", ignoreCase = true) || rawErr.contains("tamper", ignoreCase = true) ->
                         trEnNow("Davet imzası doğrulanamadı (bozuk veya değiştirilmiş bağlantı).", "Invite signature verification failed (corrupted or tampered link).")
                     rawErr.contains("prefix", ignoreCase = true) || rawErr.contains("invalid", ignoreCase = true) ->
-                        trEnNow("Geçersiz Piristu davet bağlantısı.", "Invalid Piristu invite link.")
+                        trEnNow("Geçersiz davet bağlantısı.", "Invalid invite link.")
                     else ->
                         trEnNow("Eşleşme başarısız: ${rawErr.ifBlank { "Bilinmeyen hata" }}", "Pairing failed: ${rawErr.ifBlank { "Unknown error" }}")
                 }
@@ -539,6 +556,26 @@ fun ShadowAppRoot(
         launchCryptoRefresh()
     }
 
+    // Phase 4 — Continuous 15-Second Unlocked Anti-Tamper Integrity Watchdog (Direct Syscalls + ELF .text):
+    // When Strict Tamper Enforcement is enabled, any live Frida/ptrace/ELF tamper triggers instant Hard-Kill Lock!
+    LaunchedEffect(unlocked) {
+        if (!unlocked) return@LaunchedEffect
+        while (unlocked) {
+            delay(15_000L)
+            val rep = DeviceSecurityShield.inspectDeviceThreatsAsync(context)
+            threatReport = rep
+            val criticalTamper = rep.tracerPidAttached ||
+                rep.debuggerOrFridaDetected ||
+                rep.rootOrTamperDetected ||
+                rep.selinuxPermissive ||
+                rep.elfTextTampered
+            if (criticalTamper && DeviceSecurityShield.isStrictTamperEnforcementEnabled(context)) {
+                VaultSessionManager.lockAndZeroizeImmediately(context, forceHardKill = true)
+                break
+            }
+        }
+    }
+
     // LIVE-BUG-25 FIX: Immediately fetch group metadata when opening a group or Group Info
     // instead of making the user wait behind a full 15-JNI snapshot refresh!
     LaunchedEffect(unlocked, openConv?.groupIdHex, showingChatInfo) {
@@ -563,7 +600,8 @@ fun ShadowAppRoot(
         launchCryptoRefresh()
         var idleTicks = 0
         while (unlocked) {
-            delay(2500L)
+            val budget = org.shadow.app.service.AdaptiveTrafficPolicy.evaluate(context, lockedSpooler = false)
+            delay(budget.pollIntervalMs.coerceAtMost(6_000L))
             val timeout = selfProfile.autoLockTimeoutSecs
             if (timeout > 0L &&
                 activeCall == null &&
@@ -573,7 +611,7 @@ fun ShadowAppRoot(
                 VaultSessionManager.lockAndZeroizeImmediately(context)
                 break
             }
-            val pollData = withContext(ShadowDispatchers.CryptoIo) {
+            val pollData = withContext(ShadowDispatchers.NetworkSyncIo) {
                 ShadowCoreBridge.pollMixnetInbound()
             }
             if (pollData.optString("status") == "error" && pollData.optString("code") == "VAULT_AUTH_FAILED") {
@@ -750,11 +788,27 @@ fun ShadowAppRoot(
                     muted = false,
                     voiceAnonymized = selfProfile.voiceAnonymizerDefault,
                     speakerOn = false,
+                    transportRttMs = networkHud.estimatedRttMs,
                 )
                 MixnetForegroundService.promoteForVoiceCall(context)
                 AudioCbrEngine.requestVoiceFocus(context, isCall = true)
                 AudioCbrEngine.setSpeakerphone(context, false)
-                AudioCbrEngine.startLiveMixnetCbrLoop(scope, callId) {
+                AudioCbrEngine.startLiveMixnetCbrLoop(
+                    scope = scope,
+                    callIdHex = callId,
+                    onRemoteCallEnded = {
+                        scope.launch(Dispatchers.Main) {
+                            if (activeCall?.callIdHex == callId) {
+                                AudioCbrEngine.stopLiveMixnetCbrLoop()
+                                AudioCbrEngine.resetAudioRouting(context)
+                                MixnetForegroundService.demoteAfterVoiceCall(context)
+                                activeCall = null
+                                activeCallPttTx = false
+                                launchCryptoRefresh()
+                            }
+                        }
+                    },
+                ) {
                     val c = activeCall
                     c == null || c.muted || (c.pttMode && !activeCallPttTx)
                 }
@@ -794,12 +848,24 @@ fun ShadowAppRoot(
                 return@Surface
             }
 
-            // 2. First-Time 3-Slot Plausible Deniability Onboarding Wizard (+ optional .shdw restore!)
+            // 1b. Vaultless 2-Device Air-Gapped Optical Blind Courier Mode (reachable even with 0 vault!)
+            if (showBlindCourierOverlay) {
+                AirGapCourierScreen(
+                    vaultUnlocked = unlocked,
+                    initialOnlineCourierMode = !unlocked,
+                    onBack = { showBlindCourierOverlay = false },
+                    onOfflineVaultUpdated = { if (unlocked) launchCryptoRefresh() },
+                )
+                return@Surface
+            }
+
+            // 2. First-Time 3-Slot Plausible Deniability Onboarding Wizard (+ Diceware + FIDO2 + .shdw restore!)
             if (!isVaultInitialized) {
                 OnboardingWizardScreen(
                     errorMessage = authError,
                     isBusy = authBusy,
-                    onSetupComplete = { profileDraft, realPin, duressPin, hiddenPin, panicPin ->
+                    onOpenBlindCourier = { showBlindCourierOverlay = true },
+                    onSetupComplete = { profileDraft, realPin, duressPin, hiddenPin, panicPin, fido2Secret ->
                         if (authBusy) return@OnboardingWizardScreen
                         authBusy = true
                         authError = null
@@ -807,6 +873,11 @@ fun ShadowAppRoot(
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
                                 runCatching {
                                     VaultSessionManager.awaitPendingLocksForUnlock()
+                                    org.shadow.app.security.EncryptedShieldPrefs.putInt(context, "vault_slab_mib", profileDraft.slabMib.toInt())
+                                    ShadowCoreBridge.configureStealthStorage(
+                                        StealthStorageConfig.containerFileName,
+                                        profileDraft.slabMib,
+                                    )
                                     val deviceLang = defaultDeviceLang()
                                     ShadowCoreBridge.setLanguageCode(deviceLang)
                                     val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
@@ -817,6 +888,7 @@ fun ShadowAppRoot(
                                         hiddenPin = hiddenPin,
                                         panicPin = panicPin,
                                         hardwarePepper = hwPepper,
+                                        fido2Secret = fido2Secret,
                                         fastKdfDev = false,
                                     )
                                     if (initResp.optString("status") == "ok") {
@@ -830,6 +902,18 @@ fun ShadowAppRoot(
                                             if (recResp.optString("status") != "ok") {
                                                 ShadowCoreBridge.lockAndZeroizeNative()
                                                 return@runCatching recResp
+                                            }
+                                        } else if (profileDraft.restoreShdwUri != null &&
+                                            !profileDraft.restoreShdwPassphrase.isNullOrBlank()
+                                        ) {
+                                            val impResp = ShadowCoreBridge.importBackupShdwStreaming(
+                                                context,
+                                                profileDraft.restoreShdwUri,
+                                                profileDraft.restoreShdwPassphrase,
+                                            )
+                                            if (impResp.optString("status") != "ok") {
+                                                ShadowCoreBridge.lockAndZeroizeNative()
+                                                return@runCatching impResp
                                             }
                                         } else if (!profileDraft.restoreShdwB64.isNullOrBlank() &&
                                             !profileDraft.restoreShdwPassphrase.isNullOrBlank()
@@ -859,6 +943,7 @@ fun ShadowAppRoot(
                                     duressPin?.fill('\u0000')
                                     hiddenPin?.fill('\u0000')
                                     panicPin?.fill('\u0000')
+                                    fido2Secret?.fill(0)
                                     JSONObject()
                                         .put("status", "error")
                                         .put("code", "KEYSTORE_ERROR")
@@ -885,12 +970,13 @@ fun ShadowAppRoot(
                 return@Surface
             }
 
-            // 3. Clean Modern PIN Lock Screen (Off-Main-Thread Argon2id + Active Threat Shield!)
+            // 3. Clean Modern Lock Screen (Zero-IME Passphrase + FIDO2 + StrongBox Biometric + Active Threat Shield!)
             if (!unlocked) {
                 VaultLockScreen(
                     errorMessage = authError,
                     isBusy = authBusy,
                     threatReport = threatReport,
+                    onOpenBlindCourier = { showBlindCourierOverlay = true },
                     onUnlockAttempt = { pinChars ->
                         if (authBusy) return@VaultLockScreen
                         authBusy = true
@@ -899,6 +985,12 @@ fun ShadowAppRoot(
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
                                 runCatching {
                                     VaultSessionManager.awaitPendingLocksForUnlock()
+                                    val slabMib = org.shadow.app.security.EncryptedShieldPrefs.getInt(
+                                        context,
+                                        "vault_slab_mib",
+                                        StealthStorageConfig.defaultSlabMib.toInt()
+                                    ).toLong()
+                                    ShadowCoreBridge.configureStealthStorage(StealthStorageConfig.containerFileName, slabMib)
                                     val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
                                     ShadowCoreBridge.unlockVaultChars(
                                         vaultDir = vaultDir,
@@ -933,7 +1025,7 @@ fun ShadowAppRoot(
                                     )
                                 }
                                 else -> {
-                                    authError = trEnNow("PIN kodu hatalı. Lütfen tekrar deneyin.", "Incorrect PIN or passphrase. Please try again.")
+                                    authError = trEnNow("Parola veya PIN hatalı. Lütfen tekrar deneyin.", "Incorrect PIN or passphrase. Please try again.")
                                 }
                             }
                         }
@@ -950,6 +1042,12 @@ fun ShadowAppRoot(
                             val resp = withContext(ShadowDispatchers.CryptoIo) {
                                 runCatching {
                                     VaultSessionManager.awaitPendingLocksForUnlock()
+                                    val slabMib = org.shadow.app.security.EncryptedShieldPrefs.getInt(
+                                        context,
+                                        "vault_slab_mib",
+                                        StealthStorageConfig.defaultSlabMib.toInt()
+                                    ).toLong()
+                                    ShadowCoreBridge.configureStealthStorage(StealthStorageConfig.containerFileName, slabMib)
                                     val hwPepper = HardwareKeystore.getOrCreateHardwarePepper(context)
                                     ShadowCoreBridge.unlockVaultWithFido2Chars(
                                         vaultDir = vaultDir,
@@ -980,7 +1078,115 @@ fun ShadowAppRoot(
                                     unlocked = false
                                 }
                                 else -> {
-                                    authError = trEnNow("PIN veya FIDO2 donanım faktörü hatalı.", "Incorrect PIN or FIDO2 hardware factor.")
+                                    authError = trEnNow("Parola veya FIDO2 donanım faktörü hatalı.", "Incorrect passphrase or FIDO2 hardware factor.")
+                                }
+                            }
+                        }
+                    },
+                    onUnlockWithAuthCipherAttempt = { pinChars, authCipher, fido2Secret ->
+                        if (authBusy) {
+                            pinChars.fill('\u0000')
+                            fido2Secret?.fill(0)
+                            return@VaultLockScreen
+                        }
+                        authBusy = true
+                        authError = null
+                        scope.launch {
+                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                runCatching {
+                                    VaultSessionManager.awaitPendingLocksForUnlock()
+                                    val slabMib = org.shadow.app.security.EncryptedShieldPrefs.getInt(
+                                        context,
+                                        "vault_slab_mib",
+                                        StealthStorageConfig.defaultSlabMib.toInt()
+                                    ).toLong()
+                                    ShadowCoreBridge.configureStealthStorage(StealthStorageConfig.containerFileName, slabMib)
+                                        val hwPepper = HardwareKeystore.openPepperWithAuthCipher(context, authCipher)
+                                            ?: throw SecurityException("StrongBox biometric pepper decryption failed")
+                                        ShadowCoreBridge.unlockVaultWithFido2Chars(
+                                            vaultDir = vaultDir,
+                                            pin = pinChars,
+                                            hardwarePepper = hwPepper,
+                                            fido2Secret = fido2Secret,
+                                            fastKdfDev = false,
+                                        )
+                                }.getOrElse { ex ->
+                                    pinChars.fill('\u0000')
+                                    fido2Secret?.fill(0)
+                                    JSONObject()
+                                        .put("status", "error")
+                                        .put("code", "KEYSTORE_ERROR")
+                                        .put("message", ex.message ?: "StrongBox auth error")
+                                }
+                            }
+                            authBusy = false
+                            when {
+                                resp.optString("status") == "ok" -> {
+                                    VaultSessionManager.markUnlocked()
+                                    unlocked = true
+                                    launchCryptoRefresh()
+                                }
+                                resp.optString("code") == "VAULT_PANIC_WIPED" -> {
+                                    VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
+                                    isVaultInitialized = false
+                                    unlocked = false
+                                }
+                                else -> {
+                                    authError = trEnNow("Parola veya StrongBox biyometrik doğrulama başarısız.", "Passphrase or StrongBox biometric unlock failed.")
+                                }
+                            }
+                        }
+                    },
+                    onUnlockWithRecoveredPepperAttempt = { pinChars, recoveredPepper, fido2Secret ->
+                        if (authBusy) {
+                            pinChars.fill('\u0000')
+                            recoveredPepper.fill(0)
+                            fido2Secret?.fill(0)
+                            return@VaultLockScreen
+                        }
+                        authBusy = true
+                        authError = null
+                        scope.launch {
+                            val resp = withContext(ShadowDispatchers.CryptoIo) {
+                                runCatching {
+                                    VaultSessionManager.awaitPendingLocksForUnlock()
+                                    val slabMib = org.shadow.app.security.EncryptedShieldPrefs.getInt(
+                                        context,
+                                        "vault_slab_mib",
+                                        StealthStorageConfig.defaultSlabMib.toInt()
+                                    ).toLong()
+                                    ShadowCoreBridge.configureStealthStorage(StealthStorageConfig.containerFileName, slabMib)
+                                    ShadowCoreBridge.unlockVaultWithFido2Chars(
+                                        vaultDir = vaultDir,
+                                        pin = pinChars,
+                                        hardwarePepper = recoveredPepper,
+                                        fido2Secret = fido2Secret,
+                                        fastKdfDev = false,
+                                    )
+                                }.getOrElse { ex ->
+                                    pinChars.fill('\u0000')
+                                    recoveredPepper.fill(0)
+                                    fido2Secret?.fill(0)
+                                    JSONObject()
+                                        .put("status", "error")
+                                        .put("code", "KEYSTORE_ERROR")
+                                        .put("message", ex.message ?: "Recovery unlock error")
+                                }
+                            }
+                            authBusy = false
+                            when {
+                                resp.optString("status") == "ok" -> {
+                                    VaultSessionManager.markUnlocked()
+                                    unlocked = true
+                                    launchCryptoRefresh()
+                                }
+                                resp.optString("code") == "VAULT_PANIC_WIPED" -> {
+                                    VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
+                                    isVaultInitialized = false
+                                    unlocked = false
+                                }
+                                else -> {
+                                    authError = trEnNow("Parola veya kurtarma faktörü hatalı.", "Passphrase or recovery factor failed.")
                                 }
                             }
                         }
@@ -1019,12 +1225,29 @@ fun ShadowAppRoot(
                                 muted = false,
                                 voiceAnonymized = selfProfile.voiceAnonymizerDefault,
                                 speakerOn = false,
+                                transportRttMs = networkHud.estimatedRttMs,
                             )
                             MixnetForegroundService.promoteForVoiceCall(context)
                             AudioCbrEngine.requestVoiceFocus(context, isCall = true)
                             AudioCbrEngine.setSpeakerphone(context, false)
                             activeCallPttTx = false
-                            AudioCbrEngine.startLiveMixnetCbrLoop(scope, pendingIncoming.callIdHex) {
+                            val acceptedCallId = pendingIncoming.callIdHex
+                            AudioCbrEngine.startLiveMixnetCbrLoop(
+                                scope = scope,
+                                callIdHex = acceptedCallId,
+                                onRemoteCallEnded = {
+                                    scope.launch(Dispatchers.Main) {
+                                        if (activeCall?.callIdHex == acceptedCallId) {
+                                            AudioCbrEngine.stopLiveMixnetCbrLoop()
+                                            AudioCbrEngine.resetAudioRouting(context)
+                                            MixnetForegroundService.demoteAfterVoiceCall(context)
+                                            activeCall = null
+                                            activeCallPttTx = false
+                                            launchCryptoRefresh()
+                                        }
+                                    }
+                                },
+                            ) {
                                 val c = activeCall
                                 c == null || c.muted || (c.pttMode && !activeCallPttTx)
                             }
@@ -1095,7 +1318,11 @@ fun ShadowAppRoot(
                             },
                             title = {
                                 Text(
-                                    text = if (expertOverlay == ExpertOverlay.NetworkSettings) trEnNow("Gelişmiş Ağ & Kasa", "Advanced Network & Vault") else trEnNow("Piristu Kalkan", "Piristu Shield"),
+                                    text = if (expertOverlay == ExpertOverlay.NetworkSettings) {
+                                        trEnNow("Gelişmiş Ağ & Kasa", "Advanced Network & Vault")
+                                    } else {
+                                        trEnNow("${StealthStorageConfig.brandName()} Kalkan", "${StealthStorageConfig.brandName()} Shield")
+                                    },
                                     fontWeight = FontWeight.Bold,
                                 )
                             },
@@ -1134,6 +1361,10 @@ fun ShadowAppRoot(
                                 onRemoteKillPillExecuted = {
                                     expertOverlay = ExpertOverlay.None
                                     VaultSessionManager.triggerEmergencyPanicWipeAsync(context)
+                                },
+                                onOpenAirGapCourier = {
+                                    expertOverlay = ExpertOverlay.None
+                                    showBlindCourierOverlay = true
                                 },
                                 onRefreshStatus = { launchCryptoRefresh() },
                             )
@@ -1474,7 +1705,7 @@ fun ShadowAppRoot(
                         launchCryptoRefresh { ShadowCoreBridge.sendSharedContact(currentConv.idHex, name, uri) }
                     },
                     onAcceptInviteFromBubble = { rawUri, _ ->
-                        if (rawUri.startsWith("shadow://contact/", ignoreCase = true)) {
+                        if (rawUri.startsWith(StealthStorageConfig.legacyContactRefPrefix, ignoreCase = true)) {
                             org.shadow.app.security.ClipboardGuard.copySensitive(
                                 context,
                                 trEnNow("Kişi Doğrulama Parmak İzi", "Contact Verification Fingerprint"),
@@ -1482,8 +1713,8 @@ fun ShadowAppRoot(
                             )
                             showUserToast(
                                 trEnNow(
-                                    "Kişi doğrulama referansı panoya kopyalandı. Doğrudan eklemek için kişinin kendi Piristu davet bağlantısını kullanın.",
-                                    "Contact verification reference copied. To add directly, ask that person for their own Piristu invite link."
+                                    "Kişi doğrulama referansı panoya kopyalandı. Doğrudan eklemek için kişinin kendi davet bağlantısını kullanın.",
+                                    "Contact verification reference copied. To add directly, ask that person for their own invite link."
                                 )
                             )
                         } else {
@@ -1878,7 +2109,7 @@ fun ShadowAppRoot(
 
             if (openScannerDirectlyFromProfile) {
                 org.shadow.app.ui.components.QrCodeScannerOverlay(
-                    title = trEnNow("Piristu QR Kodunu Tara", "Scan Piristu QR Code"),
+                    title = trEnNow("QR Kodunu Tara", "Scan QR Code"),
                     onPasteLinkManually = {
                         openScannerDirectlyFromProfile = false
                         selectedTab = 3

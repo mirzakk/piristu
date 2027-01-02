@@ -52,8 +52,10 @@ import org.shadow.app.bridge.UiNetworkHud
 import org.shadow.app.security.AppCamouflageManager
 import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.DeviceSecurityShield
+import org.shadow.app.security.PrivateSpaceShield
 import org.shadow.app.security.ShadowDebugTrace
 import org.shadow.app.security.ShadowDispatchers
+import org.shadow.app.security.StealthStorageConfig
 import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.LocalShadowLang
 import org.shadow.app.ui.camouflage.CamouflagePracticeDialog
@@ -91,6 +93,8 @@ fun ParanoiaSettingsScreen(
     var camoStatus by remember { mutableStateOf<String?>(null) }
     var camoIsError by remember { mutableStateOf(false) }
     var usbWipeLocked by remember { mutableStateOf(DeviceSecurityShield.isUsbWipeWhenLockedEnabled(context)) }
+    var hardKillOnLock by remember { mutableStateOf(VaultSessionManager.isHardKillOnLockEnabled(context)) }
+    var strictTamper by remember { mutableStateOf(DeviceSecurityShield.isStrictTamperEnforcementEnabled(context)) }
     var memlockStatus by remember { mutableStateOf(UiMemlockStatus()) }
 
     // Multi-replica shadow-box lines: `host:port|public_id_b64|pow_bits` (one per line)
@@ -123,24 +127,12 @@ fun ParanoiaSettingsScreen(
             val pass = backupPassphrase
             backupPassphrase = ""
             scope.launch {
-                val resp = withContext(ShadowDispatchers.CryptoIo) {
-                    ShadowCoreBridge.exportBackupShdw(pass)
+                val resp = withContext(ShadowDispatchers.NetworkSyncIo) {
+                    ShadowCoreBridge.exportBackupShdwStreaming(context, uri, pass)
                 }
-                val b64 = resp.optJSONObject("data")?.optString("backup_b64").orEmpty()
-                if (resp.optString("status") == "ok" && b64.isNotBlank()) {
-                    val saved = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val decoded = Base64.decode(b64, Base64.DEFAULT)
-                            try {
-                                context.contentResolver.openOutputStream(uri)?.use { it.write(decoded) } != null
-                            } finally {
-                                decoded.fill(0)
-                            }
-                        }.getOrDefault(false)
-                    }
-                    backupIsError = !saved
-                    backupStatus = if (saved) trEnLang(lang, "Şifreli .shdw yedeği kaydedildi.", "Encrypted .shdw backup saved.")
-                    else trEnLang(lang, "Yedek dosyası yazılamadı.", "Could not write backup file.")
+                if (resp.optString("status") == "ok") {
+                    backupIsError = false
+                    backupStatus = trEnLang(lang, "✓ Şifreli .shdw yedeği 64 KiB akışla kaydedildi.", "✓ Encrypted .shdw backup streamed (64 KiB).")
                 } else {
                     backupIsError = true
                     backupStatus = resp.optString("message", "Export error")
@@ -157,43 +149,16 @@ fun ParanoiaSettingsScreen(
             val pass = backupPassphrase
             backupPassphrase = ""
             scope.launch {
-                val contentB64 = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { stream ->
-                            val out = ByteArrayOutputStream()
-                            val buf = ByteArray(16_384)
-                            var total = 0
-                            while (true) {
-                                val n = stream.read(buf)
-                                if (n <= 0) break
-                                total += n
-                                if (total > 64 * 1024 * 1024) return@use null
-                                out.write(buf, 0, n)
-                            }
-                            val raw = out.toByteArray()
-                            try {
-                                Base64.encodeToString(raw, Base64.NO_WRAP)
-                            } finally {
-                                raw.fill(0)
-                            }
-                        }
-                    }.getOrNull()
+                val resp = withContext(ShadowDispatchers.NetworkSyncIo) {
+                    ShadowCoreBridge.importBackupShdwStreaming(context, uri, pass)
                 }
-                if (contentB64.isNullOrBlank()) {
-                    backupIsError = true
-                    backupStatus = trEnLang(lang, "Yedek dosyası okunamadı veya 64 MB sınırını aşıyor.", "Backup file could not be read or exceeds 64 MB limit.")
+                if (resp.optString("status") == "ok") {
+                    backupIsError = false
+                    backupStatus = trEnLang(lang, "✓ Yedek 64 KiB akışla doğrulandı, geri yüklendi ve oturum yenileme kuyruğa alındı!", "✓ Backup streamed, verified, restored & ratchet auto-resync queued!")
+                    onNetworkConfigChanged()
                 } else {
-                    val resp = withContext(ShadowDispatchers.CryptoIo) {
-                        ShadowCoreBridge.importBackupShdw(contentB64, pass)
-                    }
-                    if (resp.optString("status") == "ok") {
-                        backupIsError = false
-                        backupStatus = trEnLang(lang, "Yedek doğrulandı ve geri yüklendi!", "Backup verified & restored!")
-                        onNetworkConfigChanged()
-                    } else {
-                        backupIsError = true
-                        backupStatus = resp.optString("message", "Import failed")
-                    }
+                    backupIsError = true
+                    backupStatus = resp.optString("message", "Import failed")
                 }
             }
         }
@@ -254,7 +219,28 @@ fun ParanoiaSettingsScreen(
                         delegatePubB64 = delObj.optString("pub", delegatePubB64)
                     }
                     if (json.has("pow_bits")) defaultPowBits = json.optInt("pow_bits", 4).toString()
-                    if (json.has("dpi_mode")) selectedDpi = json.optString("dpi_mode", selectedDpi)
+                    if (json.has("dpi_mode")) {
+                        val rawDpi = json.optString("dpi_mode", selectedDpi).trim()
+                        if (rawDpi.equals("none", ignoreCase = true) ||
+                            rawDpi.equals("off", ignoreCase = true) ||
+                            rawDpi.equals("disabled", ignoreCase = true)
+                        ) {
+                            selectedDpi = "None"
+                            enableDpiWrapper = false
+                        } else if (rawDpi.isNotBlank()) {
+                            selectedDpi = rawDpi
+                            enableDpiWrapper = true
+                        }
+                    }
+                    if (json.has("enable_dpi_wrapper")) {
+                        enableDpiWrapper = json.optBoolean("enable_dpi_wrapper", enableDpiWrapper)
+                    }
+                    if (json.has("enable_background_cover")) {
+                        enableBgCover = json.optBoolean("enable_background_cover", enableBgCover)
+                    }
+                    if (json.has("enable_pir_omr")) {
+                        enablePirOmr = json.optBoolean("enable_pir_omr", enablePirOmr)
+                    }
                     liveNetIsError = false
                     liveNetStatus = trEnLang(
                         lang,
@@ -302,8 +288,24 @@ fun ParanoiaSettingsScreen(
                     Text("Hop ${idx + 1}: $hop", color = ShadowColors.TextPrimary, fontSize = 11.sp)
                 }
                 Text(
-                    text = "DPI: ${hud.dpiMode} · Delegate: ${if (hud.delegateActive) "ON" else "OFF"} · PIR/OMR: ${if (hud.pirOmrEnabled) "ON" else "OFF"} · mlockall: ${if (memlockStatus.mlockallLocked) "LOCKED" else "BEST-EFFORT"} · dumpable=0: ${memlockStatus.dumpableDisabled}",
+                    text = "DPI: ${hud.dpiMode} · Delegate: ${if (hud.delegateActive) "ON" else "OFF"} · PIR/OMR: ${if (hud.pirOmrEnabled) "ON" else "OFF"} · RTT: ~${hud.estimatedRttMs} ms · mlockall: ${if (memlockStatus.mlockallLocked) "LOCKED" else "BEST-EFFORT"} · dumpable=0: ${memlockStatus.dumpableDisabled}",
                     color = ShadowColors.TextMuted,
+                    fontSize = 10.sp
+                )
+                val adaptiveBudget = remember(context) {
+                    org.shadow.app.service.AdaptiveTrafficPolicy.evaluate(context, lockedSpooler = false)
+                }
+                val tierLabel = when (adaptiveBudget.tier) {
+                    org.shadow.app.service.TrafficBudgetTier.WIFI_OR_CHARGING -> trEn("Wi-Fi / Şarjda", "Wi-Fi / Charging")
+                    org.shadow.app.service.TrafficBudgetTier.BATTERY_CELLULAR -> trEn("Pil + Hücresel", "Battery + Cellular")
+                    org.shadow.app.service.TrafficBudgetTier.POWER_SAVER_OR_LOCKED -> trEn("Pil Tasarrufu / Kilitli", "Power Saver / Locked")
+                }
+                Text(
+                    text = trEn(
+                        "Uyarlanabilir Pil Bütçesi ($tierLabel): Cover ${adaptiveBudget.coverIntervalSecs} sn · Poll ${adaptiveBudget.pollIntervalMs / 1000.0} sn · ~${adaptiveBudget.estimatedMbPerHour} MB/saat",
+                        "Adaptive Battery Budget ($tierLabel): Cover ${adaptiveBudget.coverIntervalSecs}s · Poll ${adaptiveBudget.pollIntervalMs / 1000.0}s · ~${adaptiveBudget.estimatedMbPerHour} MB/h"
+                    ),
+                    color = ShadowColors.QuantumCyan,
                     fontSize = 10.sp
                 )
             }
@@ -578,7 +580,7 @@ fun ParanoiaSettingsScreen(
                                         onNetworkConfigChanged()
                                     }
                                     camoIsError = false
-                                    camoStatus = trEnLang(lang, "✓ Piristu normal görünümüne dönüldü.", "✓ Restored normal Piristu launcher appearance.")
+                                    camoStatus = trEnLang(lang, "✓ ${StealthStorageConfig.brandName()} normal görünümüne dönüldü.", "✓ Restored normal ${StealthStorageConfig.brandName()} launcher appearance.")
                                 } else {
                                     camoWizardTarget = mode
                                 }
@@ -625,6 +627,46 @@ fun ParanoiaSettingsScreen(
                         }
                     )
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        trEn("Kilitte Süreç Öldür (ART Heap Sıfır-Kalıntı)", "Hard-Kill Lock (ART Heap Zero-Residue)"),
+                        color = ShadowColors.TextPrimary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = hardKillOnLock,
+                        onCheckedChange = { enabled ->
+                            hardKillOnLock = enabled
+                            VaultSessionManager.setHardKillOnLockEnabled(context, enabled)
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        trEn("Sürekli Müdahale Koruması (15sn Hard-Kill)", "Strict Continuous Tamper Hard-Kill (15s)"),
+                        color = ShadowColors.TextPrimary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = strictTamper,
+                        onCheckedChange = { enabled ->
+                            strictTamper = enabled
+                            DeviceSecurityShield.setStrictTamperEnforcementEnabled(context, enabled)
+                        }
+                    )
+                }
             }
         }
 
@@ -643,7 +685,7 @@ fun ParanoiaSettingsScreen(
                     OutlinedButton(
                         onClick = {
                             VaultSessionManager.markSystemPickerLaunched()
-                            shdwExportLauncher.launch("piristu-backup.shdw")
+                            shdwExportLauncher.launch(if (StealthStorageConfig.isChameleonBuild) "vault-backup.bin" else "piristu-backup.shdw")
                         },
                         enabled = backupPassphrase.length >= 6,
                         modifier = Modifier.weight(1f)
@@ -742,8 +784,8 @@ fun ParanoiaSettingsScreen(
                 camoIsError = false
                 camoStatus = trEnLang(
                     lang,
-                    "✓ Test başarılı! Gerçek kilit ekranında aynı girişle Piristu açılacaktır.",
-                    "✓ Practice passed! The same input will unlock Piristu from the real decoy screen.",
+                    "✓ Test başarılı! Gerçek kilit ekranında aynı girişle ${StealthStorageConfig.brandName()} açılacaktır.",
+                    "✓ Practice passed! The same input will unlock ${StealthStorageConfig.brandName()} from the real decoy screen.",
                 )
             },
         )

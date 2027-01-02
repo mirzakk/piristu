@@ -11,6 +11,12 @@ workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Chameleon zero-brand build: omit legacy `Java_org_shadow_*` symbols and expose ONLY `JNI_OnLoad`/`JNI_OnUnload`
+# using dynamic `RegisterNatives` into neutral `com/localtools/core/{CoreEngine,MediaWorker}`!
+chameleon_symbols = []
+
 [dependencies]
 base64.workspace = true
 jni.workspace = true
@@ -22,6 +28,7 @@ shadow-aont.workspace = true
 shadow-cdr.workspace = true
 shadow-core.workspace = true
 shadow-crypto.workspace = true
+shadow-ctap2.workspace = true
 shadow-directory.workspace = true
 shadow-media.workspace = true
 shadow-memlock.workspace = true

@@ -654,6 +654,14 @@ struct EpochKeyScheduleOut {
     confirmation_tag: [u8; 32],
 }
 
+/// Pairwise-secret DC-Net seeds derived from MLS leaf X25519 ECDH bound to current epoch (`D1a`).
+pub type DcNetPairwiseSeedBundle = (
+    usize,
+    Vec<u32>,
+    Vec<[u8; 32]>,
+    Vec<(usize, SecretBytes<32>)>,
+);
+
 impl PqMlsGroupState {
     /// Create a brand-new `TreeKEM` PQ-MLS group with the caller as Owner (leaf 0).
     pub fn create_new(
@@ -775,6 +783,62 @@ impl PqMlsGroupState {
     /// Return the dedicated epoch commit/proposal wrap key (`MLS-04`: strictly separate from app message keys!).
     pub fn current_epoch_secret_key(&self) -> SecretBytes<32> {
         self.commit_wrap_key.clone()
+    }
+
+    /// Derive true pairwise-secret DC-Net seeds for all active group members (`3..=16`) using
+    /// per-pair contributory X25519 ECDH between leaf keys bound to the current PQ-MLS epoch!
+    /// Returns `(my_member_idx, sorted_leaf_indices, sorted_member_vks, pairwise_seeds)`.
+    pub fn derive_dcnet_pairwise_seeds(
+        &self,
+        round_id: u64,
+    ) -> Result<DcNetPairwiseSeedBundle, ShadowError> {
+        let mut sorted: Vec<_> = self.members.iter().collect();
+        sorted.sort_by_key(|(leaf, _)| **leaf);
+        let n = sorted.len();
+        if !(3..=16).contains(&n) {
+            return Err(ShadowError::Group(
+                "over-the-network group DC-Net requires 3..=16 active members".into(),
+            ));
+        }
+        let my_pos = sorted
+            .iter()
+            .position(|(leaf, _)| **leaf == self.self_leaf_index)
+            .ok_or_else(|| ShadowError::Group("self leaf missing from MLS group".into()))?;
+        let my_export = self.self_leaf_keypair.export_for_vault();
+        let my_vk = sorted[my_pos].1.verifying_key;
+
+        let sorted_leaves: Vec<u32> = sorted.iter().map(|(l, _)| **l).collect();
+        let sorted_vks: Vec<[u8; 32]> = sorted.iter().map(|(_, m)| m.verifying_key).collect();
+        let mut seeds = Vec::with_capacity(n - 1);
+
+        for (pos, (_, peer)) in sorted.iter().enumerate() {
+            if pos == my_pos {
+                continue;
+            }
+            let dh = crate::kem::contributory_x25519_dh(
+                &my_export.x25519_secret,
+                &peer.leaf_hybrid_pk.x25519,
+            )?;
+            let (lo_vk, hi_vk) = if my_vk <= peer.verifying_key {
+                (&my_vk, &peer.verifying_key)
+            } else {
+                (&peer.verifying_key, &my_vk)
+            };
+            let seed = dual_prf_combine_parts(
+                "SHADOW-GROUP-DCNET-PAIR-SEED-v1",
+                &[
+                    dh.as_bytes(),
+                    self.commit_wrap_key.as_bytes(),
+                    &self.group_id.0,
+                    &self.epoch.to_be_bytes(),
+                    &round_id.to_be_bytes(),
+                    lo_vk,
+                    hi_vk,
+                ],
+            );
+            seeds.push((pos, seed));
+        }
+        Ok((my_pos, sorted_leaves, sorted_vks, seeds))
     }
 
     /// Seal a `PqMlsCommit` under the pre-commit epoch's dedicated `commit_wrap_key`.

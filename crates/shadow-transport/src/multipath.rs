@@ -165,6 +165,111 @@ impl FivePlaneSplitRouter {
         self.dispatch_split_3_of_5_blinded(&ep_secret, 0, target_epoch, envelope)
     }
 
+    /// Adaptive Verifiable `(k, m)` Splitting (`K1` FIX — eliminates `(3, 5)` live WAN blackholes!):
+    /// - Filters `verified_ready_planes` strictly to planes currently healthy in `CanaryMonitor`.
+    /// - When `m >= 3` verified-ready healthy planes exist: evaluates the `(3, 5)` Shamir+AONT
+    ///   polynomial and dispatches each plane's canonical `share_x = (plane as u8) + 1` share ONLY
+    ///   to those `m` verified-ready planes (never dropping required shares into unready/dead planes!).
+    /// - When `m == 1 || m == 2`: replicates the full outer-AEAD sealed `WireEnvelope` as `threshold_k = 1`
+    ///   shares across all `m` verified-ready planes so 0 messages are ever blackholed!
+    pub fn dispatch_split_adaptive_blinded(
+        &mut self,
+        session_plane_secret: &SecretBytes<32>,
+        epoch_counter: u64,
+        target_epoch: BlindedEpochId,
+        envelope: &WireEnvelope,
+        verified_ready_planes: &[DisjointNetworkPlane],
+    ) -> Result<(u8, usize), ShadowError> {
+        let _ = self.canary.evaluate_active_attacks();
+        let mut eligible: Vec<DisjointNetworkPlane> = Vec::new();
+        for &plane in verified_ready_planes {
+            if self.canary.is_plane_healthy(plane) && !eligible.contains(&plane) {
+                eligible.push(plane);
+            }
+        }
+        if eligible.is_empty() {
+            return Err(ShadowError::Transport(
+                "no verified-ready healthy network planes available for adaptive dispatch".into(),
+            ));
+        }
+
+        if eligible.len() >= 3 {
+            let shares = split_multi_network_blinded(
+                envelope.as_bytes(),
+                3,
+                5,
+                session_plane_secret.as_bytes(),
+                epoch_counter,
+            )?;
+            let mut dispatched = 0usize;
+            for plane in &eligible {
+                let idx = usize::from(*plane as u8);
+                let Some(share) = shares.get(idx).cloned() else {
+                    continue;
+                };
+                if let Some(transport) = self.plane_transports.get(plane) {
+                    if transport.send_share(target_epoch, share).is_ok() {
+                        dispatched += 1;
+                    } else {
+                        self.canary.report_poisoned_plane(*plane);
+                    }
+                } else {
+                    self.push_local_share(*plane, target_epoch, share);
+                    dispatched += 1;
+                }
+            }
+            if dispatched >= 3 {
+                return Ok((3, dispatched));
+            }
+            // Fallback to k=1 replication across any remaining healthy ready planes if a send failed
+            // mid-flight so the envelope is NEVER lost into an unrecoverable `< 3` share hole!
+        }
+
+        let mut replicated = 0usize;
+        for plane in eligible {
+            if !self.canary.is_plane_healthy(plane) {
+                continue;
+            }
+            let rep_share = NetworkShare {
+                plane_blinded_tag: target_epoch.0,
+                share_x: (plane as u8) + 1,
+                threshold_k: 1,
+                y_bytes: envelope.as_bytes().to_vec(),
+            };
+            if let Some(transport) = self.plane_transports.get(&plane) {
+                if transport.send_share(target_epoch, rep_share).is_ok() {
+                    replicated += 1;
+                }
+            } else {
+                self.push_local_share(plane, target_epoch, rep_share);
+                replicated += 1;
+            }
+        }
+        if replicated == 0 {
+            return Err(ShadowError::Transport(
+                "adaptive fallback replication failed on all verified-ready planes".into(),
+            ));
+        }
+        Ok((1, replicated))
+    }
+
+    /// Convenience wrapper for `dispatch_split_adaptive_blinded` using `target_epoch` as blinding key.
+    pub fn dispatch_split_adaptive(
+        &mut self,
+        target_epoch: BlindedEpochId,
+        envelope: &WireEnvelope,
+        verified_ready_planes: &[DisjointNetworkPlane],
+    ) -> Result<(u8, usize), ShadowError> {
+        let ep_secret = SecretBytes::from_array(target_epoch.0);
+        self.dispatch_split_adaptive_blinded(
+            &ep_secret,
+            0,
+            target_epoch,
+            envelope,
+            verified_ready_planes,
+        )
+    }
+
     /// Deliver an externally received share for `(plane, target_epoch)` into the bounded staging queue,
     /// enforcing Byzantine anti-slander `share.share_x == (plane as u8) + 1` validation upfront.
     pub fn ingest_external_share(
@@ -271,6 +376,25 @@ impl FivePlaneSplitRouter {
         target_epoch: &BlindedEpochId,
     ) -> Result<Option<WireEnvelope>, ShadowError> {
         self.pull_and_verify_plane_transports(target_epoch);
+
+        // 0. Fast-path: if any healthy plane delivered a k=1 replicated outer-AEAD cell (adaptive
+        //    1-of-1 / 1-of-2 fallback), consume and return it cleanly without waiting for 3 planes!
+        for plane in DisjointNetworkPlane::ALL_FIVE {
+            if !self.canary.is_plane_healthy(plane) {
+                continue;
+            }
+            if let Some(q) = self.plane_queues.get_mut(&(plane, *target_epoch))
+                && let Some(front) = q.front()
+                && front.threshold_k == 1
+                && let Ok(env) = WireEnvelope::new_checked(front.y_bytes.clone())
+            {
+                let _ = q.pop_front();
+                if q.is_empty() {
+                    self.plane_queues.remove(&(plane, *target_epoch));
+                }
+                return Ok(Some(env));
+            }
+        }
 
         // 1. Inspect front shares non-destructively: ONLY pop & quarantine entries whose share_x
         //    mismatches their delivering plane (forged slander), preserving all valid front shares!

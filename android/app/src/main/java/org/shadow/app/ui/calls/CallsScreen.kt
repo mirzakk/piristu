@@ -103,6 +103,7 @@ data class ActiveCallUiState(
     val muted: Boolean,
     val voiceAnonymized: Boolean,
     val speakerOn: Boolean = false,
+    val transportRttMs: Int = 0,
 )
 
 /**
@@ -393,6 +394,41 @@ fun MixnetVoiceCallScreen(
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                         )
+                    }
+                }
+                if (activeCall.transportRttMs > 0) {
+                    val highLatency = activeCall.transportRttMs > 1_500
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (highLatency) Color(0xFFF59E0B).copy(alpha = 0.20f) else Color.White.copy(alpha = 0.08f),
+                    ) {
+                        Text(
+                            text = trEnNow(
+                                "Ağ Gecikmesi: ~${activeCall.transportRttMs} ms",
+                                "Transport Latency: ~${activeCall.transportRttMs} ms"
+                            ),
+                            color = if (highLatency) Color(0xFFFCD34D) else Color(0xFFCBD5E1),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
+                    if (highLatency && !activeCall.pttMode) {
+                        Button(
+                            onClick = onTogglePttMode,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706)),
+                        ) {
+                            Text(
+                                text = trEnNow(
+                                    "Yüksek gecikme — Telsiz (PTT) Moduna Geç",
+                                    "High latency — Switch to Walkie-Talkie (PTT)"
+                                ),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
                 }
             }

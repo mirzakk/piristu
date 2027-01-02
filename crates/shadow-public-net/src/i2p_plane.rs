@@ -257,6 +257,156 @@ async fn verify_samv3_and_generate_destination(
     Ok((pub_dest, priv_dest))
 }
 
+/// Create a live SAMv3 `STYLE=STREAM` session (`SESSION CREATE`) returning the persistent control
+/// stream + session ID + assigned public destination (`K1` real I2P Garlic tunnel support!).
+pub async fn samv3_create_stream_session(
+    sam_addr: SocketAddr,
+    session_id: &str,
+) -> Result<(TcpStream, String), ShadowError> {
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        TcpStream::connect(sam_addr),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("I2P SAMv3 STREAM session TCP timeout".into()))?
+    .map_err(|e| ShadowError::Transport(format!("I2P SAMv3 STREAM session connect: {e}")))?;
+
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(b"HELLO VERSION MIN=3.1 MAX=3.3\n")
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    let mut hello = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reader.read_line(&mut hello),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("SAMv3 STREAM HELLO timeout".into()))?
+    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    if !hello.contains("RESULT=OK") {
+        return Err(ShadowError::Transport(format!(
+            "SAMv3 STREAM HELLO failed: {}",
+            hello.trim()
+        )));
+    }
+
+    let create_cmd = format!(
+        "SESSION CREATE STYLE=STREAM ID={session_id} DESTINATION=TRANSIENT SIGNATURE_TYPE=7\n"
+    );
+    write_half
+        .write_all(create_cmd.as_bytes())
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    let mut sess_reply = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        reader.read_line(&mut sess_reply),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("SAMv3 SESSION CREATE timeout".into()))?
+    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    if !sess_reply.contains("RESULT=OK") {
+        return Err(ShadowError::Transport(format!(
+            "SAMv3 SESSION CREATE rejected: {}",
+            sess_reply.trim()
+        )));
+    }
+    let dest = sess_reply
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("DESTINATION="))
+        .unwrap_or("")
+        .to_string();
+    drop(reader);
+    Ok((stream, dest))
+}
+
+/// Dial an `i2p://<b32_or_dest>` remote I2P Garlic destination via our embedded `emissary-core`
+/// router's live SAMv3 `STREAM CONNECT` protocol (3-hop ML-KEM-1024 NTCP2 I2P tunnel!).
+pub async fn samv3_stream_connect(
+    sam_addr: SocketAddr,
+    session_id: &str,
+    destination: &str,
+) -> Result<TcpStream, ShadowError> {
+    let dest_clean = destination
+        .strip_prefix("i2p://")
+        .unwrap_or(destination)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if dest_clean.is_empty() {
+        return Err(ShadowError::Transport("empty I2P SAMv3 destination".into()));
+    }
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        TcpStream::connect(sam_addr),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("SAMv3 STREAM CONNECT TCP timeout".into()))?
+    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(b"HELLO VERSION MIN=3.1 MAX=3.3\n")
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    let mut hello = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reader.read_line(&mut hello),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("SAMv3 CONNECT HELLO timeout".into()))?
+    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    if !hello.contains("RESULT=OK") {
+        return Err(ShadowError::Transport(
+            "SAMv3 CONNECT HELLO rejected".into(),
+        ));
+    }
+
+    let conn_cmd =
+        format!("STREAM CONNECT ID={session_id} DESTINATION={dest_clean} SILENT=false\n");
+    write_half
+        .write_all(conn_cmd.as_bytes())
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    let mut status_line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        reader.read_line(&mut status_line),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("SAMv3 STREAM CONNECT status timeout".into()))?
+    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    if !status_line.contains("RESULT=OK") {
+        return Err(ShadowError::Transport(format!(
+            "SAMv3 STREAM CONNECT failed: {}",
+            status_line.trim()
+        )));
+    }
+    drop(reader);
+    Ok(stream)
+}
+
 type ConsumedDigestCache = (VecDeque<[u8; 32]>, HashSet<[u8; 32]>);
 
 /// Plane 2: Live Embedded `emissary-core` I2P Hidden Mode + Tor-Proxied Reseed + SAMv3 Garlic Store!
@@ -270,6 +420,8 @@ pub struct I2pHiddenPlane {
     runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     sam_tcp_addr: Arc<Mutex<Option<SocketAddr>>>,
     sam_udp_addr: Arc<Mutex<Option<SocketAddr>>>,
+    sam_session_id: Arc<Mutex<Option<String>>>,
+    sam_control_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     local_dest_pub: Arc<Mutex<Option<String>>>,
     router_running: Arc<AtomicBool>,
     router_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -327,6 +479,8 @@ impl I2pHiddenPlane {
             runtime_handle: Mutex::new(None),
             sam_tcp_addr: Arc::new(Mutex::new(None)),
             sam_udp_addr: Arc::new(Mutex::new(None)),
+            sam_session_id: Arc::new(Mutex::new(None)),
+            sam_control_task: Mutex::new(None),
             local_dest_pub: Arc::new(Mutex::new(None)),
             router_running: Arc::new(AtomicBool::new(false)),
             router_task: Mutex::new(None),
@@ -549,18 +703,95 @@ impl I2pHiddenPlane {
                 old.abort();
             }
 
-            // Perform real live SAMv3 handshake & Ed25519 I2P destination generation!
+            // Perform real live SAMv3 handshake & Ed25519 I2P destination generation + STREAM session!
             let (pub_dest, _priv_dest) = verify_samv3_and_generate_destination(sam_tcp).await?;
             *self
                 .local_dest_pub
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(pub_dest);
 
-            let rtt_ms = t0.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
-            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Ready {
-                circuit_hops: 3,
-                rtt_ms,
-            };
+            let mut sid_rand = [0u8; 4];
+            let _ = fill_hybrid_random(&mut sid_rand);
+            let sid = format!(
+                "piristu_i2p_{:02x}{:02x}{:02x}{:02x}",
+                sid_rand[0], sid_rand[1], sid_rand[2], sid_rand[3]
+            );
+            if let Ok((ctrl_stream, _sess_dest)) = samv3_create_stream_session(sam_tcp, &sid).await
+            {
+                *self
+                    .sam_session_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
+                let keepalive = tokio::spawn(async move {
+                    let mut s = ctrl_stream;
+                    let mut b = [0u8; 64];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+                if let Some(old) = self
+                    .sam_control_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(keepalive)
+                {
+                    old.abort();
+                }
+            }
+
+            // K1 HONEST READINESS RULE: NEVER mark Plane 2 `Ready` on live WAN unless at least
+            // one remote I2P Garlic relay (either `i2p://<b32>` via SAMv3 STREAM OR `wss://`/`ws://`)
+            // genuinely passes `VLD0_HELLO` -> `VLD0_READY`! Prevents (3, 5) blackholes!
+            let mut verified_relay = false;
+            let active_sid = self
+                .sam_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for ep in &self.garlic_relay_endpoints {
+                if ep.starts_with("i2p://") {
+                    if let Some(ref s_id) = active_sid
+                        && let Ok(mut i2p_stream) = samv3_stream_connect(sam_tcp, s_id, ep).await
+                        && crate::veilid_plane::VeilidDhtWssPlane::verify_vld0_hello_on_stream(
+                            &mut i2p_stream,
+                            ep.strip_prefix("i2p://").unwrap_or("i2p.local"),
+                            "/ws",
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        verified_relay = true;
+                        break;
+                    }
+                } else if crate::veilid_plane::VeilidDhtWssPlane::probe_vld0_url(ep)
+                    .await
+                    .is_ok()
+                {
+                    verified_relay = true;
+                    break;
+                }
+            }
+
+            if verified_relay {
+                let rtt_ms = t0.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    PlaneBootstrapState::Ready {
+                        circuit_hops: 3,
+                        rtt_ms,
+                    };
+            } else {
+                let reason = if self.garlic_relay_endpoints.is_empty() {
+                    "I2P Hidden SAMv3 online; configure an I2P Garlic relay to route WAN shares"
+                        .to_string()
+                } else {
+                    "I2P Hidden SAMv3 online, but configured Garlic relays failed VLD0_HELLO"
+                        .to_string()
+                };
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    PlaneBootstrapState::Degraded { reason };
+            }
             Ok(sam_tcp)
         }
         #[cfg(not(feature = "embedded-i2p"))]
@@ -628,12 +859,11 @@ impl I2pHiddenPlane {
                                     verify_samv3_and_generate_destination(sam_addr).await
                             {
                                 *dest_c.lock().unwrap_or_else(|e| e.into_inner()) = Some(pub_dest);
-                                let rtt_ms =
-                                    t0.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+                                let _ = t0;
+                                // K1 Honest Readiness: stay Degraded unless remote Garlic relay is verified!
                                 *state_c.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    PlaneBootstrapState::Ready {
-                                        circuit_hops: 3,
-                                        rtt_ms,
+                                    PlaneBootstrapState::Degraded {
+                                        reason: "I2P Hidden SAMv3 online; awaiting verified Garlic relay".into(),
                                     };
                             }
                         }
@@ -736,7 +966,15 @@ impl PlaneShareTransport for I2pHiddenPlane {
         const MAX_I2P_STORE_KEYS: usize = 4_096;
         let (key, enc_key) = Self::slot_key_and_enc(&target_epoch);
 
-        // Live Garlic dead-drop publish over configured I2P Garlic relay endpoints (non-blocking)!
+        if !self.local_simulation_only && self.garlic_relay_endpoints.is_empty() {
+            // K1 FIX: NEVER silently blackhole live WAN shares into process-local RAM!
+            return Err(ShadowError::Transport(
+                "Plane 2 I2P has no verified remote Garlic relay configured".into(),
+            ));
+        }
+
+        // Live Garlic dead-drop publish over configured I2P Garlic relay endpoints (both `i2p://`
+        // via SAMv3 STREAM CONNECT and `wss://`/`ws://` VLD0 relays, non-blocking)!
         if !self.local_simulation_only
             && !self.garlic_relay_endpoints.is_empty()
             && let Some(rt) = self.resolve_runtime_handle()
@@ -746,20 +984,40 @@ impl PlaneShareTransport for I2pHiddenPlane {
             let key_hex = encode_hex_32(&key);
             let sealed_b64 = B64.encode(&sealed);
             let relays = self.garlic_relay_endpoints.clone();
+            let sam_addr = self.sam_tcp_addr();
+            let sid = self
+                .sam_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             rt.spawn(async move {
                 for url in relays {
-                    let _ = crate::veilid_plane::VeilidDhtWssPlane::rpc_put_slot(
-                        &url,
-                        &key_hex,
-                        0,
-                        &sealed_b64,
-                    )
-                    .await;
+                    if url.starts_with("i2p://") {
+                        if let (Some(addr), Some(s_id)) = (sam_addr, &sid)
+                            && let Ok(mut s) = samv3_stream_connect(addr, s_id, &url).await
+                            && let Ok(fr) = crate::veilid_plane::ws_encode_text_frame(
+                                &serde_json::json!(["VLD0_PUT", key_hex, 0u32, sealed_b64])
+                                    .to_string(),
+                                true,
+                            )
+                        {
+                            let _ = s.write_all(&fr).await;
+                            let _ = s.flush().await;
+                        }
+                    } else {
+                        let _ = crate::veilid_plane::VeilidDhtWssPlane::rpc_put_slot(
+                            &url,
+                            &key_hex,
+                            0,
+                            &sealed_b64,
+                        )
+                        .await;
+                    }
                 }
             });
         }
 
-        if self.local_simulation_only || self.garlic_relay_endpoints.is_empty() {
+        if self.local_simulation_only {
             let mut store = self.local_store.lock().unwrap_or_else(|e| e.into_inner());
             if store.len() >= MAX_I2P_STORE_KEYS
                 && !store.contains_key(&key)
@@ -853,17 +1111,44 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn live_emissary_core_hidden_router_boots_and_answers_samv3_dest_generate() {
+    async fn live_emissary_core_hidden_router_boots_samv3_and_honestly_degrades_without_relay() {
+        // 1. Without a remote Garlic relay: SAMv3 boots & generates destination, state MUST be
+        //    honest `Degraded` (ZERO (3, 5) blackhole!) and send_share MUST NOT drop into RAM!
         let plane = I2pHiddenPlane::new(false, None).unwrap();
         let sam_addr = plane.start_live_embedded_router(Vec::new()).await.unwrap();
         assert_ne!(sam_addr.port(), 0);
         assert!(plane.local_i2p_destination().is_some());
         assert!(matches!(
             plane.status_report().state,
+            PlaneBootstrapState::Degraded { .. }
+        ));
+        let dummy = NetworkShare {
+            plane_blinded_tag: [0x11; 32],
+            share_x: 2,
+            threshold_k: 3,
+            y_bytes: vec![1, 2, 3],
+        };
+        assert!(plane.send_share(BlindedEpochId([0x22; 32]), dummy).is_err());
+
+        // 2. With a real live VLD0 Garlic relay: SAMv3 + VLD0_HELLO succeed -> `Ready { circuit_hops: 3 }`!
+        let (relay_addr, srv) = crate::veilid_plane::spawn_veilid_ws_dht_server("127.0.0.1:0")
+            .await
+            .unwrap();
+        let plane_with_relay =
+            I2pHiddenPlane::new_with_relays(false, vec![format!("ws://{relay_addr}/ws")], None)
+                .unwrap();
+        let sam_addr2 = plane_with_relay
+            .start_live_embedded_router(Vec::new())
+            .await
+            .unwrap();
+        assert_ne!(sam_addr2.port(), 0);
+        assert!(matches!(
+            plane_with_relay.status_report().state,
             PlaneBootstrapState::Ready {
                 circuit_hops: 3,
                 ..
             }
         ));
+        srv.abort();
     }
 }

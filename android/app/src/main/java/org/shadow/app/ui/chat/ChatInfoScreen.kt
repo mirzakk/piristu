@@ -323,6 +323,63 @@ fun ChatInfoScreen(
 
             // Local Nickname & Private Notes Card (Contacts)
             if (contact != null) {
+                var cryptoActionStatus by remember(contact.idHex) { mutableStateOf<String?>(null) }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = if (contact.quadHybridMcElieceVerified) {
+                                trEnNow("🛡️ 4-Aile PQ Doğrulandı (Classic McEliece 6688128f)", "🛡️ 4-Family PQ Verified (Classic McEliece 6688128f)")
+                            } else {
+                                trEnNow("🛡️ 3-Aile Quad-PQXDH Aktif (McEliece Yükseltmeye Hazır)", "🛡️ 3-Family Quad-PQXDH Active (McEliece Upgrade Ready)")
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (contact.quadHybridMcElieceVerified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            if (!contact.quadHybridMcElieceVerified) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            cryptoActionStatus = trEnNow("Classic McEliece 6688128f anahtarı üretilip gönderiliyor...", "Generating & sending Classic McEliece 6688128f key...")
+                                            val r = withContext(ShadowDispatchers.NetworkSyncIo) {
+                                                ShadowCoreBridge.initiateContactMcElieceUpgrade(contact.idHex)
+                                            }
+                                            val chunks = r.optJSONObject("data")?.optInt("chunks_sent", 0) ?: 0
+                                            cryptoActionStatus = if (r.optString("status") == "ok") {
+                                                trEnNow("✓ Classic McEliece 6688128f yükseltmesi başlatıldı ($chunks hücre gönderildi).", "✓ Classic McEliece 6688128f upgrade initiated ($chunks chunks sent).")
+                                            } else {
+                                                r.optString("message", "McEliece upgrade failed")
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(trEnNow("McEliece Yükselt", "Upgrade McEliece"), fontSize = 12.sp) }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val r = withContext(ShadowDispatchers.NetworkSyncIo) {
+                                            ShadowCoreBridge.requestSessionResync(contact.idHex)
+                                        }
+                                        cryptoActionStatus = if (r.optString("status") == "ok") {
+                                            trEnNow("✓ Oturum yenileme (Ratchet Resync) teklifi gönderildi — geçmiş korunur.", "✓ Ratchet Resync offer sent — chat history preserved.")
+                                        } else {
+                                            r.optString("message", "Resync failed")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("Oturumu Yenile", "Resync Session"), fontSize = 12.sp) }
+                        }
+                        cryptoActionStatus?.let { msg ->
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),
@@ -432,7 +489,7 @@ fun ChatInfoScreen(
                                 onClick = {
                                     org.shadow.app.security.ClipboardGuard.copySensitive(
                                         context,
-                                        "Piristu OTP Pad",
+                                        "OTP Pad",
                                         "${otpPadIdHexInput.trim()}|${otpPadB64Input.trim()}"
                                     )
                                     otpStatusText = trEnNow("Pad çifti panoya kopyalandı (eşinize çevrimdışı aktarın).", "Pad pair copied (share with peer out-of-band).")
@@ -589,6 +646,132 @@ fun ChatInfoScreen(
                 }
             }
             if (conversation.isGroup && groupMeta != null) {
+                var dcnetRoundIdText by remember(groupMeta.groupIdHex) { mutableStateOf("1") }
+                var dcnetAnonMsg by remember(groupMeta.groupIdHex) { mutableStateOf("") }
+                var groupProtoStatus by remember(groupMeta.groupIdHex) { mutableStateOf<String?>(null) }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            trEnNow("🛡️ Ağ Üzeri Grup DC-Net & Çoklu Yönetici", "🛡️ Over-the-Network Group DC-Net & Multi-Admin"),
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            trEnNow(
+                                "3–16 üyeli gruplarda kimliği matematiksel olarak gizli anonim yayın yapın (boş bırakırsanız örtü katılımı gönderilir).",
+                                "Broadcast unconditionally anonymous messages across 3–16 members (leave blank to contribute cover traffic)."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.mutedText,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = dcnetRoundIdText,
+                                onValueChange = { dcnetRoundIdText = it.filter(Char::isDigit).take(6) },
+                                label = { Text(trEnNow("Tur #", "Round #")) },
+                                singleLine = true,
+                                modifier = Modifier.width(96.dp),
+                            )
+                            OutlinedTextField(
+                                value = dcnetAnonMsg,
+                                onValueChange = { dcnetAnonMsg = it },
+                                label = { Text(trEnNow("Anonim mesaj (opsiyonel)", "Anonymous msg (optional)")) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                enabled = groupMeta.members.size >= 3,
+                                onClick = {
+                                    val rid = dcnetRoundIdText.toLongOrNull() ?: 1L
+                                    val msg = dcnetAnonMsg.trim().takeIf { it.isNotEmpty() }
+                                    dcnetAnonMsg = ""
+                                    scope.launch {
+                                        val r = withContext(ShadowDispatchers.NetworkSyncIo) {
+                                            ShadowCoreBridge.startGroupDcNetRound(groupMeta.groupIdHex, rid, msg)
+                                        }
+                                        val d = r.optJSONObject("data")
+                                        groupProtoStatus = if (r.optString("status") == "ok" && d != null) {
+                                            val subs = d.optInt("submissions_received", 0)
+                                            val exp = d.optInt("expected_members", 0)
+                                            val done = d.optBoolean("completed", false)
+                                            if (done) {
+                                                trEnNow("✓ DC-Net Tur #$rid tamamlandı ($subs/$exp)!", "✓ DC-Net Round #$rid completed ($subs/$exp)!")
+                                            } else {
+                                                trEnNow("✓ DC-Net Tur #$rid gönderildi ($subs/$exp üye bekleniyor).", "✓ DC-Net Round #$rid sent (waiting $subs/$exp members).")
+                                            }
+                                        } else {
+                                            r.optString("message", "DC-Net failed")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("DC-Net Katıl", "Join DC-Net"), fontSize = 12.sp) }
+                            OutlinedButton(
+                                enabled = groupMeta.members.size >= 3,
+                                onClick = {
+                                    val rid = dcnetRoundIdText.toLongOrNull() ?: 1L
+                                    scope.launch {
+                                        val r = withContext(ShadowDispatchers.NetworkSyncIo) {
+                                            ShadowCoreBridge.getGroupDcNetRoundStatus(groupMeta.groupIdHex, rid)
+                                        }
+                                        val d = r.optJSONObject("data")
+                                        groupProtoStatus = if (r.optString("status") == "ok" && d != null) {
+                                            val resv = d.optInt("reservations_received", 0)
+                                            val subs = d.optInt("submissions_received", 0)
+                                            val exp = d.optInt("expected_members", 0)
+                                            val disr = d.optInt("disruptors_detected", 0)
+                                            val done = d.optBoolean("completed", false)
+                                            val rec = d.optString("recovered_message", "").takeIf { it.isNotBlank() && it != "null" }
+                                            if (done && rec != null) {
+                                                trEnNow(
+                                                    "✓ Tur #$rid çözüldü ($subs/$exp, bozucu=$disr): $rec",
+                                                    "✓ Round #$rid decoded ($subs/$exp, disruptors=$disr): $rec"
+                                                )
+                                            } else if (done) {
+                                                trEnNow(
+                                                    "✓ Tur #$rid tamamlandı ($subs/$exp · yalnızca örtü trafiği, bozucu=$disr).",
+                                                    "✓ Round #$rid complete ($subs/$exp · cover traffic only, disruptors=$disr)."
+                                                )
+                                            } else {
+                                                trEnNow(
+                                                    "Tur #$rid: rezervasyon=$resv/$exp · katılım=$subs/$exp · bozucu=$disr",
+                                                    "Round #$rid: reservations=$resv/$exp · submissions=$subs/$exp · disruptors=$disr"
+                                                )
+                                            }
+                                        } else {
+                                            r.optString("message", "DC-Net status unavailable")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(trEnNow("Tur Durumu", "Round Status"), fontSize = 12.sp) }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val r = withContext(ShadowDispatchers.NetworkSyncIo) {
+                                        ShadowCoreBridge.syncGroupJoinLinksToAdmins(groupMeta.groupIdHex)
+                                    }
+                                    val synced = r.optJSONObject("data")?.optInt("synced_admins", 0) ?: 0
+                                    groupProtoStatus = if (r.optString("status") == "ok") {
+                                        trEnNow("✓ Davet anahtarları $synced yöneticiye eşitlendi (kurucu çevrimdışı kabul aktif).", "✓ Join keys synced to $synced admins (offline-creator admission active).")
+                                    } else {
+                                        r.optString("message", "Admin sync failed")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("Yönetici Davet Anahtarlarını Eşitle", "Sync Admin Join Keys"), fontSize = 12.sp) }
+                        groupProtoStatus?.let { st ->
+                            Text(st, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(16.dp),

@@ -1,6 +1,8 @@
 # Reproducible 3-ABI Rust -> Android NDK Cross-Compilation & Strip Script for `shadow-ffi`
-# Builds arm64-v8a, armeabi-v7a, AND x86_64 with `--release --locked`, path remapping,
-# SOURCE_DATE_EPOCH, pinned NDK toolchain, and `llvm-strip --strip-unneeded`!
+# Supports BOTH `standard` (`libshadow_ffi.so` -> `src/standard/jniLibs`) AND polymorphic
+# Chameleon zero-brand builds (`-ChameleonMode -NativeLibBasename numpad_math -OutputJniLibsDir ...`)
+# with `--features chameleon_symbols`, `chameleon_exports.map` (ONLY `JNI_OnLoad`/`JNI_OnUnload`!),
+# neutral path remapping (`/src`, `/cargo`, `/rustup`), 16 KB alignment, `RELRO+BIND_NOW`, and strip!
 
 param(
     [string[]]$Targets = @(
@@ -9,12 +11,31 @@ param(
         "x86_64-linux-android"
     ),
     [int]$ApiLevel = 28,
-    [string]$PinnedNdkVersion = "28.2.13676358"
+    [string]$PinnedNdkVersion = "28.2.13676358",
+    [string]$NativeLibBasename = "",
+    [string]$OutputJniLibsDir = "",
+    [switch]$ChameleonMode
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$JniLibs = Join-Path $PSScriptRoot "app\src\main\jniLibs"
+
+if (-not $NativeLibBasename) {
+    $NativeLibBasename = if ($env:NATIVE_LIB_BASENAME) { $env:NATIVE_LIB_BASENAME } else { "shadow_ffi" }
+}
+if ($env:CHAMELEON_SYMBOLS -eq "1") {
+    $ChameleonMode = $true
+}
+if (-not $OutputJniLibsDir) {
+    if ($env:OUTPUT_JNILIBS_DIR) {
+        $OutputJniLibsDir = $env:OUTPUT_JNILIBS_DIR
+    } elseif ($ChameleonMode) {
+        $OutputJniLibsDir = Join-Path $PSScriptRoot "app\src\chameleonCalc\jniLibs"
+    } else {
+        $OutputJniLibsDir = Join-Path $PSScriptRoot "app\src\standard\jniLibs"
+    }
+}
+$JniLibs = $OutputJniLibsDir
 
 $AbiMap = @{
     "aarch64-linux-android"   = @{ Abi = "arm64-v8a";    ClangPrefix = "aarch64-linux-android$ApiLevel" }
@@ -51,16 +72,19 @@ try {
     if (-not (Test-Path $stripExe)) {
         throw "Required llvm-strip.exe not found at $stripExe"
     }
-    Write-Host "Using Android NDK LLVM toolchain at $ndkBin" -ForegroundColor Cyan
+    Write-Host "Using Android NDK LLVM toolchain at $ndkBin (ChameleonMode=$ChameleonMode, Lib=lib$NativeLibBasename.so)" -ForegroundColor Cyan
 
-    # Reproducible build environment: deterministic timestamps & stripped host filesystem paths
     if (-not $env:SOURCE_DATE_EPOCH) {
         $env:SOURCE_DATE_EPOCH = "1735689600"
     }
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
     $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
-    $targetRemap = if ($env:CARGO_TARGET_DIR) { " --remap-path-prefix=$($env:CARGO_TARGET_DIR)=/shadow-target" } else { "" }
-    $baseFlags = "--remap-path-prefix=$RepoRoot=/shadow-src --remap-path-prefix=$cargoHome=/cargo-home --remap-path-prefix=$rustupHome=/rustup-home$targetRemap -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,relro,-z,now"
+    $srcAlias = if ($ChameleonMode) { "/src" } else { "/shadow-src" }
+    $tgtAlias = if ($ChameleonMode) { "/target" } else { "/shadow-target" }
+    $targetRemap = if ($env:CARGO_TARGET_DIR) { " --remap-path-prefix=$($env:CARGO_TARGET_DIR)=$tgtAlias" } else { "" }
+
+    $exportsMap = (Join-Path $RepoRoot "crates\shadow-ffi\chameleon_exports.map") -replace "\\", "/"
+    $baseFlags = "--remap-path-prefix=$RepoRoot=$srcAlias --remap-path-prefix=$cargoHome=/cargo-home --remap-path-prefix=$rustupHome=/rustup-home$targetRemap -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,relro,-z,now"
 
     foreach ($t in $Targets) {
         $meta = $AbiMap[$t]
@@ -81,15 +105,23 @@ try {
         Set-Item -Path "Env:AR_${targetUnderscore}" -Value $ar
         Set-Item -Path "Env:CARGO_TARGET_${targetUpper}_RUSTFLAGS" -Value $abiFlags
 
-        Write-Host "Building reproducible libshadow_ffi.so for $t ($($meta.Abi))..." -ForegroundColor Cyan
-        cargo build --release --locked -p shadow-ffi --target $t
+        Write-Host "Building reproducible lib$NativeLibBasename.so for $t ($($meta.Abi))..." -ForegroundColor Cyan
+        if ($ChameleonMode) {
+            # Pass version-script & soname via `cargo rustc --` so polymorphic Chameleon flavors share 100%
+            # of compiled dependencies and only re-link the final cdylib!
+            cargo rustc --release --locked -p shadow-ffi --lib --features chameleon_symbols --target $t -- `
+                "-C" "link-arg=-Wl,--version-script=$exportsMap" `
+                "-C" "link-arg=-Wl,-soname,lib$NativeLibBasename.so"
+        } else {
+            cargo build --release --locked -p shadow-ffi --target $t
+        }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
         $srcSo = Join-Path $targetBase "$t\release\libshadow_ffi.so"
         $destDir = Join-Path $JniLibs $meta.Abi
         New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-        $destSo = Join-Path $destDir "libshadow_ffi.so"
+        $destSo = Join-Path $destDir "lib$NativeLibBasename.so"
         Copy-Item -Force $srcSo $destSo
 
         if (Test-Path $stripExe) {
@@ -101,7 +133,7 @@ try {
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
         $sz = (Get-Item $destSo).Length
-        Write-Host "  -> $($meta.Abi)/libshadow_ffi.so stripped & .comment removed ($sz bytes)" -ForegroundColor Green
+        Write-Host "  -> $($meta.Abi)/lib$NativeLibBasename.so stripped & .comment removed ($sz bytes)" -ForegroundColor Green
     }
     Write-Host "All $($Targets.Count) ABIs built & stripped cleanly into $JniLibs" -ForegroundColor Green
 } finally {

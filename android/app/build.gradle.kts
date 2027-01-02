@@ -4,19 +4,105 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Polymorphic Chameleon Gradle property overrides (used by scripts/build-chameleon-apk.{ps1,sh})
+val chameleonAppIdProp = (project.findProperty("chameleonAppId") as? String)?.trim().orEmpty()
+val chameleonLabelProp = (project.findProperty("chameleonLabel") as? String)?.trim().orEmpty()
+val chameleonLibNameProp = (project.findProperty("chameleonLibName") as? String)?.trim().orEmpty()
+val chameleonVersionNameProp = (project.findProperty("chameleonVersionName") as? String)?.trim().orEmpty()
+val chameleonSlabMibProp = (project.findProperty("chameleonSlabMib") as? String)?.trim()?.toIntOrNull()
+val chameleonStorageDirProp = (project.findProperty("chameleonStorageDir") as? String)?.trim().orEmpty()
+val chameleonContainerFileProp = (project.findProperty("chameleonContainerFile") as? String)?.trim().orEmpty()
+val chameleonPepperFileProp = (project.findProperty("chameleonPepperFile") as? String)?.trim().orEmpty()
+val chameleonPrefsPrefixProp = (project.findProperty("chameleonPrefsPrefix") as? String)?.trim().orEmpty()
+
+fun quoteCfg(s: String): String = "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+
 android {
     namespace = "org.shadow.app"
     compileSdk = 36
 
     defaultConfig {
         applicationId = "org.piristu.app"
-        minSdk = 28 // Android 9+ for StrongBox Hardware Keystore
+        minSdk = 28 // Android 9+ universal (API 28-36)
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.2.3-piristu"
+        versionCode = 8
+        versionName = "1.2.4-piristu"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+    }
+
+    flavorDimensions += "stealth"
+    productFlavors {
+        create("standard") {
+            dimension = "stealth"
+            applicationId = "org.piristu.app"
+            versionName = "1.2.4-piristu"
+            buildConfigField("boolean", "IS_CHAMELEON", "false")
+            buildConfigField("String", "CHAMELEON_MODE", quoteCfg("STANDARD"))
+            buildConfigField("String", "NATIVE_LIB_NAME", quoteCfg("shadow_ffi"))
+            buildConfigField("String", "STORAGE_SUBDIR", quoteCfg("shadow_forensic_vault"))
+            buildConfigField("String", "CONTAINER_FILE", quoteCfg("blob_cache_0.bin"))
+            buildConfigField("String", "PEPPER_FILE", quoteCfg("device_pepper.enc"))
+            buildConfigField("String", "PREFS_PREFIX", quoteCfg("shadow_"))
+            buildConfigField("int", "DEFAULT_SLAB_MIB", "256")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+        create("chameleonCalc") {
+            dimension = "stealth"
+            applicationId = chameleonAppIdProp.ifEmpty { "com.localtools.numpad" }
+            versionName = chameleonVersionNameProp.ifEmpty { "2.4.1" }
+            if (chameleonLabelProp.isNotEmpty()) {
+                resValue("string", "app_name", chameleonLabelProp)
+            }
+            val libName = chameleonLibNameProp.ifEmpty { "numpad_math" }
+            val storageSubdir = chameleonStorageDirProp.ifEmpty { "numpad_cache" }
+            val containerFile = chameleonContainerFileProp.ifEmpty { "idx_cache_0.dat" }
+            val pepperFile = chameleonPepperFileProp.ifEmpty { "local_key_0.dat" }
+            val prefsPrefix = chameleonPrefsPrefixProp.ifEmpty { "numpad_cfg_" }
+            val slabMib = chameleonSlabMibProp ?: 16
+            buildConfigField("boolean", "IS_CHAMELEON", "true")
+            buildConfigField("String", "CHAMELEON_MODE", quoteCfg("CALCULATOR"))
+            buildConfigField("String", "NATIVE_LIB_NAME", quoteCfg(libName))
+            buildConfigField("String", "STORAGE_SUBDIR", quoteCfg(storageSubdir))
+            buildConfigField("String", "CONTAINER_FILE", quoteCfg(containerFile))
+            buildConfigField("String", "PEPPER_FILE", quoteCfg(pepperFile))
+            buildConfigField("String", "PREFS_PREFIX", quoteCfg(prefsPrefix))
+            buildConfigField("int", "DEFAULT_SLAB_MIB", slabMib.toString())
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-chameleon.pro"
+            )
+        }
+        create("chameleonNotes") {
+            dimension = "stealth"
+            applicationId = chameleonAppIdProp.ifEmpty { "com.localtools.jotpad" }
+            versionName = chameleonVersionNameProp.ifEmpty { "3.1.0" }
+            if (chameleonLabelProp.isNotEmpty()) {
+                resValue("string", "app_name", chameleonLabelProp)
+            }
+            val libName = chameleonLibNameProp.ifEmpty { "notes_idx" }
+            val storageSubdir = chameleonStorageDirProp.ifEmpty { "jotpad_cache" }
+            val containerFile = chameleonContainerFileProp.ifEmpty { "notes_idx_0.dat" }
+            val pepperFile = chameleonPepperFileProp.ifEmpty { "local_key_1.dat" }
+            val prefsPrefix = chameleonPrefsPrefixProp.ifEmpty { "jotpad_cfg_" }
+            val slabMib = chameleonSlabMibProp ?: 16
+            buildConfigField("boolean", "IS_CHAMELEON", "true")
+            buildConfigField("String", "CHAMELEON_MODE", quoteCfg("NOTES"))
+            buildConfigField("String", "NATIVE_LIB_NAME", quoteCfg(libName))
+            buildConfigField("String", "STORAGE_SUBDIR", quoteCfg(storageSubdir))
+            buildConfigField("String", "CONTAINER_FILE", quoteCfg(containerFile))
+            buildConfigField("String", "PEPPER_FILE", quoteCfg(pepperFile))
+            buildConfigField("String", "PREFS_PREFIX", quoteCfg(prefsPrefix))
+            buildConfigField("int", "DEFAULT_SLAB_MIB", slabMib.toString())
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-chameleon.pro"
+            )
         }
     }
 
@@ -55,10 +141,6 @@ android {
             if (relSign?.storeFile != null) {
                 signingConfig = relSign
             }
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
         }
     }
 
@@ -99,7 +181,6 @@ kotlin {
 
 dependencies {
     // STRICT SECURITY AUDIT RULE: ZERO com.google.android.gms.*, ZERO com.google.firebase.*
-    // Pinned to 1.16.0 (latest API-36/AGP-8.13 compatible release; 1.17+/1.20 requires compileSdk 37 & AGP 9.1+)
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")

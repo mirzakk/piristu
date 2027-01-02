@@ -84,12 +84,17 @@ use shadow_types::model::{
     VerificationLevel,
 };
 use shadow_types::{BlindedEpochId, EnvelopeKind, SecretBytes, ShadowError, WireEnvelope};
+#[path = "faz4_faz5_protocols.rs"]
+mod faz4_faz5_protocols;
+pub use faz4_faz5_protocols::{GroupDcNetRoundStatus, McElieceUpgradeStatus};
+
 use shadow_vault::{
-    ContactSessionBundle, ForensicVaultSession, HardwareKeyDestructor, LinkedDeviceRecord,
-    PendingWireOutboxEntry, PersistedPendingCompactContactAccept, PersistedPendingCompactGroupJoin,
+    AdminDelegationCert, ContactSessionBundle, ForensicVaultSession, HardwareKeyDestructor,
+    LinkedDeviceRecord, PendingSessionResyncOffer, PendingWireOutboxEntry,
+    PersistedPendingCompactContactAccept, PersistedPendingCompactGroupJoin,
     PersistedPendingContactInvite, PersistedPendingGroupJoinLink,
-    PersistedPendingOutboundGroupJoin, PoolConfig, SignedRemoteKillPill, VaultCredentials,
-    VaultKdfParams, VaultSlotKind,
+    PersistedPendingOutboundGroupJoin, PoolConfig, SiblingDeviceSession, SignedDeviceEntry,
+    SignedDeviceList, SignedRemoteKillPill, VaultCredentials, VaultKdfParams, VaultSlotKind,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -189,6 +194,35 @@ enum DirectWirePayload {
         #[serde(default)]
         deniable_mac: Option<[u8; 32]>,
     },
+    /// Authenticated Quad-Hybrid PQXDH ratchet resync offer (`Y3`: zero history loss!).
+    SessionResyncOffer {
+        resync_nonce: [u8; 16],
+        sender_vk: [u8; 32],
+        fresh_prekey_bundle: shadow_crypto::pqxdh::SignedPrekeyBundle,
+        signature: Vec<u8>,
+    },
+    /// Authenticated Quad-Hybrid PQXDH ratchet resync accept (`Y3`).
+    SessionResyncAccept {
+        resync_nonce: [u8; 16],
+        sender_vk: [u8; 32],
+        init_msg: PqxdhInitMessage,
+        signature: Vec<u8>,
+    },
+    /// Signed companion device list for Signal Sesame multi-device fan-out (`Y2`).
+    PeerDeviceListUpdate(SignedDeviceList),
+    /// Background E2E Category-5 Classic McEliece 6688128f PK/CT upgrade fragment (`D1b`).
+    McElieceUpgradeChunk {
+        upgrade_id: u64,
+        kind: u8,
+        chunk_index: u16,
+        total_chunks: u16,
+        fragment: Vec<u8>,
+    },
+    /// Post-McEliece-ratchet confirmation MAC proving both peers mixed the same Cat-5 Goppa secret (`D1b`).
+    McElieceUpgradeComplete {
+        upgrade_id: u64,
+        confirm_mac: [u8; 32],
+    },
 }
 
 /// Encrypted multi-device synchronization delta frame (AEAD sealed under `LinkedDeviceRecord::sync_key`).
@@ -200,6 +234,10 @@ struct MultiDeviceSyncDelta {
     pub contacts: Vec<ContactRecord>,
     pub conversations: Vec<ConversationRecord>,
     pub groups: Vec<GroupMetadata>,
+    #[serde(default)]
+    pub recent_messages: Vec<(ConversationId, Vec<ChatMessage>)>,
+    #[serde(default)]
+    pub registered_siblings: Vec<SignedDeviceEntry>,
 }
 
 /// Wire payload carried inside a `PqMlsCiphertext` group broadcast.
@@ -212,6 +250,27 @@ enum GroupWirePayload {
         expires_at_unix: Option<u64>,
     },
     Commit(PqMlsCommit),
+    /// Over-the-network multi-member Group DC-Net Phase 1 slot reservation (`D1a`).
+    DcNetReservation {
+        round_id: u64,
+        slot_bytes: usize,
+        reservation: shadow_dcnet::DcNetReservation,
+    },
+    /// Over-the-network multi-member Group DC-Net Phase 2 XOR broadcast (`D1a`).
+    DcNetSubmission {
+        round_id: u64,
+        slot_bytes: usize,
+        submission: shadow_dcnet::DcNetSubmission,
+    },
+    /// Privacy-preserving Group DC-Net disruptor blame reveal (`D1a`).
+    DcNetBlameReveal {
+        round_id: u64,
+        reveal: shadow_dcnet::RoundBlameReveal,
+    },
+    /// Encrypted Multi-Admin group join link + signed `AdminDelegationCert` synchronization (`D2`).
+    AdminJoinLinkSync {
+        link: PersistedPendingGroupJoinLink,
+    },
 }
 
 /// Wire wrapper deposited into a rendezvous invite mailbox (outer-AEAD encrypted on wire!).
@@ -227,6 +286,221 @@ struct ActiveVoiceCall {
     session: CbrVoiceCallSession,
     started_at_unix: u64,
     consumed_rx_seqs: BTreeSet<u64>,
+    seen_stream_voice_digests: HashSet<[u8; 32]>,
+}
+
+/// Summary returned by the lock-split `poll_mixnet_inbound` 3-phase pipeline (`O2` FIX).
+#[derive(Debug, Clone, Default)]
+pub struct PollInboundSummary {
+    pub new_contacts: usize,
+    pub admitted_group_members: usize,
+    pub joined_groups: usize,
+    pub new_events: usize,
+    pub pending_compact_invites: usize,
+}
+
+/// Lock-free network I/O plan produced under a `<2 ms` service mutex snapshot (`O2` FIX).
+#[derive(Debug)]
+pub struct InboundPollNetworkPlan {
+    fabric: Arc<dyn MixnetFabric>,
+    fetch_once_epochs: Vec<BlindedEpochId>,
+    read_fanout_epochs: Vec<BlindedEpochId>,
+}
+
+/// Prefetched network cells produced 100% OUTSIDE `ShadowFfiController::service` mutex (`O2` FIX).
+#[derive(Debug)]
+pub struct InboundPollNetworkData {
+    fetch_once_map: HashMap<BlindedEpochId, Option<WireEnvelope>>,
+    read_fanout_map: HashMap<BlindedEpochId, Vec<WireEnvelope>>,
+}
+
+/// Lock-free CBR voice TX envelope ready for deposit outside mutex (`O2` + `O1` FIX).
+#[derive(Debug)]
+pub struct CbrVoiceTxPrepared {
+    pub fabric: Arc<dyn MixnetFabric>,
+    pub epoch_id: BlindedEpochId,
+    pub envelope: WireEnvelope,
+    pub use_fanout: bool,
+}
+
+/// Lock-free CBR voice RX fetch plan (`O2` + `O1` FIX).
+#[derive(Debug)]
+pub struct CbrVoiceRxPlan {
+    pub fabric: Arc<dyn MixnetFabric>,
+    pub unconsumed_seq_epochs: Vec<(u64, BlindedEpochId)>,
+    pub single_stream_bucket: Option<BlindedEpochId>,
+}
+
+/// Lock-free CBR voice RX fetch result (`O2` + `O1` FIX).
+#[derive(Debug)]
+pub struct CbrVoiceRxFetched {
+    pub unconsumed_seq_epochs: Vec<(u64, BlindedEpochId)>,
+    pub fetched_once: Vec<Option<WireEnvelope>>,
+    pub stream_fanout: Vec<WireEnvelope>,
+}
+
+/// Lock-free attachment download plan (`O2` FIX).
+#[derive(Debug)]
+pub enum AttachmentDownloadPlan {
+    Cached {
+        safe_filename: String,
+        sanitized_mime: String,
+        bytes: Vec<u8>,
+    },
+    NeedNetwork {
+        manifest: AttachmentManifest,
+        persist_to_disk: bool,
+        fabric: Arc<dyn MixnetFabric>,
+        missing: Vec<(u32, BlindedEpochId)>,
+    },
+}
+
+/// Lock-free attachment download network result (`O2` FIX).
+#[derive(Debug)]
+pub struct AttachmentDownloadFetched {
+    pub manifest: AttachmentManifest,
+    pub persist_to_disk: bool,
+    pub missing: Vec<(u32, BlindedEpochId)>,
+    pub fetched_fanout: Vec<Vec<WireEnvelope>>,
+}
+
+/// Pre-sanitized, pre-chunked attachment prepared 100% outside service mutex (`O2` FIX).
+#[derive(Debug)]
+pub struct PreparedFileAttachment {
+    pub manifest: AttachmentManifest,
+    pub sanitized_bytes: Vec<u8>,
+    pub chunk_pairs: Vec<(BlindedEpochId, WireEnvelope)>,
+}
+
+/// Pre-sealed contact invite bundle prepared before network publish (`O2` FIX).
+#[derive(Debug)]
+pub struct PreparedContactInvite {
+    pub existing_bundle: Option<ContactInviteBundle>,
+    pub fabric: Arc<dyn MixnetFabric>,
+    pub card_epoch_id: Option<BlindedEpochId>,
+    pub cells_to_publish: Vec<WireEnvelope>,
+    pub new_pending: Option<(PersistedPendingContactInvite, ContactInviteBundle)>,
+    pub republish_idx: Option<usize>,
+}
+
+/// Lightweight in-memory `MixnetFabric` overlay serving prefetched network responses in `<5 ms`
+/// without holding any mutex across network I/O (`O2` FIX).
+#[derive(Debug)]
+struct PrefetchedMixnetFabric {
+    inner: Arc<dyn MixnetFabric>,
+    fetch_once_map: std::sync::Mutex<HashMap<BlindedEpochId, Option<WireEnvelope>>>,
+    read_fanout_map: std::sync::Mutex<HashMap<BlindedEpochId, Vec<WireEnvelope>>>,
+}
+
+impl MixnetFabric for PrefetchedMixnetFabric {
+    fn active_route(&self) -> &[shadow_transport::diversity::MixNodeDescriptor] {
+        self.inner.active_route()
+    }
+    fn deposit_through_mixnet(
+        &self,
+        epoch_id: BlindedEpochId,
+        envelope: WireEnvelope,
+        is_real: bool,
+    ) -> Result<(), ShadowError> {
+        self.inner
+            .deposit_through_mixnet(epoch_id, envelope, is_real)
+    }
+    fn deposit_fanout_through_mixnet(
+        &self,
+        epoch_id: BlindedEpochId,
+        envelope: WireEnvelope,
+    ) -> Result<(), ShadowError> {
+        self.inner.deposit_fanout_through_mixnet(epoch_id, envelope)
+    }
+    fn deposit_batch_through_mixnet(
+        &self,
+        items: Vec<(BlindedEpochId, WireEnvelope, bool, bool)>,
+    ) -> Result<(), ShadowError> {
+        self.inner.deposit_batch_through_mixnet(items)
+    }
+    fn fetch_once(&self, epoch_id: &BlindedEpochId) -> Option<WireEnvelope> {
+        if let Some(prefetched) = self
+            .fetch_once_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(epoch_id)
+        {
+            return prefetched;
+        }
+        self.inner.fetch_once(epoch_id)
+    }
+    fn fetch_once_batch(&self, epoch_ids: &[BlindedEpochId]) -> Vec<Option<WireEnvelope>> {
+        let mut map = self
+            .fetch_once_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = vec![None; epoch_ids.len()];
+        let mut misses: Vec<(usize, BlindedEpochId)> = Vec::new();
+        for (idx, ep) in epoch_ids.iter().enumerate() {
+            if let Some(val) = map.remove(ep) {
+                out[idx] = val;
+            } else {
+                misses.push((idx, *ep));
+            }
+        }
+        drop(map);
+        if !misses.is_empty() {
+            let miss_eps: Vec<BlindedEpochId> = misses.iter().map(|(_, ep)| *ep).collect();
+            let live = self.inner.fetch_once_batch(&miss_eps);
+            for ((idx, _), val) in misses.into_iter().zip(live) {
+                out[idx] = val;
+            }
+        }
+        out
+    }
+    fn read_all_fanout(&self, epoch_id: &BlindedEpochId) -> Vec<WireEnvelope> {
+        if let Some(prefetched) = self
+            .read_fanout_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(epoch_id)
+            .cloned()
+        {
+            return prefetched;
+        }
+        self.inner.read_all_fanout(epoch_id)
+    }
+    fn read_all_fanout_batch(&self, epoch_ids: &[BlindedEpochId]) -> Vec<Vec<WireEnvelope>> {
+        epoch_ids
+            .iter()
+            .map(|ep| self.read_all_fanout(ep))
+            .collect()
+    }
+    fn telemetry(&self) -> (u64, u64) {
+        self.inner.telemetry()
+    }
+    fn is_live_network(&self) -> bool {
+        self.inner.is_live_network()
+    }
+    fn real_mixnet_hops(&self) -> usize {
+        self.inner.real_mixnet_hops()
+    }
+    fn active_planes(&self) -> usize {
+        self.inner.active_planes()
+    }
+    fn configured_endpoints(&self) -> Vec<String> {
+        self.inner.configured_endpoints()
+    }
+    fn dpi_mode(&self) -> shadow_transport::obfuscation::DpiObfuscationMode {
+        self.inner.dpi_mode()
+    }
+    fn set_dpi_mode(&self, mode: shadow_transport::obfuscation::DpiObfuscationMode) {
+        self.inner.set_dpi_mode(mode);
+    }
+    fn notify_roaming_purge(&self) {
+        self.inner.notify_roaming_purge();
+    }
+    fn prefers_single_stream_voice_bucket(&self) -> bool {
+        self.inner.prefers_single_stream_voice_bucket()
+    }
+    fn estimated_rtt_ms(&self) -> u32 {
+        self.inner.estimated_rtt_ms()
+    }
 }
 
 /// Consumer profile & appearance update patch.
@@ -295,6 +569,10 @@ pub struct ShadowMessengerService {
     ephemeral_ram_blobs: HashMap<AttachmentId, zeroize::Zeroizing<Vec<u8>>>,
     /// Chunk-level resumable attachment download checkpoints (`FAZ 5`: retries ONLY missing chunks!).
     in_progress_attachments: HashMap<AttachmentId, ChunkedAttachmentAssembler>,
+    /// Live over-the-network multi-member Group DC-Net round state (`D1a`).
+    group_dcnet_rounds: HashMap<(GroupId, u64), faz4_faz5_protocols::GroupDcNetRoundState>,
+    /// Live background E2E Category-5 Classic McEliece 6688128f ratchet upgrades (`D1b`).
+    mceliece_upgrades: HashMap<ContactId, faz4_faz5_protocols::McElieceUpgradeSession>,
 }
 
 impl Drop for ShadowMessengerService {
@@ -451,8 +729,38 @@ impl ShadowMessengerService {
         fabric: Arc<dyn MixnetFabric>,
         language_code: &str,
     ) -> Result<Self, ShadowError> {
-        let vault = ForensicVaultSession::initialize_directory_with_hidden_and_lang(
+        Self::initialize_on_disk_named_with_hidden_and_lang(
             vault_dir,
+            shadow_vault::UNIFIED_CONTAINER_FILENAME,
+            config,
+            pool_config,
+            real_creds,
+            duress_creds,
+            hidden_creds,
+            panic_creds,
+            fabric,
+            language_code,
+        )
+    }
+
+    /// Initialize ALL 3 plausible-deniability vault slots under a custom Chameleon container filename
+    /// and configurable initial slab size (`16 MiB` compact stealth / `64 MiB` / `256 MiB`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_on_disk_named_with_hidden_and_lang(
+        vault_dir: &Path,
+        container_filename: &str,
+        config: MaxParanoiaConfig,
+        pool_config: PoolConfig,
+        real_creds: &VaultCredentials<'_>,
+        duress_creds: Option<&VaultCredentials<'_>>,
+        hidden_creds: Option<&VaultCredentials<'_>>,
+        panic_creds: Option<&VaultCredentials<'_>>,
+        fabric: Arc<dyn MixnetFabric>,
+        language_code: &str,
+    ) -> Result<Self, ShadowError> {
+        let vault = ForensicVaultSession::initialize_directory_named(
+            vault_dir,
+            container_filename,
             pool_config,
             real_creds,
             duress_creds,
@@ -482,8 +790,30 @@ impl ShadowMessengerService {
         fabric: Arc<dyn MixnetFabric>,
         hw_destructor: Option<HardwareKeyDestructor>,
     ) -> Result<Self, ShadowError> {
-        let vault = ForensicVaultSession::open_directory_with_destructor(
+        Self::open_on_disk_named_with_destructor(
             vault_dir,
+            shadow_vault::UNIFIED_CONTAINER_FILENAME,
+            config,
+            pool_config,
+            creds,
+            fabric,
+            hw_destructor,
+        )
+    }
+
+    /// Open an existing vault under a custom Chameleon container filename attaching `hw_destructor` BEFORE auth.
+    pub fn open_on_disk_named_with_destructor(
+        vault_dir: &Path,
+        container_filename: &str,
+        config: MaxParanoiaConfig,
+        pool_config: PoolConfig,
+        creds: &VaultCredentials<'_>,
+        fabric: Arc<dyn MixnetFabric>,
+        hw_destructor: Option<HardwareKeyDestructor>,
+    ) -> Result<Self, ShadowError> {
+        let vault = ForensicVaultSession::open_directory_named_with_destructor(
+            vault_dir,
+            container_filename,
             pool_config,
             creds,
             hw_destructor,
@@ -620,6 +950,18 @@ impl ShadowMessengerService {
             .iter()
             .map(|(k, v)| (*k, *v))
             .collect();
+        let group_dcnet_rounds: HashMap<(GroupId, u64), faz4_faz5_protocols::GroupDcNetRoundState> =
+            vault
+                .store
+                .runtime
+                .group_dcnet_rounds_blob
+                .iter()
+                .filter_map(|(k, blob)| {
+                    postcard::from_bytes::<faz4_faz5_protocols::GroupDcNetRoundState>(blob)
+                        .ok()
+                        .map(|st| (*k, st))
+                })
+                .collect();
         // Restore persisted Air-Gap isolation role across restarts!
         omega.airgap_guard.role = match vault.store.runtime.airgap_role_code {
             1 => DeviceIsolationRole::OfflineAirGappedVault,
@@ -654,6 +996,8 @@ impl ShadowMessengerService {
             ephemeral_ram_messages: HashMap::new(),
             ephemeral_ram_blobs: HashMap::new(),
             in_progress_attachments: HashMap::new(),
+            group_dcnet_rounds,
+            mceliece_upgrades: HashMap::new(),
         })
     }
 
@@ -928,11 +1272,18 @@ impl ShadowMessengerService {
             }
         };
 
-        if let Some(ref mode_s) = dpi_mode_str
-            && let Some(parsed) = parse_dpi_mode_strict(mode_s)?
-        {
-            self.config.dpi_mode = parsed;
-            self.vault.store.settings.dpi_obfuscation_mode = format!("{parsed:?}");
+        let mut effective_enable_dpi_wrapper = enable_dpi_wrapper;
+        if let Some(ref mode_s) = dpi_mode_str {
+            match parse_dpi_mode_strict(mode_s)? {
+                Some(parsed) => {
+                    self.config.dpi_mode = parsed;
+                    self.vault.store.settings.dpi_obfuscation_mode = format!("{parsed:?}");
+                }
+                None => {
+                    effective_enable_dpi_wrapper = false;
+                    self.vault.store.settings.dpi_obfuscation_mode = "None".into();
+                }
+            }
         }
         if let Some(ref lp_s) = latency_profile_str {
             let lp = match lp_s.to_ascii_lowercase().as_str() {
@@ -968,13 +1319,13 @@ impl ShadowMessengerService {
             shaper_config: self.config.shaper_config.clone(),
             route,
             enable_background_cover,
-            enable_dpi_wrapper,
+            enable_dpi_wrapper: effective_enable_dpi_wrapper,
             enable_pir_omr,
         })?;
         let summary = live.configured_endpoints();
         self.vault.store.settings.box_endpoints = persisted_box_strs;
         self.vault.store.settings.mixnode_endpoints = persisted_mix_strs;
-        self.vault.store.settings.live_enable_dpi_wrapper = enable_dpi_wrapper;
+        self.vault.store.settings.live_enable_dpi_wrapper = effective_enable_dpi_wrapper;
         self.vault.store.settings.live_enable_background_cover = enable_background_cover;
         self.vault.store.settings.live_enable_pir_omr = enable_pir_omr;
         self.vault.store.settings.global_zero_server_enabled = false;
@@ -2158,9 +2509,13 @@ impl ShadowMessengerService {
     pub fn create_contact_invite_detailed(&mut self) -> Result<ContactInviteBundle, ShadowError> {
         self.omega.airgap_guard.require_private_key_custody()?;
         let now = now_unix();
+        // Multi-reader static QR / invite card uses Quad-Hybrid Signed Prekey (`X25519 +
+        // ML-KEM-1024 + HQC-256`) + `Ed25519 + ML-DSA-87 + SLH-DSA-256f` + `consumed_init_digests`
+        // anti-replay cache (omitting single-use OPK so multiple friends scanning the same static
+        // QR code all pair cleanly until 24h expiry or explicit manual rotation).
         let expires_at_unix = now + 86_400;
         let responder_state =
-            ResponderPrekeyState::generate_with_expiry(true, expires_at_unix, true)?;
+            ResponderPrekeyState::generate_with_expiry(false, expires_at_unix, true)?;
         let rendezvous_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
         let display_name = self.vault.store.settings.self_display_name.clone();
 
@@ -2542,6 +2897,7 @@ impl ShadowMessengerService {
             blocked: false,
             favorite: false,
             bio: String::new(),
+            quad_hybrid_mceliece_verified: false,
         };
 
         let bundle = ContactSessionBundle {
@@ -2556,6 +2912,9 @@ impl ShadowMessengerService {
             otp_pool: None,
             tx_otp_pool: None,
             rx_otp_pool: None,
+            self_contact_identity: Some(my_id.export_for_vault()),
+            consecutive_decrypt_failures: 0,
+            quad_hybrid_mceliece_verified: false,
         };
 
         let conv_id = self
@@ -2782,9 +3141,11 @@ impl ShadowMessengerService {
                 &pending.responder_state.bundle.identity_verifying_key,
                 &pending.rendezvous_epoch_id,
             );
-            let mut completed_hs: Option<Vec<u8>> = None;
+            // Multi-reader static QR: drain ALL waiting peer handshakes on this rendezvous slot
+            // (not just the first!) and retain the unexpired invite so subsequent friends scanning
+            // the same static QR can pair until 24h expiry or explicit manual rotation.
             let mut fetch_iters = 0usize;
-            while fetch_iters < MAX_FETCH_CELLS_PER_SLOT {
+            while fetch_iters < MAX_FETCH_CELLS_PER_SLOT * 4 {
                 let Some(env) = self.fabric.fetch_once(&pending.rendezvous_epoch_id) else {
                     break;
                 };
@@ -2792,17 +3153,12 @@ impl ShadowMessengerService {
                 let reasm = self.reassembler_for(pending.rendezvous_epoch_id.0);
                 if let Ok(Some((EnvelopeKind::ContactHandshake, raw))) =
                     reasm.ingest_sealed_envelope(&hs_outer_key, &pending.rendezvous_epoch_id, &env)
+                    && let Ok(pair) =
+                        self.complete_inbound_contact_handshake(&mut pending, &raw, now)
                 {
-                    completed_hs = Some(raw);
-                    break;
+                    accepted.push(pair);
+                    dirty = true;
                 }
-            }
-            if let Some(raw) = completed_hs
-                && let Ok(pair) = self.complete_inbound_contact_handshake(&pending, &raw, now)
-            {
-                accepted.push(pair);
-                dirty = true;
-                continue;
             }
             remaining.push(pending);
         }
@@ -2816,14 +3172,34 @@ impl ShadowMessengerService {
 
     fn complete_inbound_contact_handshake(
         &mut self,
-        pending: &PersistedPendingContactInvite,
+        pending: &mut PersistedPendingContactInvite,
         raw: &[u8],
         now: u64,
     ) -> Result<(ContactId, ConversationId), ShadowError> {
         let hs: ContactHandshakeEnvelope =
             postcard::from_bytes(raw).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+        if let Some(existing) = self
+            .vault
+            .store
+            .contacts
+            .values()
+            .find(|c| c.identity_verifying_key == hs.init_msg.initiator_verifying_key)
+        {
+            let existing_cid = existing.id;
+            let existing_conv = self
+                .vault
+                .store
+                .conversations
+                .values()
+                .find(|cv| matches!(cv.kind, ConversationKind::DirectMessage { contact_id } if contact_id == existing_cid))
+                .map(|c| c.id)
+                .ok_or_else(|| ShadowError::NotFound("existing contact conversation".into()))?;
+            return Ok((existing_cid, existing_conv));
+        }
         let mut resp_state = ResponderPrekeyState::from_vault_export(&pending.responder_state);
         let secrets = respond_pqxdh(&mut resp_state, &hs.init_msg)?;
+        // Persist updated `consumed_init_digests` replay cache onto the static invite!
+        pending.responder_state = resp_state.export_for_vault();
         let spk_exp = resp_state.signed_prekey.export_for_vault();
         let ratchet = TripleRatchetState::init_responder_from_pqxdh(
             &secrets,
@@ -2861,6 +3237,7 @@ impl ShadowMessengerService {
             blocked: false,
             favorite: false,
             bio: String::new(),
+            quad_hybrid_mceliece_verified: false,
         };
         let bundle = ContactSessionBundle {
             ratchet: ratchet.snapshot(),
@@ -2874,6 +3251,9 @@ impl ShadowMessengerService {
             otp_pool: None,
             tx_otp_pool: None,
             rx_otp_pool: None,
+            self_contact_identity: Some(resp_state.identity.export_for_vault()),
+            consecutive_decrypt_failures: 0,
+            quad_hybrid_mceliece_verified: false,
         };
         let conv_id = self
             .vault
@@ -3745,8 +4125,11 @@ impl ShadowMessengerService {
                 offline_full_uri: Some(offline_uri.clone()),
                 sealed_invite_cells,
                 last_invite_publish_unix: if published_ok { now } else { 0 },
+                admin_delegation_cert: None,
             });
         self.vault.commit()?;
+        // D2: Immediately distribute join link + signed AdminDelegationCert to any existing Admins!
+        let _ = self.sync_group_join_links_to_admins(group_id);
         Ok(GroupJoinLinkBundle {
             uri: compact_uri,
             offline_uri,
@@ -4055,7 +4438,17 @@ impl ShadowMessengerService {
                     }
                 }
             }
-            let (revoked, exp, max_uses, mbox, group_id, token_id, expected_mac, admin_kp_exp) = {
+            let (
+                revoked,
+                exp,
+                max_uses,
+                mbox,
+                group_id,
+                token_id,
+                expected_mac,
+                admin_kp_exp,
+                delegation_cert,
+            ) = {
                 let p = &self.vault.store.runtime.pending_group_join_links[idx];
                 (
                     p.revoked,
@@ -4066,6 +4459,7 @@ impl ShadowMessengerService {
                     p.token_id,
                     p.expected_mac,
                     p.admin_join_keypair.clone(),
+                    p.admin_delegation_cert.clone(),
                 )
             };
             if revoked || now > exp {
@@ -4136,12 +4530,21 @@ impl ShadowMessengerService {
                 let (commit, welcome) =
                     mls.add_member(&actor_id, inner.joiner_key_package, GroupRole::Member)?;
 
-                let w_bytes = postcard::to_allocvec(&welcome)
-                    .map_err(|e| ShadowError::Serialization(e.to_string()))?;
-                // THT-12 FIX: Seal Welcome payload inside the joiner's one-time SURB reply key!
+                let w_bytes = if let Some(ref cert) = delegation_cert {
+                    postcard::to_allocvec(&(welcome, cert.clone()))
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?
+                } else {
+                    postcard::to_allocvec(&welcome)
+                        .map_err(|e| ShadowError::Serialization(e.to_string()))?
+                };
+                // THT-12 + D2 FIX: Seal Welcome (plus optional creator-signed AdminDelegationCert) inside SURB!
                 let surb_sealed = inner.reply_surb.seal_reply_payload(&w_bytes)?;
                 let mut surb_wrapped = Vec::with_capacity(8 + surb_sealed.len());
-                surb_wrapped.extend_from_slice(b"SHSURB1\0");
+                if delegation_cert.is_some() {
+                    surb_wrapped.extend_from_slice(b"SHSURB2\0");
+                } else {
+                    surb_wrapped.extend_from_slice(b"SHSURB1\0");
+                }
                 surb_wrapped.extend_from_slice(&surb_sealed);
                 let w_outer_key =
                     welcome_outer_cell_key(&joiner_x25519, &inner.reply_surb.return_epoch_id);
@@ -4263,26 +4666,49 @@ impl ShadowMessengerService {
         raw: &[u8],
         now: u64,
     ) -> Result<(GroupId, ConversationId), ShadowError> {
-        let plain_welcome_bytes: Vec<u8> = if let Some(surb_ct) = raw.strip_prefix(b"SHSURB1\0") {
+        let (welcome, verified_signer_vk): (PqMlsWelcome, [u8; 32]) = if let Some(surb_ct) =
+            raw.strip_prefix(b"SHSURB2\0")
+        {
             let rk_arr = pending
                 .surb_reply_key
                 .ok_or(ShadowError::Crypto("missing retained SURB reply key"))?;
             let rk = SecretBytes::from_array(rk_arr);
-            SurbReplyCarrier::open_reply_payload(&rk, &pending.reply_epoch_id, surb_ct)?
+            let plain =
+                SurbReplyCarrier::open_reply_payload(&rk, &pending.reply_epoch_id, surb_ct)?;
+            let (w, cert): (PqMlsWelcome, AdminDelegationCert) = postcard::from_bytes(&plain)
+                .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+            // D2: Cryptographically verify creator-signed AdminDelegationCert against pinned `expected_inviter_vk`!
+            faz4_faz5_protocols::verify_admin_delegation_cert(
+                &cert,
+                &w.group_id,
+                &pending.expected_inviter_vk,
+                now_unix(),
+            )?;
+            (w, cert.delegated_admin_vk)
+        } else if let Some(surb_ct) = raw.strip_prefix(b"SHSURB1\0") {
+            let rk_arr = pending
+                .surb_reply_key
+                .ok_or(ShadowError::Crypto("missing retained SURB reply key"))?;
+            let rk = SecretBytes::from_array(rk_arr);
+            let plain =
+                SurbReplyCarrier::open_reply_payload(&rk, &pending.reply_epoch_id, surb_ct)?;
+            let w: PqMlsWelcome = postcard::from_bytes(&plain)
+                .map_err(|e| ShadowError::Serialization(e.to_string()))?;
+            (w, pending.expected_inviter_vk)
         } else if pending.surb_reply_key.is_some() {
             return Err(ShadowError::Crypto(
                 "unsealed Welcome rejected when SURB reply key is expected",
             ));
         } else {
-            raw.to_vec()
+            let w: PqMlsWelcome =
+                postcard::from_bytes(raw).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+            (w, pending.expected_inviter_vk)
         };
-        let welcome: PqMlsWelcome = postcard::from_bytes(&plain_welcome_bytes)
-            .map_err(|e| ShadowError::Serialization(e.to_string()))?;
         let leaf_kp = HybridKemKeypair::from_vault_export(pending.joiner_leaf_keypair.clone());
         let mls = PqMlsGroupState::join_from_welcome(
             &welcome,
             leaf_kp,
-            &pending.expected_inviter_vk,
+            &verified_signer_vk,
             &pending.expected_self_vk,
         )?;
         let conv_id = ConversationId::random()?;
@@ -4371,7 +4797,12 @@ impl ShadowMessengerService {
             .store
             .group_mls_states
             .insert(group_id, mls.snapshot());
-        self.vault.commit()
+        self.vault.commit()?;
+        // D2: When promoting a member to Admin, immediately distribute active join links + AdminDelegationCert!
+        if matches!(new_role, GroupRole::Admin | GroupRole::Owner) {
+            let _ = self.sync_group_join_links_to_admins(group_id);
+        }
+        Ok(())
     }
 
     /// RFC 9420 Voluntary Group Departure (`VLN-07` FIXED!):
@@ -4521,6 +4952,8 @@ impl ShadowMessengerService {
             contacts: self.vault.store.contacts.values().cloned().collect(),
             conversations: self.vault.store.conversations.values().cloned().collect(),
             groups: self.vault.store.groups.values().cloned().collect(),
+            recent_messages: self.collect_recent_messages_for_sync(),
+            registered_siblings: self.vault.store.runtime.registered_sibling_entries.clone(),
         };
         let raw =
             postcard::to_allocvec(&delta).map_err(|e| ShadowError::Serialization(e.to_string()))?;
@@ -4575,6 +5008,27 @@ impl ShadowMessengerService {
                 .groups
                 .entry(group.group_id)
                 .or_insert(group);
+        }
+        // Y2: Import recent chat history onto companion device (deduplicated by MessageId!)
+        for (conv_id, msgs) in delta.recent_messages {
+            for msg in msgs {
+                let exists = self
+                    .vault
+                    .store
+                    .messages_by_conv
+                    .get(&conv_id)
+                    .is_some_and(|l| l.iter().any(|m| m.id == msg.id));
+                if !exists {
+                    let mid = msg.id;
+                    if let MessageBody::Text { ref text, .. } = msg.body {
+                        self.vault.search_index.index_message(conv_id, mid, text);
+                    }
+                    let _ = self.vault.store.append_message(msg);
+                }
+            }
+        }
+        if !delta.registered_siblings.is_empty() {
+            self.vault.store.runtime.registered_sibling_entries = delta.registered_siblings;
         }
         self.vault.commit()?;
         Ok(delta.sync_seq)
@@ -4757,6 +5211,7 @@ impl ShadowMessengerService {
                 session,
                 started_at_unix: now_unix(),
                 consumed_rx_seqs: BTreeSet::new(),
+                seen_stream_voice_digests: HashSet::new(),
             },
         );
         self.send_dm_wire_payload(contact_id, DirectWirePayload::CallSignal(accept))?;
@@ -4778,79 +5233,177 @@ impl ShadowMessengerService {
         Ok(())
     }
 
+    /// Phase-1 of lock-split CBR voice TX (`O2` + `O1` FIX): runs under `<1 ms` lock!
+    pub fn prepare_cbr_voice_frame_tx(
+        &mut self,
+        call_id: CallId,
+        mic_pcm_opt: Option<&[i16]>,
+    ) -> Result<Option<CbrVoiceTxPrepared>, ShadowError> {
+        self.omega.airgap_guard.require_network_radio_allowed()?;
+        if !self.active_calls.contains_key(&call_id)
+            && self.pending_outbound_calls.contains_key(&call_id)
+        {
+            return Ok(None);
+        }
+        let single_stream = self.fabric.prefers_single_stream_voice_bucket();
+        let (epoch_id, env) = {
+            let call = self
+                .active_calls
+                .get_mut(&call_id)
+                .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
+            let (rotating_epoch, env) = call
+                .session
+                .encode_next_cbr_envelope_with_epoch(mic_pcm_opt)?;
+            let target_epoch = if single_stream {
+                call.session.call_stream_bucket_epoch_id(true)
+            } else {
+                rotating_epoch
+            };
+            (target_epoch, env)
+        };
+        Ok(Some(CbrVoiceTxPrepared {
+            fabric: Arc::clone(&self.fabric),
+            epoch_id,
+            envelope: env,
+            use_fanout: single_stream,
+        }))
+    }
+
     pub fn send_cbr_voice_frame(
         &mut self,
         call_id: CallId,
         mic_pcm_opt: Option<&[i16]>,
     ) -> Result<(), ShadowError> {
+        let Some(prepared) = self.prepare_cbr_voice_frame_tx(call_id, mic_pcm_opt)? else {
+            return Ok(());
+        };
+        if prepared.use_fanout {
+            prepared
+                .fabric
+                .deposit_fanout_through_mixnet(prepared.epoch_id, prepared.envelope)
+        } else {
+            prepared
+                .fabric
+                .deposit_through_mixnet(prepared.epoch_id, prepared.envelope, true)
+        }
+    }
+
+    /// Phase-1 of lock-split CBR voice RX (`O2` + `O1` FIX): runs under `<1 ms` lock!
+    pub fn prepare_cbr_voice_rx_fetch(
+        &self,
+        call_id: CallId,
+    ) -> Result<Option<CbrVoiceRxPlan>, ShadowError> {
         self.omega.airgap_guard.require_network_radio_allowed()?;
         if !self.active_calls.contains_key(&call_id)
             && self.pending_outbound_calls.contains_key(&call_id)
         {
-            // Outbound call is still ringing while waiting for peer Accept — no-op (no error spam!).
-            return Ok(());
+            return Ok(None);
         }
-        let (rotating_epoch, env) = {
-            let call = self
-                .active_calls
-                .get_mut(&call_id)
-                .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
-            call.session
-                .encode_next_cbr_envelope_with_epoch(mic_pcm_opt)?
+        let call = self
+            .active_calls
+            .get(&call_id)
+            .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
+        if self.fabric.prefers_single_stream_voice_bucket() {
+            return Ok(Some(CbrVoiceRxPlan {
+                fabric: Arc::clone(&self.fabric),
+                unconsumed_seq_epochs: Vec::new(),
+                single_stream_bucket: Some(call.session.call_stream_bucket_epoch_id(false)),
+            }));
+        }
+        let unconsumed: Vec<(u64, BlindedEpochId)> = call
+            .session
+            .rx_window_epoch_ids(16)
+            .into_iter()
+            .filter(|(seq, _)| !call.consumed_rx_seqs.contains(seq))
+            .collect();
+        Ok(Some(CbrVoiceRxPlan {
+            fabric: Arc::clone(&self.fabric),
+            unconsumed_seq_epochs: unconsumed,
+            single_stream_bucket: None,
+        }))
+    }
+
+    /// Phase-2 of lock-split CBR voice RX (`O2` FIX): 100% LOCK-FREE network I/O!
+    pub fn execute_cbr_voice_rx_plan(plan: CbrVoiceRxPlan) -> CbrVoiceRxFetched {
+        if let Some(bucket) = plan.single_stream_bucket {
+            let stream_fanout = plan.fabric.read_all_fanout(&bucket);
+            return CbrVoiceRxFetched {
+                unconsumed_seq_epochs: Vec::new(),
+                fetched_once: Vec::new(),
+                stream_fanout,
+            };
+        }
+        let fetched_once = if plan.unconsumed_seq_epochs.is_empty() {
+            Vec::new()
+        } else {
+            let epoch_ids: Vec<BlindedEpochId> = plan
+                .unconsumed_seq_epochs
+                .iter()
+                .map(|(_, ep)| *ep)
+                .collect();
+            plan.fabric.fetch_once_batch(&epoch_ids)
         };
-        self.fabric
-            .deposit_through_mixnet(rotating_epoch, env, true)
+        CbrVoiceRxFetched {
+            unconsumed_seq_epochs: plan.unconsumed_seq_epochs,
+            fetched_once,
+            stream_fanout: Vec::new(),
+        }
+    }
+
+    /// Phase-3 of lock-split CBR voice RX (`O2` + `O1` FIX): runs under `<1 ms` lock!
+    pub fn commit_cbr_voice_rx_fetched(
+        &mut self,
+        call_id: CallId,
+        fetched: CbrVoiceRxFetched,
+    ) -> Result<Option<Vec<i16>>, ShadowError> {
+        let Some(call) = self.active_calls.get_mut(&call_id) else {
+            return Ok(None);
+        };
+        for env in fetched.stream_fanout {
+            let dig = *blake3::hash(env.as_bytes()).as_bytes();
+            if call.seen_stream_voice_digests.contains(&dig) {
+                continue;
+            }
+            if let Ok(seq) = call.session.ingest_cbr_envelope(&env) {
+                call.consumed_rx_seqs.insert(seq);
+                call.seen_stream_voice_digests.insert(dig);
+                if call.seen_stream_voice_digests.len() > MAX_CONSUMED_CALL_RX_SEQS * 2 {
+                    call.seen_stream_voice_digests.clear();
+                    call.seen_stream_voice_digests.insert(dig);
+                }
+            }
+        }
+        for ((seq, _), env_opt) in fetched
+            .unconsumed_seq_epochs
+            .into_iter()
+            .zip(fetched.fetched_once)
+        {
+            if let Some(env) = env_opt
+                && !call.consumed_rx_seqs.contains(&seq)
+            {
+                call.session.ingest_cbr_envelope_for_seq(seq, &env)?;
+                call.consumed_rx_seqs.insert(seq);
+                while call.consumed_rx_seqs.len() > MAX_CONSUMED_CALL_RX_SEQS {
+                    if let Some(&oldest) = call.consumed_rx_seqs.first() {
+                        call.consumed_rx_seqs.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(call.session.pop_playout_pcm())
     }
 
     pub fn poll_cbr_voice_playout(
         &mut self,
         call_id: CallId,
     ) -> Result<Option<Vec<i16>>, ShadowError> {
-        self.omega.airgap_guard.require_network_radio_allowed()?;
-        if !self.active_calls.contains_key(&call_id)
-            && self.pending_outbound_calls.contains_key(&call_id)
-        {
-            // Outbound call is still ringing while waiting for peer Accept — return silence cleanly.
+        let Some(plan) = self.prepare_cbr_voice_rx_fetch(call_id)? else {
             return Ok(None);
-        }
-        let unconsumed: Vec<(u64, BlindedEpochId)> = {
-            let call = self
-                .active_calls
-                .get(&call_id)
-                .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
-            call.session
-                .rx_window_epoch_ids(16)
-                .into_iter()
-                .filter(|(seq, _)| !call.consumed_rx_seqs.contains(seq))
-                .collect()
         };
-        if !unconsumed.is_empty() {
-            let epoch_ids: Vec<BlindedEpochId> = unconsumed.iter().map(|(_, ep)| *ep).collect();
-            let fetched = self.fabric.fetch_once_batch(&epoch_ids);
-            let call = self
-                .active_calls
-                .get_mut(&call_id)
-                .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
-            for ((seq, _), env_opt) in unconsumed.into_iter().zip(fetched) {
-                if let Some(env) = env_opt {
-                    call.session.ingest_cbr_envelope_for_seq(seq, &env)?;
-                    call.consumed_rx_seqs.insert(seq);
-                    // VLN-70 FIX: Bound `consumed_rx_seqs` in RAM!
-                    while call.consumed_rx_seqs.len() > MAX_CONSUMED_CALL_RX_SEQS {
-                        if let Some(&oldest) = call.consumed_rx_seqs.first() {
-                            call.consumed_rx_seqs.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let call = self
-            .active_calls
-            .get_mut(&call_id)
-            .ok_or_else(|| ShadowError::NotFound("active voice call".into()))?;
-        Ok(call.session.pop_playout_pcm())
+        let fetched = Self::execute_cbr_voice_rx_plan(plan);
+        self.commit_cbr_voice_rx_fetched(call_id, fetched)
     }
 
     pub fn active_call_sas(&self, call_id: CallId) -> Option<String> {
@@ -4896,8 +5449,552 @@ impl ShadowMessengerService {
                 DirectWirePayload::CallSignal(CallSignalFrame::Hangup { call_id }),
             );
             self.vault.commit()?;
+        } else if let Some((contact_id, _pending)) = self.pending_outbound_calls.remove(&call_id) {
+            // O1 FIX: Cancelling while still ringing MUST send `CallSignalFrame::Hangup` so callee stops ringing!
+            self.vault
+                .store
+                .update_call_status(call_id, CallStatus::Ended, 0);
+            let _ = self.send_dm_wire_payload(
+                contact_id,
+                DirectWirePayload::CallSignal(CallSignalFrame::Hangup { call_id }),
+            );
+            self.vault.commit()?;
         }
         Ok(())
+    }
+
+    // =========================================================================
+    // 5B. LOCK-SPLIT 3-PHASE NETWORK I/O HELPERS (`O2` FIX)
+    // =========================================================================
+
+    /// Phase 1 of lock-split `poll_mixnet_inbound`: snapshot all epochs to fetch under `<2 ms` lock!
+    pub fn prepare_inbound_poll_plan(&self) -> Result<InboundPollNetworkPlan, ShadowError> {
+        self.omega.airgap_guard.require_network_radio_allowed()?;
+        let mut fetch_set: HashSet<BlindedEpochId> = HashSet::new();
+        let mut fanout_set: HashSet<BlindedEpochId> = HashSet::new();
+        let now = now_unix();
+
+        // 1. Pending compact contact accepts & pending outbound contact invites
+        for item in &self.vault.store.runtime.pending_compact_contact_accepts {
+            if now <= item.expires_at_unix
+                && let Ok(ptr) = CompactContactInvitePointer::from_uri(&item.pointer_uri)
+            {
+                fanout_set.insert(ptr.card_epoch_id);
+            }
+        }
+        for p in &self.vault.store.runtime.pending_contact_invites {
+            if p.responder_state.bundle.expires_at_unix == 0
+                || now <= p.responder_state.bundle.expires_at_unix
+            {
+                fetch_set.insert(p.rendezvous_epoch_id);
+            }
+        }
+
+        // 2. Pending group join links & compact group joins & outbound group welcomes
+        for link in &self.vault.store.runtime.pending_group_join_links {
+            if !link.revoked && now <= link.expires_at_unix && link.used_count < link.max_uses {
+                fetch_set.insert(link.join_mailbox_epoch_id);
+            }
+        }
+        for item in &self.vault.store.runtime.pending_compact_group_joins {
+            if now <= item.expires_at_unix
+                && let Ok(ptr) = CompactGroupJoinPointer::from_uri(&item.pointer_uri)
+            {
+                fanout_set.insert(ptr.invite_epoch_id);
+            }
+        }
+        for pending in &self.vault.store.runtime.pending_outbound_joins {
+            fetch_set.insert(pending.reply_epoch_id);
+        }
+
+        // 3. Contact DM sliding-window RX BACAP epochs
+        let next_cycle = self.poll_cycle_counter.wrapping_add(1);
+        let full_window_sweep = !self.fabric.is_live_network() || next_cycle.is_multiple_of(12);
+        let window_len = if full_window_sweep {
+            BACAP_SLIDING_WINDOW
+        } else {
+            8
+        };
+        for (&cid, bundle) in &self.vault.store.contact_sessions {
+            if self
+                .vault
+                .store
+                .contacts
+                .get(&cid)
+                .is_some_and(|c| c.blocked)
+            {
+                continue;
+            }
+            let cap = MailboxCapability::from_epoch_state(
+                bundle.rx_mailbox_secret,
+                bundle.rx_mailbox_epoch,
+            );
+            for (_, ticket) in cap.sliding_window_tickets(&bundle.rx_consumed_epochs, window_len) {
+                fetch_set.insert(ticket.epoch_id);
+            }
+            // Y3: Prefetch authenticated SessionResync mailbox
+            if let Some(ref self_id) = bundle.self_contact_identity
+                && let Some(contact) = self.vault.store.contacts.get(&cid)
+            {
+                let (rmbox, _) = faz4_faz5_protocols::resync_mailbox_and_key(
+                    &contact.identity_verifying_key,
+                    &self_id.verifying_key,
+                );
+                fetch_set.insert(rmbox);
+            }
+        }
+        // Y2: Prefetch companion device handshake & sibling session mailboxes
+        if let Some(sib_ep) = self.vault.store.runtime.own_sibling_rendezvous_epoch_id {
+            fetch_set.insert(sib_ep);
+        }
+        for sess in self.vault.store.runtime.peer_sibling_sessions.values() {
+            let cap =
+                MailboxCapability::from_epoch_state(sess.rx_mailbox_secret, sess.rx_mailbox_epoch);
+            for (_, ticket) in cap.sliding_window_tickets(&sess.rx_consumed_epochs, 8) {
+                fetch_set.insert(ticket.epoch_id);
+            }
+        }
+
+        // 4. PQ-MLS group current + rollback fanout mailboxes
+        for snap in self.vault.store.group_mls_states.values() {
+            let mls = PqMlsGroupState::from_snapshot(snap.clone());
+            fanout_set.insert(mls.current_mailbox_epoch_id());
+            if let Some((prev_mbox, _)) = mls.rollback_mailbox_target() {
+                fanout_set.insert(prev_mbox);
+            }
+        }
+
+        Ok(InboundPollNetworkPlan {
+            fabric: Arc::clone(&self.fabric),
+            fetch_once_epochs: fetch_set.into_iter().collect(),
+            read_fanout_epochs: fanout_set.into_iter().collect(),
+        })
+    }
+
+    /// Phase 2 of lock-split `poll_mixnet_inbound`: 100% LOCK-FREE network I/O!
+    pub fn execute_inbound_poll_plan(plan: InboundPollNetworkPlan) -> InboundPollNetworkData {
+        let mut fetch_once_map = HashMap::with_capacity(plan.fetch_once_epochs.len());
+        if !plan.fetch_once_epochs.is_empty() {
+            let vals = plan.fabric.fetch_once_batch(&plan.fetch_once_epochs);
+            for (ep, v) in plan.fetch_once_epochs.into_iter().zip(vals) {
+                fetch_once_map.insert(ep, v);
+            }
+        }
+        let mut read_fanout_map = HashMap::with_capacity(plan.read_fanout_epochs.len());
+        if !plan.read_fanout_epochs.is_empty() {
+            let vals = plan.fabric.read_all_fanout_batch(&plan.read_fanout_epochs);
+            for (ep, v) in plan.read_fanout_epochs.into_iter().zip(vals) {
+                read_fanout_map.insert(ep, v);
+            }
+        }
+        InboundPollNetworkData {
+            fetch_once_map,
+            read_fanout_map,
+        }
+    }
+
+    /// Phase 3 of lock-split `poll_mixnet_inbound`: consume prefetched cells & commit under short lock!
+    pub fn commit_inbound_poll_data(
+        &mut self,
+        data: InboundPollNetworkData,
+    ) -> Result<PollInboundSummary, ShadowError> {
+        let orig_fabric = Arc::clone(&self.fabric);
+        let prefetched: Arc<dyn MixnetFabric> = Arc::new(PrefetchedMixnetFabric {
+            inner: Arc::clone(&orig_fabric),
+            fetch_once_map: std::sync::Mutex::new(data.fetch_once_map),
+            read_fanout_map: std::sync::Mutex::new(data.read_fanout_map),
+        });
+        self.fabric = prefetched;
+        let run_res = (|| -> Result<PollInboundSummary, ShadowError> {
+            let new_contacts = self.poll_pending_contact_invites()?.len();
+            let admitted_group_members = self.process_pending_group_joins()?;
+            let joined_groups = self.poll_group_welcomes()?.len();
+            let new_events = self.poll_all_inbound()?;
+            let pending_compact_invites = self.pending_compact_invite_count();
+            Ok(PollInboundSummary {
+                new_contacts,
+                admitted_group_members,
+                joined_groups,
+                new_events,
+                pending_compact_invites,
+            })
+        })();
+        self.fabric = orig_fabric;
+        run_res
+    }
+
+    /// Pure CPU CDR + uniform 4096 B chunk preparation callable 100% OUTSIDE `service` mutex (`O2` FIX)!
+    pub fn prepare_file_attachment_lockfree(
+        raw_bytes: &[u8],
+        original_filename: &str,
+    ) -> Result<PreparedFileAttachment, ShadowError> {
+        let guard = StrictCdrGuard::default();
+        let sanitized = guard.disarm_and_reconstruct(raw_bytes, original_filename)?;
+        let (manifest, chunks) = prepare_presanitized_attachment_uniform_4096(
+            &sanitized.reconstructed_bytes,
+            sanitized.mime,
+            sanitized.safe_filename,
+            sanitized.cdr_reconstructed,
+        )?;
+        let chunk_pairs = chunks
+            .into_iter()
+            .map(|c| (c.epoch_id, c.envelope))
+            .collect();
+        Ok(PreparedFileAttachment {
+            manifest,
+            sanitized_bytes: sanitized.reconstructed_bytes,
+            chunk_pairs,
+        })
+    }
+
+    /// Retrieve a cloned fabric Arc for lock-free outbound attachment/invite batch upload (`O2` FIX).
+    pub fn fabric_handle(&self) -> Arc<dyn MixnetFabric> {
+        Arc::clone(&self.fabric)
+    }
+
+    /// Commit an already-uploaded attachment blob & message body under short lock (`O2` FIX).
+    pub fn commit_prepared_file_attachment(
+        &mut self,
+        conv_id: ConversationId,
+        prepared: PreparedFileAttachment,
+        caption: Option<String>,
+    ) -> Result<(MessageId, AttachmentManifest), ShadowError> {
+        let is_ram_only = self
+            .vault
+            .store
+            .conversations
+            .get(&conv_id)
+            .is_some_and(|c| c.ephemeral_ram_only);
+        if is_ram_only {
+            self.ephemeral_ram_blobs.insert(
+                prepared.manifest.attachment_id,
+                zeroize::Zeroizing::new(prepared.sanitized_bytes),
+            );
+        } else {
+            self.vault
+                .put_encrypted_blob(prepared.manifest.attachment_id, &prepared.sanitized_bytes)?;
+        }
+        let body = MessageBody::FileAttachment {
+            manifest: prepared.manifest.clone(),
+            caption: caption.clone(),
+        };
+        let msg_id = self.send_message_body(conv_id, body)?;
+        if !is_ram_only && let Some(cap) = caption {
+            self.vault.search_index.index_message(conv_id, msg_id, &cap);
+        }
+        self.vault.commit()?;
+        Ok((msg_id, prepared.manifest))
+    }
+
+    /// Phase 1 of lock-split attachment download (`O2` FIX).
+    pub fn prepare_attachment_download_plan(
+        &mut self,
+        manifest: &AttachmentManifest,
+        persist_to_disk: bool,
+    ) -> Result<AttachmentDownloadPlan, ShadowError> {
+        if let Some(ram_blob) = self.ephemeral_ram_blobs.get(&manifest.attachment_id) {
+            return Ok(AttachmentDownloadPlan::Cached {
+                safe_filename: manifest.safe_filename.clone(),
+                sanitized_mime: manifest.sanitized_mime.clone(),
+                bytes: ram_blob.to_vec(),
+            });
+        }
+        if persist_to_disk
+            && let Some(cached) = self.vault.get_encrypted_blob(manifest.attachment_id)?
+        {
+            return Ok(AttachmentDownloadPlan::Cached {
+                safe_filename: manifest.safe_filename.clone(),
+                sanitized_mime: manifest.sanitized_mime.clone(),
+                bytes: cached,
+            });
+        }
+        self.omega.airgap_guard.require_network_radio_allowed()?;
+        let missing =
+            if let Some(assembler) = self.in_progress_attachments.get(&manifest.attachment_id) {
+                assembler.missing_chunks()
+            } else {
+                ChunkedAttachmentAssembler::new(manifest.clone()).missing_chunks()
+            };
+        Ok(AttachmentDownloadPlan::NeedNetwork {
+            manifest: manifest.clone(),
+            persist_to_disk,
+            fabric: Arc::clone(&self.fabric),
+            missing,
+        })
+    }
+
+    /// Phase 1 of lock-split attachment download by `(conv_id, msg_id)` (`O2` FIX).
+    pub fn prepare_attachment_download_by_message_id_plan(
+        &mut self,
+        conv_id: ConversationId,
+        msg_id: MessageId,
+    ) -> Result<AttachmentDownloadPlan, ShadowError> {
+        let is_ram_only = self
+            .vault
+            .store
+            .conversations
+            .get(&conv_id)
+            .is_some_and(|c| c.ephemeral_ram_only);
+        let msg_opt = if is_ram_only {
+            self.ephemeral_ram_messages
+                .get(&conv_id)
+                .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                .cloned()
+        } else {
+            self.vault
+                .store
+                .messages_by_conv
+                .get(&conv_id)
+                .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                .cloned()
+        };
+        let msg = msg_opt.ok_or_else(|| ShadowError::NotFound("attachment message".into()))?;
+        let effective = match &msg.body {
+            MessageBody::BundledWithControl { primary, .. } => primary.to_message_body(),
+            other => other.clone(),
+        };
+        let manifest = match &effective {
+            MessageBody::FileAttachment { manifest, .. }
+            | MessageBody::VoiceNote { manifest, .. } => manifest.clone(),
+            _ => {
+                return Err(ShadowError::NotFound(
+                    "message has no attachment manifest".into(),
+                ));
+            }
+        };
+        self.prepare_attachment_download_plan(&manifest, !is_ram_only)
+    }
+
+    /// Phase 2 of lock-split attachment download (`O2` FIX): 100% LOCK-FREE fanout fetch!
+    pub fn execute_attachment_download_plan(
+        manifest: AttachmentManifest,
+        persist_to_disk: bool,
+        fabric: Arc<dyn MixnetFabric>,
+        missing: Vec<(u32, BlindedEpochId)>,
+    ) -> AttachmentDownloadFetched {
+        let epochs: Vec<BlindedEpochId> = missing.iter().map(|(_, ep)| *ep).collect();
+        let fetched_fanout = fabric.read_all_fanout_batch(&epochs);
+        AttachmentDownloadFetched {
+            manifest,
+            persist_to_disk,
+            missing,
+            fetched_fanout,
+        }
+    }
+
+    /// Phase 3 of lock-split attachment download (`O2` FIX): verify & persist under short lock!
+    pub fn commit_attachment_download_fetched(
+        &mut self,
+        fetched: AttachmentDownloadFetched,
+    ) -> Result<(String, String, Vec<u8>), ShadowError> {
+        let manifest = fetched.manifest;
+        let mut assembler = self
+            .in_progress_attachments
+            .remove(&manifest.attachment_id)
+            .unwrap_or_else(|| ChunkedAttachmentAssembler::new(manifest.clone()));
+        let mut first_missing_idx: Option<u32> = None;
+        for ((chunk_idx, _), envs) in fetched.missing.into_iter().zip(fetched.fetched_fanout) {
+            let mut accepted = false;
+            for env in &envs {
+                if assembler.ingest_chunk(chunk_idx, env).is_ok() {
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted && first_missing_idx.is_none() {
+                first_missing_idx = Some(chunk_idx);
+            }
+        }
+        if let Some(chunk_idx) = first_missing_idx {
+            if self.in_progress_attachments.len() < 32 {
+                self.in_progress_attachments
+                    .insert(manifest.attachment_id, assembler);
+            }
+            return Err(ShadowError::Mailbox(format!(
+                "missing or invalid attachment chunk {chunk_idx} (checkpoint saved for resume)"
+            )));
+        }
+        let verified_bytes = assembler.finalize_verified()?;
+        if fetched.persist_to_disk {
+            self.vault
+                .put_encrypted_blob(manifest.attachment_id, &verified_bytes)?;
+            self.vault.commit()?;
+        } else {
+            self.ephemeral_ram_blobs.insert(
+                manifest.attachment_id,
+                zeroize::Zeroizing::new(verified_bytes.clone()),
+            );
+        }
+        Ok((
+            manifest.safe_filename.clone(),
+            manifest.sanitized_mime.clone(),
+            verified_bytes,
+        ))
+    }
+
+    /// Phase 1 of lock-split contact invite creation (`O2` FIX): mint keys/cells without holding lock across publish!
+    pub fn prepare_contact_invite_lockfree(
+        &self,
+        reuse_existing: bool,
+    ) -> Result<PreparedContactInvite, ShadowError> {
+        self.omega.airgap_guard.require_private_key_custody()?;
+        let now = now_unix();
+        let current_name = self.vault.store.settings.self_display_name.clone();
+        if reuse_existing {
+            let candidate_idx = self
+                .vault
+                .store
+                .runtime
+                .pending_contact_invites
+                .iter()
+                .rposition(|p| {
+                    p.responder_state.bundle.expires_at_unix > now.saturating_add(300)
+                        && p.compact_uri.is_some()
+                        && p.offline_full_uri.is_some()
+                        && p.compact_uri
+                            .as_deref()
+                            .and_then(|u| CompactContactInvitePointer::from_uri(u).ok())
+                            .is_some_and(|ptr| {
+                                let trimmed = current_name.trim();
+                                let mut trunc_end = trimmed.len().min(32);
+                                while trunc_end > 0 && !trimmed.is_char_boundary(trunc_end) {
+                                    trunc_end -= 1;
+                                }
+                                ptr.display_name_hint == trimmed[..trunc_end]
+                            })
+                });
+            if let Some(idx) = candidate_idx {
+                let p = &self.vault.store.runtime.pending_contact_invites[idx];
+                let bundle = ContactInviteBundle {
+                    uri: p.compact_uri.clone().unwrap_or_default(),
+                    offline_uri: p.offline_full_uri.clone().unwrap_or_default(),
+                    display_name: current_name,
+                    expires_at_unix: p.responder_state.bundle.expires_at_unix,
+                };
+                let cells: Vec<WireEnvelope> = if self.fabric.is_live_network()
+                    && p.last_card_publish_unix == 0
+                    && !p.sealed_card_cells.is_empty()
+                {
+                    p.sealed_card_cells
+                        .iter()
+                        .filter_map(|b| WireEnvelope::new_checked(b.clone()).ok())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                return Ok(PreparedContactInvite {
+                    existing_bundle: Some(bundle),
+                    fabric: Arc::clone(&self.fabric),
+                    card_epoch_id: p.card_epoch_id,
+                    cells_to_publish: cells,
+                    new_pending: None,
+                    republish_idx: Some(idx),
+                });
+            }
+        }
+
+        // Multi-reader static QR / invite card uses Quad-Hybrid Signed Prekey (`X25519 +
+        // ML-KEM-1024 + HQC-256`) + `Ed25519 + ML-DSA-87 + SLH-DSA-256f` + `consumed_init_digests`
+        // anti-replay cache (omitting single-use OPK so multiple friends scanning the same static
+        // QR code all pair cleanly until 24h expiry or explicit manual rotation).
+        let expires_at_unix = now + 86_400;
+        let responder_state =
+            ResponderPrekeyState::generate_with_expiry(false, expires_at_unix, true)?;
+        let rendezvous_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
+        let card = ContactInviteCard::new_signed(
+            &responder_state.identity,
+            current_name.clone(),
+            rendezvous_epoch_id,
+            responder_state.bundle.clone(),
+            expires_at_unix,
+        )?;
+        let offline_uri = card.to_uri()?;
+        let card_epoch_id = BlindedEpochId(hybrid_random_array::<32>()?);
+        let card_seal_key = hybrid_random_array::<32>()?;
+        let (pointer, card_bytes) = CompactContactInvitePointer::new_signed(
+            &responder_state.identity,
+            &card,
+            card_epoch_id,
+            card_seal_key,
+        )?;
+        let compact_uri = pointer.to_uri()?;
+        let card_outer_key = compact_card_outer_cell_key(&card_seal_key, &card_epoch_id);
+        let cells = seal_into_uniform_4096_cells(
+            &card_outer_key,
+            &card_epoch_id,
+            EnvelopeKind::ContactInviteCard,
+            &card_bytes,
+        )?;
+        let sealed_card_cells: Vec<Vec<u8>> = cells.iter().map(|c| c.as_bytes().to_vec()).collect();
+        let pending = PersistedPendingContactInvite {
+            rendezvous_epoch_id,
+            responder_state: responder_state.export_for_vault(),
+            card_epoch_id: Some(card_epoch_id),
+            card_seal_key: Some(card_seal_key),
+            compact_uri: Some(compact_uri.clone()),
+            offline_full_uri: Some(offline_uri.clone()),
+            sealed_card_cells,
+            last_card_publish_unix: 0,
+        };
+        let bundle = ContactInviteBundle {
+            uri: compact_uri,
+            offline_uri,
+            display_name: current_name,
+            expires_at_unix,
+        };
+        Ok(PreparedContactInvite {
+            existing_bundle: None,
+            fabric: Arc::clone(&self.fabric),
+            card_epoch_id: Some(card_epoch_id),
+            cells_to_publish: cells,
+            new_pending: Some((pending, bundle)),
+            republish_idx: None,
+        })
+    }
+
+    /// Phase 3 of lock-split contact invite creation (`O2` FIX): persist after lock-free fanout upload!
+    pub fn commit_contact_invite_published(
+        &mut self,
+        prepared: PreparedContactInvite,
+        published_ok: bool,
+    ) -> Result<ContactInviteBundle, ShadowError> {
+        let now = now_unix();
+        if let Some(bundle) = prepared.existing_bundle {
+            if published_ok
+                && let Some(idx) = prepared.republish_idx
+                && let Some(entry) = self
+                    .vault
+                    .store
+                    .runtime
+                    .pending_contact_invites
+                    .get_mut(idx)
+            {
+                entry.last_card_publish_unix = now;
+                let _ = self.vault.commit();
+            }
+            return Ok(bundle);
+        }
+        let (mut pending, bundle) = prepared
+            .new_pending
+            .ok_or_else(|| ShadowError::Storage("missing prepared invite".into()))?;
+        if published_ok {
+            pending.last_card_publish_unix = now;
+        }
+        self.vault
+            .store
+            .runtime
+            .pending_contact_invites
+            .retain(|p| p.responder_state.bundle.expires_at_unix > now);
+        if self.vault.store.runtime.pending_contact_invites.len() >= 16 {
+            self.vault.store.runtime.pending_contact_invites.remove(0);
+        }
+        self.vault
+            .store
+            .runtime
+            .pending_contact_invites
+            .push(pending);
+        self.vault.commit()?;
+        Ok(bundle)
     }
 
     // =========================================================================
@@ -5046,6 +6143,10 @@ impl ShadowMessengerService {
                 }
             }
         }
+
+        // A2. Poll authenticated SessionResync mailboxes (`Y3`) & Signal Sesame companion/sibling inboxes (`Y2`)!
+        self.poll_session_resync_mailboxes(&mut events);
+        self.poll_sibling_device_inboxes(&mut events);
 
         // B. Poll every PQ-MLS group's outer-sealed epoch fanout mailbox (handling Commits, LeaveProposals & AppMessages!)
         let group_ids: Vec<GroupId> = self.vault.store.group_mls_states.keys().copied().collect();
@@ -5396,41 +6497,51 @@ impl ShadowMessengerService {
                     let Ok(gpayload) = postcard::from_bytes::<GroupWirePayload>(&pt) else {
                         return false;
                     };
-                    if let (
-                        Some(cid),
+                    let member_opt = mls.members().find(|m| m.leaf_index == sender_leaf);
+                    let voter_tag = member_opt.map(|m| m.verifying_key).unwrap_or([1u8; 32]);
+                    let is_group_admin = member_opt
+                        .is_some_and(|m| matches!(m.role, GroupRole::Owner | GroupRole::Admin));
+                    match gpayload {
                         GroupWirePayload::AppMessage {
                             msg_id,
                             sender_name,
                             body,
                             expires_at_unix,
-                        },
-                    ) = (conv_id, gpayload)
-                    {
-                        let member_opt = mls.members().find(|m| m.leaf_index == sender_leaf);
-                        let voter_tag = member_opt.map(|m| m.verifying_key).unwrap_or([1u8; 32]);
-                        // Skip messages from locally blocked peers even inside group chats!
-                        if self
-                            .vault
-                            .store
-                            .contacts
-                            .values()
-                            .any(|c| c.blocked && c.identity_verifying_key == voter_tag)
-                        {
-                            return false;
+                        } => {
+                            if let Some(cid) = conv_id {
+                                // Skip messages from locally blocked peers even inside group chats!
+                                if self
+                                    .vault
+                                    .store
+                                    .contacts
+                                    .values()
+                                    .any(|c| c.blocked && c.identity_verifying_key == voter_tag)
+                                {
+                                    return false;
+                                }
+                                let _ = self.apply_inbound_chat_body(
+                                    cid,
+                                    None,
+                                    voter_tag,
+                                    is_group_admin,
+                                    msg_id,
+                                    sender_name,
+                                    body,
+                                    expires_at_unix,
+                                );
+                                *events += 1;
+                            }
                         }
-                        let is_group_admin = member_opt
-                            .is_some_and(|m| matches!(m.role, GroupRole::Owner | GroupRole::Admin));
-                        let _ = self.apply_inbound_chat_body(
-                            cid,
-                            None,
-                            voter_tag,
-                            is_group_admin,
-                            msg_id,
-                            sender_name,
-                            body,
-                            expires_at_unix,
-                        );
-                        *events += 1;
+                        other => {
+                            self.handle_faz4_faz5_group_payload(
+                                gid,
+                                sender_leaf,
+                                voter_tag,
+                                is_group_admin,
+                                other,
+                                events,
+                            );
+                        }
                     }
                 }
                 false
@@ -5458,7 +6569,22 @@ impl ShadowMessengerService {
                 .get_mut(&cid)
                 .ok_or_else(|| ShadowError::NotFound("contact session".into()))?;
             let mut ratchet = TripleRatchetState::from_snapshot(bundle.ratchet.clone());
-            let pt = ratchet.decrypt_message(&pkt, &bundle.transcript_hash)?;
+            let pt = match ratchet.decrypt_message(&pkt, &bundle.transcript_hash) {
+                Ok(pt) => {
+                    bundle.consecutive_decrypt_failures = 0;
+                    pt
+                }
+                Err(e) => {
+                    bundle.consecutive_decrypt_failures =
+                        bundle.consecutive_decrypt_failures.saturating_add(1);
+                    let trigger_resync = bundle.consecutive_decrypt_failures >= 3;
+                    if trigger_resync {
+                        bundle.consecutive_decrypt_failures = 0;
+                        let _ = self.request_session_resync(cid);
+                    }
+                    return Err(e);
+                }
+            };
             bundle.ratchet = ratchet.snapshot();
 
             let mut cap = MailboxCapability::from_epoch_state(
@@ -5773,7 +6899,7 @@ impl ShadowMessengerService {
                 .iter()
                 .position(|p| p.rendezvous_epoch_id == ep)
             {
-                let pending = self.vault.store.runtime.pending_contact_invites[pos].clone();
+                let mut pending = self.vault.store.runtime.pending_contact_invites[pos].clone();
                 let hs_outer = handshake_outer_cell_key(
                     &pending.responder_state.bundle.identity_verifying_key,
                     &ep,
@@ -5782,10 +6908,19 @@ impl ShadowMessengerService {
                     .reassembler_for(ep.0)
                     .ingest_sealed_envelope(&hs_outer, &ep, &env)
                     && self
-                        .complete_inbound_contact_handshake(&pending, &raw, now)
+                        .complete_inbound_contact_handshake(&mut pending, &raw, now)
                         .is_ok()
                 {
-                    self.vault.store.runtime.pending_contact_invites.remove(pos);
+                    // Persist updated anti-replay cache without deleting multi-reader static QR!
+                    if let Some(slot) = self
+                        .vault
+                        .store
+                        .runtime
+                        .pending_contact_invites
+                        .get_mut(pos)
+                    {
+                        *slot = pending;
+                    }
                     events += 1;
                 }
                 continue;
@@ -6208,9 +7343,17 @@ impl ShadowMessengerService {
             real_hops as u32
         };
 
+        let dpi_obfuscation = if self.live_fabric_ref.is_some()
+            && !self.vault.store.settings.live_enable_dpi_wrapper
+        {
+            "None".into()
+        } else {
+            format!("{:?}", self.fabric.dpi_mode())
+        };
+
         NetworkHudSnapshot {
             backend_name,
-            dpi_obfuscation: format!("{:?}", self.fabric.dpi_mode()),
+            dpi_obfuscation,
             active_hops: hops,
             real_envelopes_emitted: real_cnt,
             cover_envelopes_emitted: cover_cnt,
@@ -6221,6 +7364,7 @@ impl ShadowMessengerService {
             active_planes,
             pir_omr_enabled: pir_omr,
             anonymity_set_estimate,
+            estimated_rtt_ms: self.fabric.estimated_rtt_ms(),
         }
     }
 
@@ -6820,6 +7964,8 @@ impl ShadowMessengerService {
                 .retain(|e| !(e.epoch_id == tx_epoch_id && sent_ok.contains(&e.envelope_bytes)));
             let _ = self.vault.commit();
         }
+        // Y2: Fan-out encrypted DM payloads to verified companion sibling devices (Signal Sesame)!
+        self.fanout_dm_to_peer_siblings(contact_id, &payload);
         Ok(())
     }
 
@@ -6928,16 +8074,43 @@ impl ShadowMessengerService {
                                 session,
                                 started_at_unix: now_unix(),
                                 consumed_rx_seqs: BTreeSet::new(),
+                                seen_stream_voice_digests: HashSet::new(),
                             },
                         );
                     }
                 }
                 CallSignalFrame::Hangup { call_id } | CallSignalFrame::Reject { call_id } => {
+                    let is_reject = matches!(signal, CallSignalFrame::Reject { .. });
                     if let Some(call) = self.active_calls.remove(call_id) {
                         let dur = now_unix().saturating_sub(call.started_at_unix);
                         self.vault
                             .store
                             .update_call_status(*call_id, CallStatus::Ended, dur);
+                    }
+                    if let Some((caller_cid, _)) = self.incoming_call_offers.remove(call_id) {
+                        // O1 FIX: Caller cancelled while ringing -> stop callee ringtone & log Missed!
+                        self.vault.store.record_call(CallSessionRecord {
+                            call_id: *call_id,
+                            contact_id: caller_cid,
+                            outgoing: false,
+                            mode: CallMode::FullDuplexCbr,
+                            status: CallStatus::Missed,
+                            voice_anonymized: false,
+                            sas_words: String::new(),
+                            started_at_unix: quantize_timestamp_5min(now_unix()),
+                            duration_secs: 0,
+                        });
+                    }
+                    if self.pending_outbound_calls.remove(call_id).is_some() {
+                        self.vault.store.update_call_status(
+                            *call_id,
+                            if is_reject {
+                                CallStatus::Rejected
+                            } else {
+                                CallStatus::Ended
+                            },
+                            0,
+                        );
                     }
                 }
                 CallSignalFrame::Busy { call_id } => {
@@ -6957,6 +8130,13 @@ impl ShadowMessengerService {
                 if self.process_remote_kill_pill(&pill).is_ok() {
                     return Err(ShadowError::VaultPanicWiped);
                 }
+            }
+            other @ (DirectWirePayload::SessionResyncOffer { .. }
+            | DirectWirePayload::SessionResyncAccept { .. }
+            | DirectWirePayload::PeerDeviceListUpdate(_)
+            | DirectWirePayload::McElieceUpgradeChunk { .. }
+            | DirectWirePayload::McElieceUpgradeComplete { .. }) => {
+                self.handle_faz4_faz5_direct_payload(contact_id, other)?;
             }
             DirectWirePayload::OmegaTripleAndOtpEnvelope {
                 triple_salt,
@@ -7682,7 +8862,8 @@ fn reconnect_persisted_live_network(
         shaper_config: config.shaper_config.clone(),
         route,
         enable_background_cover: settings.live_enable_background_cover,
-        enable_dpi_wrapper: settings.live_enable_dpi_wrapper,
+        enable_dpi_wrapper: settings.live_enable_dpi_wrapper
+            && !settings.dpi_obfuscation_mode.eq_ignore_ascii_case("none"),
         enable_pir_omr: settings.live_enable_pir_omr,
     })
 }

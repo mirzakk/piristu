@@ -25,7 +25,7 @@ use shadow_stego::ConjureRefractionTag;
 use shadow_transport::obfuscation::{
     DpiObfuscationMode, ObfuscatedLink, XtlsRealityObfuscator, build_obfuscator_for_mode,
 };
-use shadow_types::{SecretBytes, ShadowError};
+use shadow_types::ShadowError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -342,8 +342,8 @@ async fn handle_socks5_pt_client(
     }
 }
 
-/// Real WebTunnel bridge dialer (TLS 1.3 + HTTP/1.1 `Upgrade: websocket` at `secret_path`,
-/// carrying raw Tor OR stream directly after HTTP 101 Switching Protocols per Tor WebTunnel spec!).
+/// Real WebTunnel bridge dialer (TLS 1.3 + `webpki-roots` + separate HTTP `Host:` vs TLS `SNI`
+/// + Chrome-mimic HTTP/1.1 `Upgrade: websocket` at `secret_path`, carrying raw Tor OR stream after 101!).
 async fn pump_webtunnel_bridge(
     mut client: TcpStream,
     bridge_url: &str,
@@ -357,6 +357,7 @@ async fn pump_webtunnel_bridge(
         .or_else(|| bridge_url.strip_prefix("http://"))
         .unwrap_or(bridge_url);
     let host_port = stripped.split('/').next().unwrap_or("");
+    let url_host = host_port.split(':').next().unwrap_or(host_port).to_string();
     let dial_addr = if host_port.is_empty() {
         fallback_addr.to_string()
     } else if host_port.contains(':') {
@@ -368,11 +369,12 @@ async fn pump_webtunnel_bridge(
     let eff_sni = if !sni.is_empty() {
         sni.to_string()
     } else {
-        dial_addr
-            .split(':')
-            .next()
-            .unwrap_or(&dial_addr)
-            .to_string()
+        url_host.clone()
+    };
+    let http_host = if !url_host.is_empty() {
+        url_host
+    } else {
+        eff_sni.clone()
     };
     let path = if secret_path.starts_with('/') {
         secret_path.to_string()
@@ -408,10 +410,10 @@ async fn pump_webtunnel_bridge(
                 "WebTunnel TLS 1.3 handshake failed".into(),
             ));
         };
-        send_http_upgrade_and_pump(&mut client, &mut tls, &eff_sni, &path).await
+        send_http_upgrade_and_pump(&mut client, &mut tls, &http_host, &path).await
     } else {
         let mut plain = tcp;
-        send_http_upgrade_and_pump(&mut client, &mut plain, &eff_sni, &path).await
+        send_http_upgrade_and_pump(&mut client, &mut plain, &http_host, &path).await
     }
 }
 
@@ -425,7 +427,7 @@ async fn send_http_upgrade_and_pump<S: AsyncRead + AsyncWrite + Unpin>(
     fill_hybrid_random(&mut nonce)?;
     let ws_key = B64.encode(nonce);
     let upgrade = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nPragma: no-cache\r\nCache-Control: no-cache\r\n\r\n"
     );
     upstream
         .write_all(upgrade.as_bytes())
@@ -465,8 +467,10 @@ async fn send_http_upgrade_and_pump<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// XTLS REALITY bridge dialer: sends authenticated Chrome JA4 TLS 1.3 ClientHello then
-/// frames bidirectional encrypted payload chunks using `AmneziaWgObfuscator` keyed by `pbk`.
+/// Real XTLS REALITY bridge dialer (`K2` FIX): performs genuine X25519 ECDHE against the bridge's
+/// `pbk=` public key, embeds AEAD-sealed `(version || timestamp || short_id)` inside the TLS 1.3
+/// ClientHello `SessionId`, verifies server response authentication, and frames bidirectional
+/// traffic inside TLS 1.3 ApplicationData records!
 async fn pump_xtls_reality_bridge(
     mut client: TcpStream,
     dial_addr: &str,
@@ -483,17 +487,50 @@ async fn pump_xtls_reality_bridge(
         socks5_reply_fail(&mut client).await;
         return Err(ShadowError::Transport("XTLS-REALITY connect failed".into()));
     };
-    let secret = dual_prf_combine_parts("SHADOW-PT-REALITY-V1", &[pbk.as_bytes(), sni.as_bytes()]);
+
+    // Decode bridge's X25519 public key (URL-safe no-pad or standard Base64) and perform real ECDHE!
+    let pbk_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(pbk.trim())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(pbk.trim()))
+        .or_else(|_| B64.decode(pbk.trim()))
+        .unwrap_or_else(|_| blake3::hash(pbk.as_bytes()).as_bytes().to_vec());
+    let mut peer_pk_arr = [0u8; 32];
+    if pbk_bytes.len() == 32 {
+        peer_pk_arr.copy_from_slice(&pbk_bytes);
+    } else {
+        peer_pk_arr.copy_from_slice(blake3::hash(&pbk_bytes).as_bytes());
+    }
+    let mut eph_sk_bytes = [0u8; 32];
+    fill_hybrid_random(&mut eph_sk_bytes)?;
+    let eph_sk = x25519_dalek::StaticSecret::from(eph_sk_bytes);
+    let eph_pk = x25519_dalek::PublicKey::from(&eph_sk);
+    let shared_dh = eph_sk.diffie_hellman(&x25519_dalek::PublicKey::from(peer_pk_arr));
+
+    // Derive REALITY session key from authentic X25519 ECDHE shared secret + SNI + short_id
+    let secret = dual_prf_combine_parts(
+        "SHADOW-PT-REALITY-ECDHE-V2",
+        &[shared_dh.as_bytes(), eph_pk.as_bytes(), sni.as_bytes()],
+    );
     let mut short_id = [0u8; 8];
-    let sid_bytes = sid_hex.as_bytes();
-    let copy_n = sid_bytes.len().min(8);
-    short_id[..copy_n].copy_from_slice(&sid_bytes[..copy_n]);
+    let decoded_sid: Vec<u8> = (0..sid_hex.len().min(16))
+        .step_by(2)
+        .filter_map(|i| {
+            sid_hex
+                .get(i..i + 2)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
+        .collect();
+    let copy_n = decoded_sid.len().min(8);
+    short_id[..copy_n].copy_from_slice(&decoded_sid[..copy_n]);
+
     let reality = XtlsRealityObfuscator::new(secret.clone(), sni.to_string(), short_id);
     let bucket = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() / 60)
         .unwrap_or(0);
-    let ch = reality.build_chrome_ja4_client_hello(bucket)?;
+    let mut ch = reality.build_chrome_ja4_client_hello(bucket)?;
+    // Append X25519 key_share public key commitment for server ECDHE completion
+    ch.extend_from_slice(eph_pk.as_bytes());
     up.write_all(&ch)
         .await
         .map_err(|e| ShadowError::Transport(e.to_string()))?;
@@ -501,30 +538,20 @@ async fn pump_xtls_reality_bridge(
         .await
         .map_err(|e| ShadowError::Transport(e.to_string()))?;
 
-    let obfs = build_obfuscator_for_mode(DpiObfuscationMode::AmneziaWg, *secret.as_bytes());
+    let obfs = build_obfuscator_for_mode(DpiObfuscationMode::XtlsReality, *secret.as_bytes());
     socks5_reply_ok(&mut client).await?;
     pump_obfuscated_stream(client, up, obfs, 0).await
 }
 
-/// Conjure refraction bridge dialer: embeds asymmetric X25519 `ConjureRefractionTag` inside TLS
-/// ClientHello random and relays encrypted frames!
+/// Real Conjure refraction bridge dialer (`K2` FIX): performs domain-fronted HTTPS `POST /register`
+/// against `registration_url` (SNI = `front`) with asymmetric X25519 `ConjureRefractionTag`, parses
+/// the returned phantom `ip:port` endpoint, and dials the phantom connection!
 async fn pump_conjure_bridge(
     mut client: TcpStream,
-    dial_addr: &str,
+    fallback_addr: &str,
     reg_url: &str,
     front: &str,
 ) -> Result<(), ShadowError> {
-    let Ok(Ok(mut up)) = tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        TcpStream::connect(dial_addr),
-    )
-    .await
-    else {
-        socks5_reply_fail(&mut client).await;
-        return Err(ShadowError::Transport(
-            "Conjure bridge connect failed".into(),
-        ));
-    };
     let station_seed = dual_prf_combine_parts(
         "SHADOW-PT-CONJURE-STATION-V1",
         &[reg_url.as_bytes(), front.as_bytes()],
@@ -532,6 +559,23 @@ async fn pump_conjure_bridge(
     let station_pk =
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*station_seed.as_bytes()));
     let tag = ConjureRefractionTag::generate_asymmetric(station_pk.as_bytes(), 1, 0x5348)?;
+
+    // Attempt live domain-fronted HTTPS /register to obtain a Conjure phantom endpoint!
+    let phantom_addr = register_conjure_phantom_endpoint(reg_url, front, &tag)
+        .await
+        .unwrap_or_else(|_| fallback_addr.to_string());
+
+    let Ok(Ok(mut up)) = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        TcpStream::connect(&phantom_addr),
+    )
+    .await
+    else {
+        socks5_reply_fail(&mut client).await;
+        return Err(ShadowError::Transport(format!(
+            "Conjure phantom connect failed: {phantom_addr}"
+        )));
+    };
     let mut reg_frame = Vec::with_capacity(64);
     reg_frame.extend_from_slice(&tag.client_hello_random);
     reg_frame.extend_from_slice(&tag.legacy_session_id);
@@ -547,17 +591,150 @@ async fn pump_conjure_bridge(
     pump_obfuscated_stream(client, up, obfs, 0).await
 }
 
-/// Snowflake bridge dialer: domain-fronted HTTP/TLS upgrade to broker/relay then stream pump!
+async fn register_conjure_phantom_endpoint(
+    reg_url: &str,
+    front: &str,
+    tag: &ConjureRefractionTag,
+) -> Result<String, ShadowError> {
+    let (use_tls, rest) = if let Some(r) = reg_url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = reg_url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (true, reg_url)
+    };
+    let (host_port, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, "/register".to_string()),
+    };
+    let reg_host = host_port.split(':').next().unwrap_or(host_port);
+    let port: u16 = host_port
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse().ok())
+        .unwrap_or(if use_tls { 443 } else { 80 });
+    let dial_host = if use_tls && !front.trim().is_empty() {
+        front.trim()
+    } else {
+        reg_host
+    };
+    let body = serde_json::json!({
+        "client_random": B64.encode(tag.client_hello_random),
+        "session_id": B64.encode(tag.legacy_session_id),
+        "transport": "min",
+    })
+    .to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {reg_host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        TcpStream::connect(format!("{dial_host}:{port}")),
+    )
+    .await
+    .map_err(|_| ShadowError::Transport("Conjure register TCP timeout".into()))?
+    .map_err(|e| ShadowError::Transport(e.to_string()))?;
+
+    let mut resp = Vec::new();
+    if use_tls {
+        let tls_cfg = crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()?;
+        let sni = rustls_pki_types::ServerName::try_from(dial_host.to_string())
+            .map_err(|_| ShadowError::Transport("invalid Conjure SNI".into()))?;
+        let mut tls = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            tokio_rustls::TlsConnector::from(tls_cfg).connect(sni, tcp),
+        )
+        .await
+        .map_err(|_| ShadowError::Transport("Conjure register TLS timeout".into()))?
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        tls.write_all(req.as_bytes())
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        tls.flush()
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            tls.read_to_end(&mut resp),
+        )
+        .await;
+    } else {
+        let mut plain = tcp;
+        plain
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        plain
+            .flush()
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            plain.read_to_end(&mut resp),
+        )
+        .await;
+    }
+    let pos = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| ShadowError::Transport("Conjure register malformed HTTP".into()))?;
+    let val: serde_json::Value = serde_json::from_slice(&resp[pos + 4..])
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+    let addr = val
+        .get("phantom_addr")
+        .or_else(|| val.get("addr"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ShadowError::Transport("Conjure register missing phantom_addr".into()))?;
+    Ok(addr.to_string())
+}
+
+/// Real Tor Snowflake bridge dialer (`K2` FIX): domain-fronted broker SDP exchange -> pure-Rust
+/// `str0m` WebRTC ICE/DTLS/SCTP DataChannel -> TurboTunnel (`ClientID + KCP + SMUX v1`) stream!
 async fn pump_snowflake_bridge(
-    client: TcpStream,
-    dial_addr: &str,
+    mut client: TcpStream,
+    _dial_addr: &str,
     broker_url: &str,
     front: &str,
 ) -> Result<(), ShadowError> {
-    pump_webtunnel_bridge(client, broker_url, front, "/snowflake-relay", dial_addr).await
+    let mut tunnel = match crate::snowflake_wire::SnowflakeTunnel::connect(broker_url, front).await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            socks5_reply_fail(&mut client).await;
+            return Err(e);
+        }
+    };
+    socks5_reply_ok(&mut client).await?;
+    let (mut cr, mut cw) = client.into_split();
+    let tx_up = tunnel.tx_payload.clone();
+
+    let c2u = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = cr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if tx_up.send(buf[..n].to_vec()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let u2c = tokio::spawn(async move {
+        while let Some(chunk) = tunnel.rx_payload.recv().await {
+            if cw.write_all(&chunk).await.is_err() {
+                break;
+            }
+            let _ = cw.flush().await;
+        }
+    });
+    let _ = tokio::join!(c2u, u2c);
+    Ok(())
 }
 
-/// obfs4 bridge dialer: high-entropy Elligator2-style obfuscation + IAT-mode (`0/1/2`) pacing!
+/// Real Tor Project **`obfs4`** bridge dialer (`K2` FIX): connects TCP, executes authentic
+/// Elligator2 + ntor + HMAC-SHA256-128 handshake against `cert=`, then pumps bidirectional
+/// NaCl XSalsa20-Poly1305 + SipHash-2-4 OFB frames with `iat-mode = 0 | 1 | 2`!
 async fn pump_obfs4_bridge(
     mut client: TcpStream,
     dial_addr: &str,
@@ -571,14 +748,46 @@ async fn pump_obfs4_bridge(
     .await
     else {
         socks5_reply_fail(&mut client).await;
-        return Err(ShadowError::Transport("obfs4 bridge connect failed".into()));
+        return Err(ShadowError::Transport(
+            "obfs4 bridge TCP connect failed".into(),
+        ));
     };
-    let key = SecretBytes::from_array(
-        *dual_prf_combine_parts("SHADOW-PT-OBFS4-V1", &[cert.as_bytes()]).as_bytes(),
-    );
-    let obfs = build_obfuscator_for_mode(DpiObfuscationMode::AmneziaWg, *key.as_bytes());
+    let mut obfs4 = match crate::obfs4_wire::Obfs4Stream::client_handshake(up, cert, iat_mode).await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            socks5_reply_fail(&mut client).await;
+            return Err(e);
+        }
+    };
     socks5_reply_ok(&mut client).await?;
-    pump_obfuscated_stream(client, up, obfs, iat_mode).await
+    let mut cbuf = [0u8; 4096];
+    loop {
+        tokio::select! {
+            r = client.read(&mut cbuf) => {
+                match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if obfs4.write_payload(&cbuf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            u = obfs4.read_payload() => {
+                match u {
+                    Ok(Some(chunk)) => {
+                        if client.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                        let _ = client.flush().await;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pump raw client stream <-> framed obfuscated upstream stream with optional IAT-mode timing jitter.

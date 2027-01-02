@@ -4,7 +4,7 @@
 #
 # Usage:
 #   .\scripts\sign-apk.ps1
-#   .\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.3-android-release-unsigned.apk -OutApk .\piristu-v1.2.3-android-release-signed.apk
+#   .\scripts\sign-apk.ps1 -InputApk .\piristu-v1.2.4-android-release-unsigned.apk -OutApk .\piristu-v1.2.4-android-release-signed.apk
 
 param(
     [string]$InputApk = "",
@@ -20,10 +20,10 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 if (-not $InputApk) {
-    $InputApk = Join-Path $RepoRoot "android\app\build\outputs\apk\release\app-release-unsigned.apk"
+    $InputApk = Join-Path $RepoRoot "android\app\build\outputs\apk\standard\release\app-standard-release-unsigned.apk"
 }
 if (-not (Test-Path $InputApk)) {
-    throw "Unsigned APK not found at: $InputApk`nBuild it first with '.\gradlew.bat :app:assembleRelease' or pass -InputApk <path>."
+    throw "Unsigned APK not found at: $InputApk`nBuild it first with '.\gradlew.bat :app:assembleStandardRelease' or pass -InputApk <path>."
 }
 $InputApk = (Resolve-Path $InputApk).Path
 

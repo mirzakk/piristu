@@ -34,8 +34,130 @@ use std::sync::{Arc, Mutex};
 pub const NOSTR_DEAD_DROP_KIND: u64 = 30_078;
 
 const MAX_CONSUMED_NOSTR_IDS: usize = 4_096;
-const MAX_PENDING_LIVE_PUBLISHES: usize = 256;
+/// K6 FIX: Raised from 256 -> 20,000 so `> 1.5 MB` (400..16,000+ cell) attachments NEVER drop cells!
+pub const MAX_PENDING_LIVE_PUBLISHES: usize = 20_000;
 const LIVE_BUCKET_POLL_MIN_INTERVAL_MS: u64 = 2_000;
+const MAX_NIP13_AUTO_POW_BITS: u8 = 20;
+
+fn sha256_leading_zero_bits(digest: &[u8; 32]) -> u8 {
+    let mut bits = 0u8;
+    for &b in digest {
+        if b == 0 {
+            bits = bits.saturating_add(8);
+        } else {
+            bits = bits.saturating_add(b.leading_zeros() as u8);
+            break;
+        }
+    }
+    bits
+}
+
+/// Parse a Nostr relay NIP-13 PoW rejection message (`"pow: difficulty 16 is less than 20"` / `"pow: difficulty 12 required"`).
+pub fn parse_nip13_pow_requirement(msg: &str) -> Option<u8> {
+    let lower = msg.to_ascii_lowercase();
+    if !lower.contains("pow") {
+        return None;
+    }
+    let mut found_nums = Vec::new();
+    for tok in lower.split(|c: char| !c.is_ascii_digit()) {
+        if !tok.is_empty()
+            && let Ok(n) = tok.parse::<u8>()
+            && (1..=32).contains(&n)
+        {
+            found_nums.push(n);
+        }
+    }
+    found_nums
+        .into_iter()
+        .max()
+        .map(|n| n.min(MAX_NIP13_AUTO_POW_BITS))
+}
+
+/// Re-mine an existing `["EVENT", { ... }]` Nostr dead-drop JSON with NIP-13 `["nonce", "<n>", "<target>"]`
+/// using a fresh throwaway BIP-340 secp256k1 keypair (`K6` FIX — zero user identity linkage!).
+pub fn remine_event_json_with_nip13_pow(
+    event_json: &str,
+    target_bits: u8,
+) -> Result<String, ShadowError> {
+    let bits = target_bits.min(MAX_NIP13_AUTO_POW_BITS);
+    let val: serde_json::Value =
+        serde_json::from_str(event_json).map_err(|e| ShadowError::Serialization(e.to_string()))?;
+    let arr = val
+        .as_array()
+        .filter(|a| a.len() >= 2)
+        .ok_or_else(|| ShadowError::Serialization("invalid Nostr EVENT frame".into()))?;
+    let ev = arr[1]
+        .as_object()
+        .ok_or_else(|| ShadowError::Serialization("invalid Nostr EVENT object".into()))?;
+    let created_at = ev.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0);
+    let kind = ev
+        .get("kind")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(NOSTR_DEAD_DROP_KIND);
+    let content = ev
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut base_tags: Vec<serde_json::Value> = ev
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    base_tags.retain(|t| {
+        t.as_array()
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            != Some("nonce")
+    });
+
+    let mut eph_seed = [0u8; 32];
+    let eph_sk = loop {
+        fill_hybrid_random(&mut eph_seed)?;
+        if let Ok(sk) = Bip340SigningKey::from_bytes(&eph_seed) {
+            break sk;
+        }
+    };
+    let pub_hex = encode_hex_lower(&eph_sk.verifying_key().to_bytes());
+    let bits_str = bits.to_string();
+
+    let mut nonce = 0u64;
+    let (id_bytes, final_tags) = loop {
+        let mut tags = base_tags.clone();
+        tags.push(serde_json::json!(["nonce", nonce.to_string(), bits_str]));
+        let canonical =
+            serde_json::json!([0, pub_hex, created_at, kind, tags, content]).to_string();
+        let digest = Sha256::digest(canonical.as_bytes());
+        let mut arr32 = [0u8; 32];
+        arr32.copy_from_slice(&digest);
+        if sha256_leading_zero_bits(&arr32) >= bits {
+            break (arr32, tags);
+        }
+        nonce = nonce.wrapping_add(1);
+    };
+
+    let id_hex = encode_hex_lower(&id_bytes);
+    let mut aux_rand = [0u8; 32];
+    fill_hybrid_random(&mut aux_rand)?;
+    let sig = eph_sk
+        .sign_raw(&id_bytes, &aux_rand)
+        .map_err(|_| ShadowError::Crypto("BIP-340 NIP-13 re-sign failed"))?;
+    let sig_hex = encode_hex_lower(&sig.to_bytes());
+
+    Ok(serde_json::json!([
+        "EVENT",
+        {
+            "id": id_hex,
+            "pubkey": pub_hex,
+            "created_at": created_at,
+            "kind": kind,
+            "tags": final_tags,
+            "content": content,
+            "sig": sig_hex,
+        }
+    ])
+    .to_string())
+}
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -177,20 +299,35 @@ impl EphemeralNostrDeadDrop {
 
     /// Build a `k`-anonymous Nostr `REQ` subscription querying ONLY the coarse 8..12-bit `#t` bucket!
     pub fn build_kanon_req_json(sub_id: &str, bucket: &KAnonBucketTag) -> String {
-        serde_json::json!([
-            "REQ",
+        Self::build_kanon_multi_bucket_req_json(
             sub_id,
-            {
-                "kinds": [NOSTR_DEAD_DROP_KIND],
-                "#t": [bucket.bucket_hex],
-                "limit": 256
-            }
-        ])
-        .to_string()
+            std::slice::from_ref(&bucket.bucket_hex),
+            None,
+        )
+    }
+
+    /// Y5 FIX: Build a single batched multi-bucket `k`-anonymous Nostr `REQ` subscription querying
+    /// ALL active `#t` buckets in ONE filter (with optional `since` cursor) over persistent Tor WS!
+    pub fn build_kanon_multi_bucket_req_json(
+        sub_id: &str,
+        buckets: &[String],
+        since: Option<u64>,
+    ) -> String {
+        let mut filter = serde_json::json!({
+            "kinds": [NOSTR_DEAD_DROP_KIND],
+            "#t": buckets,
+            "limit": 512,
+        });
+        if let Some(s) = since
+            && let Some(obj) = filter.as_object_mut()
+        {
+            obj.insert("since".into(), serde_json::json!(s));
+        }
+        serde_json::json!(["REQ", sub_id, filter]).to_string()
     }
 
     /// Parse a Nostr NIP-01 `["EVENT", sub_id, { kind: 30078, content: "<b64>", ... }]` relay frame
-    /// and extract the embedded `NetworkShare` if it carries a valid 32-byte `exact_tag_hash` prefix.
+    /// and extract the embedded `NetworkShare` (resolving bucket from `#t` tag when multi-bucket polling!).
     pub fn parse_relay_event_json(
         frame_json: &str,
         expected_bucket: &KAnonBucketTag,
@@ -227,9 +364,26 @@ impl EphemeralNostrDeadDrop {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        let resolved_bucket_hex = ev
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .and_then(|tags| {
+                tags.iter().find_map(|tag| {
+                    let pair = tag.as_array()?;
+                    if pair.len() >= 2 && pair[0].as_str() == Some("t") {
+                        pair[1].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| expected_bucket.bucket_hex.clone());
         Some(Self {
             event_id,
-            bucket: expected_bucket.clone(),
+            bucket: KAnonBucketTag {
+                bucket_hex: resolved_bucket_hex,
+                prefix_bits: expected_bucket.prefix_bits,
+            },
             exact_tag_hash,
             ephemeral_pubkey_hex,
             event_json: frame_json.to_string(),
@@ -237,6 +391,23 @@ impl EphemeralNostrDeadDrop {
         })
     }
 }
+
+/// Persistent single-socket Tor+TLS1.3+WS connection per Nostr relay (`Y5` FIX — eliminates
+/// 50 Tor circuits/2s churn down to <= 5 persistent circuits with instant roaming teardown!).
+#[cfg(feature = "embedded-tor")]
+enum PersistentRelayStream {
+    Tls(Box<tokio_rustls::client::TlsStream<arti_client::DataStream>>),
+    Plain(Box<arti_client::DataStream>),
+}
+
+#[cfg(feature = "embedded-tor")]
+struct PersistentRelayEntry {
+    stream: PersistentRelayStream,
+    last_since_secs: Option<u64>,
+}
+
+#[cfg(feature = "embedded-tor")]
+type PersistentRelayMap = HashMap<String, Arc<tokio::sync::Mutex<Option<PersistentRelayEntry>>>>;
 
 /// Shared local bucket store used by offline/loopback tests AND local cache alongside live Tor relays.
 type BucketStore = HashMap<String, VecDeque<EphemeralNostrDeadDrop>>;
@@ -254,11 +425,15 @@ pub struct TorNostrDeadDropPlane {
     consumed_ids: Arc<Mutex<(VecDeque<String>, HashSet<String>)>>,
     pending_live_publishes: Arc<Mutex<VecDeque<String>>>,
     publish_worker_active: Arc<AtomicBool>,
-    last_bucket_poll_ms: Arc<Mutex<HashMap<String, u64>>>,
+    registered_poll_buckets: Arc<Mutex<HashSet<String>>>,
+    poll_worker_active: Arc<AtomicBool>,
+    last_batched_poll_ms: Arc<AtomicU64>,
     runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     shares_sent: AtomicU64,
     shares_received: AtomicU64,
     circuit_purges: AtomicU64,
+    #[cfg(feature = "embedded-tor")]
+    persistent_pool: Arc<Mutex<PersistentRelayMap>>,
     #[cfg(feature = "embedded-tor")]
     live_relay_publishes: Arc<AtomicU64>,
     #[cfg(feature = "embedded-tor")]
@@ -316,11 +491,15 @@ impl TorNostrDeadDropPlane {
             consumed_ids: Arc::new(Mutex::new((VecDeque::new(), HashSet::new()))),
             pending_live_publishes: Arc::new(Mutex::new(VecDeque::new())),
             publish_worker_active: Arc::new(AtomicBool::new(false)),
-            last_bucket_poll_ms: Arc::new(Mutex::new(HashMap::new())),
+            registered_poll_buckets: Arc::new(Mutex::new(HashSet::new())),
+            poll_worker_active: Arc::new(AtomicBool::new(false)),
+            last_batched_poll_ms: Arc::new(AtomicU64::new(0)),
             runtime_handle: Mutex::new(None),
             shares_sent: AtomicU64::new(0),
             shares_received: AtomicU64::new(0),
             circuit_purges: AtomicU64::new(0),
+            #[cfg(feature = "embedded-tor")]
+            persistent_pool: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "embedded-tor")]
             live_relay_publishes: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "embedded-tor")]
@@ -678,14 +857,24 @@ impl TorNostrDeadDropPlane {
     }
 
     #[cfg(feature = "embedded-tor")]
-    fn parse_nostr_ok_ack(frame: &str) -> Option<(String, bool)> {
+    fn parse_nostr_ok_ack_with_msg(frame: &str) -> Option<(String, bool, String)> {
         let v: serde_json::Value = serde_json::from_str(frame).ok()?;
         let arr = v.as_array()?;
         if arr.len() >= 3 && arr[0].as_str() == Some("OK") {
-            Some((arr[1].as_str()?.to_string(), arr[2].as_bool()?))
+            let msg = arr
+                .get(3)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some((arr[1].as_str()?.to_string(), arr[2].as_bool()?, msg))
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    fn parse_nostr_ok_ack(frame: &str) -> Option<(String, bool)> {
+        Self::parse_nostr_ok_ack_with_msg(frame).map(|(id, ok, _)| (id, ok))
     }
 
     #[cfg(feature = "embedded-tor")]
@@ -779,11 +968,12 @@ impl TorNostrDeadDropPlane {
                 // Gentle 60ms pacing prevents public Nostr relay rate-limits on 19-cell PQ invites!
                 tokio::time::sleep(std::time::Duration::from_millis(60)).await;
             }
-            for attempt in 0..2 {
+            let mut active_event = event_json.clone();
+            for attempt in 0..3 {
                 if attempt > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                 }
-                let ws_frame = Self::encode_ws_client_text_frame(event_json)?;
+                let ws_frame = Self::encode_ws_client_text_frame(&active_event)?;
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
                     stream.write_all(&ws_frame).await?;
                     stream.flush().await
@@ -807,9 +997,15 @@ impl TorNostrDeadDropPlane {
                                 .await;
                                 break;
                             }
-                            if let Some((_id, ok)) = Self::parse_nostr_ok_ack(&ack) {
+                            if let Some((_id, ok, msg)) = Self::parse_nostr_ok_ack_with_msg(&ack) {
                                 if ok {
                                     accepted_mask[idx] = true;
+                                } else if let Some(req_pow) = parse_nip13_pow_requirement(&msg)
+                                    && let Ok(mined) =
+                                        remine_event_json_with_nip13_pow(&active_event, req_pow)
+                                {
+                                    // K6 FIX: Relay demanded NIP-13 PoW -> mine & retry cleanly!
+                                    active_event = mined;
                                 }
                                 break;
                             }
@@ -828,6 +1024,240 @@ impl TorNostrDeadDropPlane {
             }
         }
         Ok(accepted_mask)
+    }
+
+    /// Y5 FIX: Open or reuse a persistent authenticated Tor+TLS1.3+WS connection for a relay!
+    #[cfg(feature = "embedded-tor")]
+    async fn open_authenticated_relay_stream(
+        client: &Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+        host: &str,
+        port: u16,
+        use_tls: bool,
+    ) -> Result<PersistentRelayStream, ShadowError> {
+        use tokio::io::AsyncWriteExt;
+        let isolated = client.isolated_client();
+        let tor_stream = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            isolated.connect((host, port)),
+        )
+        .await
+        .map_err(|_| ShadowError::Transport("Tor persistent relay connect timeout".into()))?
+        .map_err(|e| ShadowError::Transport(e.to_string()))?;
+
+        let relay_url = Self::canonical_relay_url(host, port, use_tls);
+        let mut ws_nonce = [0u8; 16];
+        fill_hybrid_random(&mut ws_nonce)?;
+        let ws_key = B64.encode(ws_nonce);
+        let upgrade_req = format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+
+        if use_tls {
+            let tls_cfg = crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()?;
+            let sni = rustls_pki_types::ServerName::try_from(host.to_string())
+                .map_err(|_| ShadowError::Transport("invalid Tor relay SNI".into()))?;
+            let mut tls = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                tokio_rustls::TlsConnector::from(tls_cfg).connect(sni, tor_stream),
+            )
+            .await
+            .map_err(|_| ShadowError::Transport("Tor persistent relay TLS timeout".into()))?
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            tls.write_all(upgrade_req.as_bytes())
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            tls.flush()
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            Self::read_ws_upgrade_101(&mut tls, 10).await?;
+            if let Ok(Some(g)) = Self::read_ws_text_frame_with_timeout(
+                &mut tls,
+                Some(std::time::Duration::from_millis(300)),
+            )
+            .await
+                && let Some(ch) = Self::parse_nostr_auth_challenge(&g)
+            {
+                let _ = Self::answer_nip42_auth_if_challenged(&mut tls, &relay_url, &ch).await;
+            }
+            Ok(PersistentRelayStream::Tls(Box::new(tls)))
+        } else {
+            let mut plain = tor_stream;
+            plain
+                .write_all(upgrade_req.as_bytes())
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            plain
+                .flush()
+                .await
+                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+            Self::read_ws_upgrade_101(&mut plain, 10).await?;
+            if let Ok(Some(g)) = Self::read_ws_text_frame_with_timeout(
+                &mut plain,
+                Some(std::time::Duration::from_millis(300)),
+            )
+            .await
+                && let Some(ch) = Self::parse_nostr_auth_challenge(&g)
+            {
+                let _ = Self::answer_nip42_auth_if_challenged(&mut plain, &relay_url, &ch).await;
+            }
+            Ok(PersistentRelayStream::Plain(Box::new(plain)))
+        }
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    async fn send_events_on_existing_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        stream: &mut S,
+        relay_url: &str,
+        events: &[String],
+    ) -> Result<Vec<bool>, ShadowError> {
+        use tokio::io::AsyncWriteExt;
+        let mut accepted = vec![false; events.len()];
+        for (idx, ev_json) in events.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            }
+            let mut active = ev_json.clone();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                let frame = Self::encode_ws_client_text_frame(&active)?;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    stream.write_all(&frame).await?;
+                    stream.flush().await
+                })
+                .await
+                .map_err(|_| ShadowError::Transport("persistent WS write timeout".into()))?
+                .map_err(|e| ShadowError::Transport(e.to_string()))?;
+
+                for _ in 0..6 {
+                    match Self::read_ws_text_frame_with_timeout(
+                        stream,
+                        Some(std::time::Duration::from_secs(3)),
+                    )
+                    .await
+                    {
+                        Ok(Some(ack)) if !ack.is_empty() => {
+                            if let Some(ch) = Self::parse_nostr_auth_challenge(&ack) {
+                                let _ =
+                                    Self::answer_nip42_auth_if_challenged(stream, relay_url, &ch)
+                                        .await;
+                                break;
+                            }
+                            if let Some((_id, ok, msg)) = Self::parse_nostr_ok_ack_with_msg(&ack) {
+                                if ok {
+                                    accepted[idx] = true;
+                                } else if let Some(req_pow) = parse_nip13_pow_requirement(&msg)
+                                    && let Ok(mined) =
+                                        remine_event_json_with_nip13_pow(&active, req_pow)
+                                {
+                                    active = mined;
+                                }
+                                break;
+                            }
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {
+                            return Err(ShadowError::Transport("persistent WS closed".into()));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if accepted[idx] {
+                    break;
+                }
+            }
+        }
+        Ok(accepted)
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    async fn poll_buckets_on_existing_ws<
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    >(
+        stream: &mut S,
+        relay_url: &str,
+        buckets: &[String],
+        prefix_bits: u8,
+        since: Option<u64>,
+    ) -> Result<Vec<EphemeralNostrDeadDrop>, ShadowError> {
+        use tokio::io::AsyncWriteExt;
+        let mut r = [0u8; 2];
+        let _ = fill_hybrid_random(&mut r);
+        let sub_id = format!("shm_{:02x}{:02x}", r[0], r[1]);
+        let req_json =
+            EphemeralNostrDeadDrop::build_kanon_multi_bucket_req_json(&sub_id, buckets, since);
+        let req_frame = Self::encode_ws_client_text_frame(&req_json)?;
+        stream
+            .write_all(&req_frame)
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| ShadowError::Transport(e.to_string()))?;
+
+        let fallback_bucket = KAnonBucketTag {
+            bucket_hex: buckets.first().cloned().unwrap_or_default(),
+            prefix_bits,
+        };
+        let mut received = Vec::new();
+        let mut re_sent = false;
+        for _ in 0..512 {
+            match Self::read_ws_text_frame_with_timeout(
+                stream,
+                Some(std::time::Duration::from_secs(6)),
+            )
+            .await
+            {
+                Ok(Some(text)) if !text.is_empty() => {
+                    if let Some(ch) = Self::parse_nostr_auth_challenge(&text) {
+                        let _ = Self::answer_nip42_auth_if_challenged(stream, relay_url, &ch).await;
+                        if !re_sent {
+                            re_sent = true;
+                            if let Ok(fr) = Self::encode_ws_client_text_frame(&req_json) {
+                                let _ = stream.write_all(&fr).await;
+                                let _ = stream.flush().await;
+                            }
+                        }
+                        continue;
+                    }
+                    if text.contains("\"EOSE\"") {
+                        break;
+                    }
+                    if let Some(ev) =
+                        EphemeralNostrDeadDrop::parse_relay_event_json(&text, &fallback_bucket)
+                    {
+                        received.push(ev);
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => {
+                    return Err(ShadowError::Transport(
+                        "persistent WS closed on poll".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let close_json = serde_json::json!(["CLOSE", sub_id]).to_string();
+        if let Ok(cf) = Self::encode_ws_client_text_frame(&close_json) {
+            let _ = stream.write_all(&cf).await;
+            let _ = stream.flush().await;
+        }
+        Ok(received)
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    fn relay_pool_slot(
+        pool: &Arc<Mutex<PersistentRelayMap>>,
+        relay_key: &str,
+    ) -> Arc<tokio::sync::Mutex<Option<PersistentRelayEntry>>> {
+        let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            g.entry(relay_key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
     }
 
     #[cfg(feature = "embedded-tor")]
@@ -880,6 +1310,7 @@ impl TorNostrDeadDropPlane {
     async fn flush_pending_live_publishes(&self) {
         Self::drain_publish_queue(
             &self.arti_client,
+            &self.persistent_pool,
             &self.pending_live_publishes,
             &self.live_relay_publishes,
             &self.relays,
@@ -892,6 +1323,7 @@ impl TorNostrDeadDropPlane {
         arti: &Arc<
             tokio::sync::Mutex<Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>>,
         >,
+        pool: &Arc<Mutex<PersistentRelayMap>>,
         pending_q: &Arc<Mutex<VecDeque<String>>>,
         publishes: &Arc<AtomicU64>,
         relays: &[String],
@@ -903,10 +1335,13 @@ impl TorNostrDeadDropPlane {
         let endpoints: Vec<(String, u16, bool)> = relays
             .iter()
             .filter_map(|u| Self::parse_relay_endpoint(u))
+            .take(5)
             .collect();
         if endpoints.is_empty() {
             return;
         }
+        // K6 FIX: Require quorum = min(2, relays.len()) independent relay `OK: true` acks!
+        let quorum = endpoints.len().clamp(1, 2);
         loop {
             let batch: Vec<String> = {
                 let mut q = pending_q.lock().unwrap_or_else(|e| e.into_inner());
@@ -919,32 +1354,67 @@ impl TorNostrDeadDropPlane {
             let batch_arc = Arc::new(batch);
             let mut join_set = tokio::task::JoinSet::new();
             for (host, port, use_tls) in &endpoints {
-                let isolated = client.isolated_client();
+                let cli_c = Arc::clone(&client);
+                let pool_c = Arc::clone(pool);
                 let host_c = host.clone();
                 let port_c = *port;
                 let tls_c = *use_tls;
                 let batch_c = Arc::clone(&batch_arc);
                 join_set.spawn(async move {
-                    let Ok(Ok(stream)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(20),
-                        isolated.connect((host_c.as_str(), port_c)),
-                    )
-                    .await
-                    else {
-                        return Vec::new();
-                    };
-                    Self::send_ws_batch_with_tls(stream, &host_c, port_c, tls_c, &batch_c)
-                        .await
-                        .unwrap_or_default()
+                    let relay_url = Self::canonical_relay_url(&host_c, port_c, tls_c);
+                    let slot = Self::relay_pool_slot(&pool_c, &relay_url);
+                    let mut guard = slot.lock().await;
+                    for reconnect in 0..2 {
+                        if guard.is_none() {
+                            match Self::open_authenticated_relay_stream(
+                                &cli_c, &host_c, port_c, tls_c,
+                            )
+                            .await
+                            {
+                                Ok(stream) => {
+                                    *guard = Some(PersistentRelayEntry {
+                                        stream,
+                                        last_since_secs: None,
+                                    });
+                                }
+                                Err(_) => return Vec::new(),
+                            }
+                        }
+                        if let Some(ref mut entry) = *guard {
+                            let res = match &mut entry.stream {
+                                PersistentRelayStream::Tls(t) => {
+                                    Self::send_events_on_existing_ws(
+                                        t.as_mut(),
+                                        &relay_url,
+                                        &batch_c,
+                                    )
+                                    .await
+                                }
+                                PersistentRelayStream::Plain(p) => {
+                                    Self::send_events_on_existing_ws(p, &relay_url, &batch_c).await
+                                }
+                            };
+                            match res {
+                                Ok(mask) => return mask,
+                                Err(_) => {
+                                    *guard = None;
+                                    if reconnect == 1 {
+                                        return Vec::new();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Vec::new()
                 });
             }
-            let mut combined_accepted = vec![false; batch_arc.len()];
+            let mut ok_counts = vec![0usize; batch_arc.len()];
             let mut total_relay_acks = 0usize;
             while let Some(res) = join_set.join_next().await {
                 if let Ok(mask) = res {
                     for (i, &ok) in mask.iter().enumerate() {
-                        if ok && i < combined_accepted.len() {
-                            combined_accepted[i] = true;
+                        if ok && i < ok_counts.len() {
+                            ok_counts[i] += 1;
                             total_relay_acks += 1;
                         }
                     }
@@ -957,7 +1427,7 @@ impl TorNostrDeadDropPlane {
             {
                 let mut q = pending_q.lock().unwrap_or_else(|e| e.into_inner());
                 for (i, ev) in batch_arc.iter().enumerate() {
-                    if !combined_accepted[i] && q.len() < MAX_PENDING_LIVE_PUBLISHES {
+                    if ok_counts[i] < quorum && q.len() < MAX_PENDING_LIVE_PUBLISHES {
                         q.push_back(ev.clone());
                         requeued_any = true;
                     }
@@ -1329,17 +1799,132 @@ impl TorNostrDeadDropPlane {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Disabled;
     }
 
+    /// Y5 FIX: Poll ALL registered `k`-anonymous `#t` buckets in ONE combined multi-bucket `REQ`
+    /// over our persistent Tor+TLS1.3+WS relay pool (50 Tor circuits/2s -> <= 5 persistent circuits)!
+    #[cfg(feature = "embedded-tor")]
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_all_relays_batched_persistent(
+        client: &Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+        pool: &Arc<Mutex<PersistentRelayMap>>,
+        endpoints: &[(String, u16, bool)],
+        buckets: &[String],
+        prefix_bits: u8,
+        local_buckets: &Arc<Mutex<BucketStore>>,
+        consumed_ids: &Arc<Mutex<(VecDeque<String>, HashSet<String>)>>,
+        polls: &Arc<AtomicU64>,
+    ) -> usize {
+        if buckets.is_empty() {
+            return 0;
+        }
+        let buckets_arc = Arc::new(buckets.to_vec());
+        let mut join_set = tokio::task::JoinSet::new();
+        for (host, port, use_tls) in endpoints.iter().take(5) {
+            let cli_c = Arc::clone(client);
+            let pool_c = Arc::clone(pool);
+            let host_c = host.clone();
+            let port_c = *port;
+            let tls_c = *use_tls;
+            let buckets_c = Arc::clone(&buckets_arc);
+            join_set.spawn(async move {
+                let relay_url = Self::canonical_relay_url(&host_c, port_c, tls_c);
+                let slot = Self::relay_pool_slot(&pool_c, &relay_url);
+                let mut guard = slot.lock().await;
+                for reconnect in 0..2 {
+                    if guard.is_none() {
+                        match Self::open_authenticated_relay_stream(&cli_c, &host_c, port_c, tls_c)
+                            .await
+                        {
+                            Ok(stream) => {
+                                *guard = Some(PersistentRelayEntry {
+                                    stream,
+                                    last_since_secs: None,
+                                });
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                    if let Some(ref mut entry) = *guard {
+                        // Look back 360s before cursor so 5-min quantized `created_at` events are never missed!
+                        let since = entry.last_since_secs.map(|s| s.saturating_sub(360));
+                        let res = match &mut entry.stream {
+                            PersistentRelayStream::Tls(t) => {
+                                Self::poll_buckets_on_existing_ws(
+                                    t.as_mut(),
+                                    &relay_url,
+                                    &buckets_c,
+                                    prefix_bits,
+                                    since,
+                                )
+                                .await
+                            }
+                            PersistentRelayStream::Plain(p) => {
+                                Self::poll_buckets_on_existing_ws(
+                                    p,
+                                    &relay_url,
+                                    &buckets_c,
+                                    prefix_bits,
+                                    since,
+                                )
+                                .await
+                            }
+                        };
+                        match res {
+                            Ok(events) => {
+                                entry.last_since_secs = Some(now_epoch_ms() / 1000);
+                                return Some(events);
+                            }
+                            Err(_) => {
+                                *guard = None;
+                                if reconnect == 1 {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            });
+        }
+        let mut ingested = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(events)) = res {
+                polls.fetch_add(1, Ordering::Relaxed);
+                let mut guard = local_buckets.lock().unwrap_or_else(|e| e.into_inner());
+                for ev in events {
+                    if Self::is_consumed_event_id(consumed_ids, &ev.event_id) {
+                        continue;
+                    }
+                    let q = guard.entry(ev.bucket.bucket_hex.clone()).or_default();
+                    if !q.iter().any(|x| x.event_id == ev.event_id) {
+                        if q.len() >= 1024 {
+                            q.pop_front();
+                        }
+                        q.push_back(ev);
+                        ingested += 1;
+                    }
+                }
+            }
+        }
+        ingested
+    }
+
     pub fn on_roaming_purge(&self) {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "embedded-tor")]
         {
+            // Y5 FIX: Immediately sever ALL persistent Tor relay sockets on Wi-Fi <-> Cellular roaming!
+            {
+                let mut pool_map = self
+                    .persistent_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                pool_map.clear();
+            }
             if let Ok(mut guard) = self.arti_client.try_lock() {
                 if let Some(ref client) = *guard {
-                    // Replace handle with a freshly isolated TorClient (new guard/circuit pool!)
                     *guard = Some(client.isolated_client());
                 }
             } else if let Some(handle) = self.resolve_runtime_handle() {
-                // Lock contended during bootstrap/publish: schedule guaranteed async circuit isolation!
                 let arti = Arc::clone(&self.arti_client);
                 handle.spawn(async move {
                     let mut guard = arti.lock().await;
@@ -1393,8 +1978,8 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
     ) -> Result<(), ShadowError> {
         let drop_ev = EphemeralNostrDeadDrop::build(target_epoch, share, self.prefix_bits)?;
 
-        // In live mode, coalesce multi-cell bursts (e.g. 17-cell PQ invite cards!) into a single
-        // serialized WebSocket batch per relay over Tor (deduplicated to avoid bootstrap flood!).
+        // K6 FIX: Coalesce multi-cell bursts up to MAX_PENDING_LIVE_PUBLISHES (20,000) with ZERO
+        // silent `pop_front()` data loss — return explicit backpressure error if queue is full!
         #[cfg(feature = "embedded-tor")]
         if !self.local_simulation_only && !self.relays.is_empty() {
             {
@@ -1404,7 +1989,10 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
                     .unwrap_or_else(|e| e.into_inner());
                 if !q.iter().any(|existing| existing == &drop_ev.event_json) {
                     if q.len() >= MAX_PENDING_LIVE_PUBLISHES {
-                        q.pop_front();
+                        return Err(ShadowError::Transport(
+                            "Tor Nostr publish queue full (20,000 cells backpressure — zero silent drops)"
+                                .into(),
+                        ));
                     }
                     q.push_back(drop_ev.event_json.clone());
                 }
@@ -1413,22 +2001,22 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
                 && !self.publish_worker_active.swap(true, Ordering::AcqRel)
             {
                 let arti = Arc::clone(&self.arti_client);
+                let pool = Arc::clone(&self.persistent_pool);
                 let pending_q = Arc::clone(&self.pending_live_publishes);
                 let publishes = Arc::clone(&self.live_relay_publishes);
                 let worker_flag = Arc::clone(&self.publish_worker_active);
                 let relays = self.relays.clone();
                 handle.spawn(async move {
-                    // Brief 120ms coalesce window lets all ~17 cells of an invite/handshake join 1 batch!
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    Self::drain_publish_queue(&arti, &pending_q, &publishes, &relays).await;
+                    Self::drain_publish_queue(&arti, &pool, &pending_q, &publishes, &relays).await;
                     worker_flag.store(false, Ordering::Release);
-                    // Re-check once in case a cell arrived right before clearing the flag
                     let has_more = !pending_q
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_empty();
                     if has_more && !worker_flag.swap(true, Ordering::AcqRel) {
-                        Self::drain_publish_queue(&arti, &pending_q, &publishes, &relays).await;
+                        Self::drain_publish_queue(&arti, &pool, &pending_q, &publishes, &relays)
+                            .await;
                         worker_flag.store(false, Ordering::Release);
                     }
                 });
@@ -1468,36 +2056,36 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
             }
         }
 
-        // In live mode, dispatch a throttled `k`-anonymous Nostr `REQ` poll over isolated Tor
-        // circuits using our owned Tokio runtime handle so multi-cell invites/handshakes populate
-        // `local_buckets` without duplicating identical event IDs or hammering Tor circuits!
+        // Y5 FIX: Register this bucket into the coalesced multi-bucket set and trigger at most ONE
+        // combined batched `REQ` over the persistent Tor relay pool every `LIVE_BUCKET_POLL_MIN_INTERVAL_MS`!
         #[cfg(feature = "embedded-tor")]
         if !self.local_simulation_only
             && let Some(handle) = self.resolve_runtime_handle()
         {
-            let now_ms = now_epoch_ms();
-            let should_poll = {
-                let mut map = self
-                    .last_bucket_poll_ms
+            {
+                let mut reg = self
+                    .registered_poll_buckets
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let prev = map.get(&bucket.bucket_hex).copied().unwrap_or(0);
-                if now_ms.saturating_sub(prev) >= LIVE_BUCKET_POLL_MIN_INTERVAL_MS {
-                    if map.len() >= 512 {
-                        map.clear();
-                    }
-                    map.insert(bucket.bucket_hex.clone(), now_ms);
-                    true
-                } else {
-                    false
+                if reg.len() >= 256 && !reg.contains(&bucket.bucket_hex) {
+                    reg.clear();
                 }
-            };
-            if should_poll {
+                reg.insert(bucket.bucket_hex.clone());
+            }
+            let now_ms = now_epoch_ms();
+            let prev = self.last_batched_poll_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= LIVE_BUCKET_POLL_MIN_INTERVAL_MS
+                && !self.poll_worker_active.swap(true, Ordering::AcqRel)
+            {
+                self.last_batched_poll_ms.store(now_ms, Ordering::Relaxed);
                 let arti = Arc::clone(&self.arti_client);
+                let pool = Arc::clone(&self.persistent_pool);
+                let reg_buckets = Arc::clone(&self.registered_poll_buckets);
                 let local_buckets = Arc::clone(&self.local_buckets);
                 let consumed_ids = Arc::clone(&self.consumed_ids);
                 let polls = Arc::clone(&self.live_relay_polls);
-                let bucket_clone = bucket.clone();
+                let poll_flag = Arc::clone(&self.poll_worker_active);
+                let prefix_bits = self.prefix_bits;
                 let endpoints: Vec<(String, u16, bool)> = self
                     .relays
                     .iter()
@@ -1505,20 +2093,30 @@ impl PlaneShareTransport for TorNostrDeadDropPlane {
                     .collect();
                 if !endpoints.is_empty() {
                     handle.spawn(async move {
-                        let client_opt = { arti.lock().await.clone() };
-                        let Some(client) = client_opt else {
-                            return;
+                        // Brief 120ms window collects all contact buckets polled in the current cycle!
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        let all_buckets: Vec<String> = {
+                            let g = reg_buckets.lock().unwrap_or_else(|e| e.into_inner());
+                            g.iter().cloned().collect()
                         };
-                        let _ = Self::poll_all_relays_parallel(
-                            &client,
-                            &endpoints,
-                            &bucket_clone,
-                            &local_buckets,
-                            &consumed_ids,
-                            &polls,
-                        )
-                        .await;
+                        let client_opt = { arti.lock().await.clone() };
+                        if let Some(client) = client_opt {
+                            let _ = Self::poll_all_relays_batched_persistent(
+                                &client,
+                                &pool,
+                                &endpoints,
+                                &all_buckets,
+                                prefix_bits,
+                                &local_buckets,
+                                &consumed_ids,
+                                &polls,
+                            )
+                            .await;
+                        }
+                        poll_flag.store(false, Ordering::Release);
                     });
+                } else {
+                    self.poll_worker_active.store(false, Ordering::Release);
                 }
             }
         }

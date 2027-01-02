@@ -351,12 +351,28 @@ impl ResponderPrekeyState {
         expires_at_unix: u64,
         include_hqc_and_slh_dsa: bool,
     ) -> Result<Self, ShadowError> {
+        let identity = ConversationIdentityKeypair::generate()?;
+        Self::generate_for_identity(
+            identity,
+            with_one_time_prekey,
+            expires_at_unix,
+            include_hqc_and_slh_dsa,
+        )
+    }
+
+    /// Generate a fresh Quad-Hybrid prekey bundle signed by an EXISTING pinned `ConversationIdentityKeypair`
+    /// (used for authenticated `SessionResync` & Signal Sesame companion-device handshakes!).
+    pub fn generate_for_identity(
+        identity: ConversationIdentityKeypair,
+        with_one_time_prekey: bool,
+        expires_at_unix: u64,
+        include_hqc_and_slh_dsa: bool,
+    ) -> Result<Self, ShadowError> {
         if expires_at_unix == 0 {
             return Err(ShadowError::Crypto(
                 "prekey expires_at_unix must be non-zero (fail-closed expiry policy)",
             ));
         }
-        let identity = ConversationIdentityKeypair::generate()?;
         let signed_prekey = HybridKemKeypair::generate()?;
         let signed_prekey_hqc256 = if include_hqc_and_slh_dsa {
             Some(Hqc256Keypair::generate()?)

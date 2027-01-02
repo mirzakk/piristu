@@ -43,6 +43,8 @@
 -keep public class org.shadow.app.MainActivity
 -keep public class org.shadow.app.service.MixnetForegroundService
 -keep public class org.shadow.app.hardware.ShadowHcePairingService
+-keep public class org.shadow.app.security.UsbSecurityBootReceiver
+-keep public class com.localtools.core.BootSyncReceiver
 -keep public class org.shadow.app.service.IsolatedCdrService {
     *;
 }

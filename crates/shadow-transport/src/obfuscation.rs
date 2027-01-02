@@ -1198,6 +1198,144 @@ impl RealTlsWebTunnel {
         Ok((Arc::new(server_cfg), Arc::new(client_cfg)))
     }
 
+    /// Decode one or more PEM blocks matching `allowed_labels` into DER byte vectors (pure safe Rust, zero extra crates!).
+    fn decode_pem_blocks(
+        pem_text: &str,
+        allowed_labels: &[&str],
+    ) -> Result<Vec<(String, Vec<u8>)>, ShadowError> {
+        let mut out = Vec::new();
+        let mut active_label: Option<String> = None;
+        let mut b64_buf = String::new();
+        for raw_line in pem_text.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("-----BEGIN ")
+                && let Some(label) = rest.strip_suffix("-----")
+            {
+                if allowed_labels.contains(&label) {
+                    active_label = Some(label.to_string());
+                    b64_buf.clear();
+                } else {
+                    active_label = None;
+                }
+                continue;
+            }
+            if let Some(ref lbl) = active_label {
+                let end_marker = format!("-----END {lbl}-----");
+                if line == end_marker {
+                    let der = base64::engine::general_purpose::STANDARD
+                        .decode(b64_buf.as_bytes())
+                        .map_err(|e| {
+                            ShadowError::Transport(format!("invalid PEM base64 ({lbl}): {e}"))
+                        })?;
+                    out.push((lbl.clone(), der));
+                    active_label = None;
+                    b64_buf.clear();
+                } else if !line.is_empty() {
+                    b64_buf.push_str(line);
+                }
+            }
+        }
+        if active_label.is_some() {
+            return Err(ShadowError::Transport(
+                "truncated PEM block (missing END marker)".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Load a production TLS 1.3 `rustls::ServerConfig` from PEM certificate chain + private key
+    /// files (e.g., Let's Encrypt `fullchain.pem` + `privkey.pem` — `Y10` FIX, pure safe Rust!).
+    #[allow(deprecated)]
+    pub fn load_tls13_server_from_pem(
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Arc<rustls::ServerConfig>, ShadowError> {
+        let cert_pem = std::fs::read_to_string(cert_path).map_err(|e| {
+            ShadowError::Transport(format!("read TLS cert PEM {}: {e}", cert_path.display()))
+        })?;
+        let key_pem = std::fs::read_to_string(key_path).map_err(|e| {
+            ShadowError::Transport(format!("read TLS key PEM {}: {e}", key_path.display()))
+        })?;
+
+        let cert_blocks = Self::decode_pem_blocks(&cert_pem, &["CERTIFICATE"])?;
+        if cert_blocks.is_empty() {
+            return Err(ShadowError::Transport(
+                "no CERTIFICATE block found in TLS cert PEM".into(),
+            ));
+        }
+        let certs: Vec<CertificateDer<'static>> = cert_blocks
+            .into_iter()
+            .map(|(_, der)| CertificateDer::from(der))
+            .collect();
+
+        let key_blocks = Self::decode_pem_blocks(
+            &key_pem,
+            &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"],
+        )?;
+        let (key_label, key_der_bytes) = key_blocks.into_iter().next().ok_or_else(|| {
+            ShadowError::Transport("no PRIVATE KEY block found in TLS key PEM".into())
+        })?;
+        let key_der = match key_label.as_str() {
+            "PRIVATE KEY" => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes)),
+            "EC PRIVATE KEY" => {
+                PrivateKeyDer::Sec1(rustls::pki_types::PrivateSec1KeyDer::from(key_der_bytes))
+            }
+            "RSA PRIVATE KEY" => {
+                PrivateKeyDer::Pkcs1(rustls::pki_types::PrivatePkcs1KeyDer::from(key_der_bytes))
+            }
+            _ => {
+                return Err(ShadowError::Transport(
+                    "unsupported PEM private key type".into(),
+                ));
+            }
+        };
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| ShadowError::Transport(format!("rustls PEM TLS 1.3 server: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key_der)
+            .map_err(|e| ShadowError::Transport(format!("rustls PEM server cert/key: {e}")))?;
+        server_cfg.alpn_protocols = alpn_protocols;
+        Ok(Arc::new(server_cfg))
+    }
+
+    /// Resolve production PEM TLS 1.3 config from env vars (`cert_env`, `key_env`, `sni_env`), or
+    /// fall back to an ephemeral `rcgen` cert with an explicit startup warning (`Y10`).
+    /// Returns `(server_config, sni_host, loaded_from_pem)`.
+    pub fn load_or_self_signed_tls13_server(
+        service_name: &str,
+        cert_env: &str,
+        key_env: &str,
+        sni_env: &str,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<(Arc<rustls::ServerConfig>, String, bool), ShadowError> {
+        let sni = std::env::var(sni_env)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".into());
+        let cert_path = std::env::var(cert_env)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let key_path = std::env::var(key_env).ok().filter(|s| !s.trim().is_empty());
+        if let (Some(cp), Some(kp)) = (cert_path, key_path) {
+            let cfg = Self::load_tls13_server_from_pem(
+                std::path::Path::new(cp.trim()),
+                std::path::Path::new(kp.trim()),
+                alpn_protocols,
+            )?;
+            return Ok((cfg, sni, true));
+        }
+        eprintln!(
+            "{service_name} WARN: {cert_env}/{key_env} not set — falling back to ephemeral self-signed TLS 1.3 cert (SNI={sni}); set PEM cert/key for production!"
+        );
+        let (srv_cfg, _) = Self::build_pinned_tls13_pair(&sni, alpn_protocols)?;
+        Ok((srv_cfg, sni, false))
+    }
+
     /// Build a TLS 1.3 client config for outer TLS/QUIC wire camouflage when the **inner** stream
     /// is unconditionally authenticated by pinned Post-Quantum `PQ-Noise IKpsk2 + ML-KEM-1024 + X25519`
     /// (`PqNoisePublicIdentity`). Verifies genuine TLS 1.3 handshake signatures (`ring`) so the outer

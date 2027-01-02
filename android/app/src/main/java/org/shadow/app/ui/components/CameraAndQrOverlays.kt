@@ -187,7 +187,7 @@ fun QrCodeScannerOverlay(
                     }.getOrNull()
                 }
                 if (!decoded.isNullOrBlank()) {
-                    if (decoded.startsWith("shadow-qr-part://") || decoded.startsWith("piristu-qr-part://")) {
+                    if (org.shadow.app.security.StealthStorageConfig.isQrPartFrame(decoded)) {
                         val assembled = multipartAssembler.ingest(decoded)
                         val (got, total) = multipartAssembler.progress()
                         if (assembled != null) {
@@ -209,8 +209,8 @@ fun QrCodeScannerOverlay(
                             }
                         } else {
                             feedbackBanner = trEnNow(
-                                "Görseldeki QR kod geçerli bir Piristu daveti değil.",
-                                "The QR code in this image is not a valid Piristu invite."
+                                "Görseldeki QR kod geçerli bir davet değil.",
+                                "The QR code in this image is not a valid invite."
                             )
                         }
                     }
@@ -346,7 +346,7 @@ fun QrCodeScannerOverlay(
                                                         onQrScanned(decoded)
                                                     }
                                                 }
-                                            } else if (decoded.startsWith("shadow-qr-part://") || decoded.startsWith("piristu-qr-part://")) {
+                                            } else if (org.shadow.app.security.StealthStorageConfig.isQrPartFrame(decoded)) {
                                                 val assembled = multipartAssembler.ingest(decoded)
                                                 val (got, total) = multipartAssembler.progress()
                                                 previewView.post {
@@ -376,8 +376,8 @@ fun QrCodeScannerOverlay(
                                                 } else {
                                                     previewView.post {
                                                         feedbackBanner = trEnNow(
-                                                            "Bu QR kod bir Piristu daveti değil — Piristu QR kodunu hizalayın.",
-                                                            "Not a Piristu invite QR — align a Piristu QR code inside the frame."
+                                                            "Bu QR kod geçerli bir davet değil — davet QR kodunu hizalayın.",
+                                                            "Not a valid invite QR — align an invite QR code inside the frame."
                                                         )
                                                     }
                                                 }

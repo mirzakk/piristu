@@ -17,6 +17,7 @@ import android.media.MediaRecorder
 import android.media.PlaybackParams
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
+import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,6 +59,8 @@ object AudioCbrEngine {
     private var groupPttPlayoutJob: Job? = null
     private val focusLock = Any()
     private var activeFocusRequest: AudioFocusRequest? = null
+    private val proxLockMonitor = Any()
+    private var callProximityWakeLock: PowerManager.WakeLock? = null
 
     fun requestVoiceFocus(context: Context, isCall: Boolean): AudioFocusRequest? {
         return runCatching {
@@ -107,30 +110,112 @@ object AudioCbrEngine {
         }
     }
 
+    /**
+     * O1 FIX: External headset detection (Bluetooth LE/SCO, USB, or Wired) so earpiece calls
+     * prefer connected headsets over the handset earpiece and avoid locking screen via proximity!
+     */
+    fun hasExternalHeadsetConnected(context: Context): Boolean {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return runCatching {
+            val externalTypes = setOf(
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            )
+            val hasBle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                am.availableCommunicationDevices.any { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+            if (hasBle) return@runCatching true
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in externalTypes }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * O1 FIX: Acquire `PROXIMITY_SCREEN_OFF_WAKE_LOCK` during earpiece calls (no speaker, no external
+     * headset) to prevent cheek touches from hanging up or muting, and ALWAYS release when speaker
+     * or headset is active or call ends!
+     */
+    fun updateCallProximityWakeLock(context: Context, speakerOn: Boolean) {
+        synchronized(proxLockMonitor) {
+            val shouldHold = !speakerOn && !hasExternalHeadsetConnected(context)
+            if (shouldHold) {
+                if (callProximityWakeLock?.isHeld == true) return
+                runBestEffort {
+                    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@runBestEffort
+                    if (pm.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+                        val wl = pm.newWakeLock(
+                            PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+                            "localtools:call_prox"
+                        )
+                        wl.setReferenceCounted(false)
+                        wl.acquire(2L * 60L * 60L * 1000L) // bounded 2h max safety cap
+                        callProximityWakeLock = wl
+                    }
+                }
+            } else {
+                releaseCallProximityWakeLockLocked()
+            }
+        }
+    }
+
+    fun releaseCallProximityWakeLock() {
+        synchronized(proxLockMonitor) {
+            releaseCallProximityWakeLockLocked()
+        }
+    }
+
+    private fun releaseCallProximityWakeLockLocked() {
+        val wl = callProximityWakeLock ?: return
+        callProximityWakeLock = null
+        runBestEffort {
+            if (wl.isHeld) {
+                wl.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+            }
+        }
+    }
+
     fun setSpeakerphone(context: Context, enabled: Boolean) {
         runBestEffort {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             am.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val targetType = if (enabled) {
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                val available = am.availableCommunicationDevices
+                val chosen = if (enabled) {
+                    available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 } else {
-                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    // O1 FIX: Priority order BLE Headset -> BT SCO -> USB Headset -> Wired -> Earpiece!
+                    val priority = listOf(
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                    )
+                    priority.firstNotNullOfOrNull { t -> available.firstOrNull { it.type == t } }
                 }
-                val device = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
-                if (device != null) {
-                    am.setCommunicationDevice(device)
+                if (chosen != null) {
+                    am.setCommunicationDevice(chosen)
                 } else if (!enabled) {
                     am.clearCommunicationDevice()
                 }
             } else {
                 @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = enabled
+                if (!enabled && hasExternalHeadsetConnected(context) && am.isBluetoothScoAvailableOffCall) {
+                    am.isSpeakerphoneOn = false
+                    am.startBluetoothSco()
+                    am.isBluetoothScoOn = true
+                } else {
+                    am.isBluetoothScoOn = false
+                    am.stopBluetoothSco()
+                    am.isSpeakerphoneOn = enabled
+                }
             }
+            updateCallProximityWakeLock(context, enabled)
         }
     }
 
     fun resetAudioRouting(context: Context, token: AudioFocusRequest? = null) {
+        releaseCallProximityWakeLock()
         abandonVoiceFocus(context, token)
         val hasNewerFocus = synchronized(focusLock) { activeFocusRequest != null }
         if (token != null && hasNewerFocus) return
@@ -139,6 +224,11 @@ object AudioCbrEngine {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 am.clearCommunicationDevice()
             } else {
+                @Suppress("DEPRECATION")
+                runBestEffort {
+                    am.isBluetoothScoOn = false
+                    am.stopBluetoothSco()
+                }
                 @Suppress("DEPRECATION")
                 am.isSpeakerphoneOn = false
             }
@@ -228,9 +318,16 @@ object AudioCbrEngine {
     fun startLiveMixnetCbrLoop(
         scope: CoroutineScope,
         callIdHex: String,
+        onRemoteCallEnded: (() -> Unit)? = null,
         isMutedProvider: () -> Boolean,
     ) {
         stopLiveMixnetCbrLoop()
+        val remoteEndedSignaled = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun signalRemoteCallEnded() {
+            if (remoteEndedSignaled.compareAndSet(false, true)) {
+                onRemoteCallEnded?.invoke()
+            }
+        }
         val minRecBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
@@ -253,8 +350,12 @@ object AudioCbrEngine {
                 runBestEffort { recorder?.release() }
                 // Still emit CBR comfort/silence frames over mixnet even on headless/mic-less devices!
                 while (isActive) {
-                    withContext(ShadowDispatchers.CryptoIo) {
+                    val resp = withContext(ShadowDispatchers.VoiceMediaIo) {
                         ShadowCoreBridge.sendCbrVoiceFrame(callIdHex, null)
+                    }
+                    if (resp.optString("status") == "error") {
+                        signalRemoteCallEnded()
+                        break
                     }
                     delay(400L)
                 }
@@ -277,7 +378,7 @@ object AudioCbrEngine {
                         val n = rec.read(frame, offset, CBR_FRAME_SAMPLES - offset)
                         if (n > 0) offset += n else break
                     }
-                    withContext(ShadowDispatchers.CryptoIo) {
+                    val resp = withContext(ShadowDispatchers.VoiceMediaIo) {
                         if (isMutedProvider()) {
                             ShadowCoreBridge.sendCbrVoiceFrame(callIdHex, null)
                         } else {
@@ -285,6 +386,10 @@ object AudioCbrEngine {
                         }
                     }
                     frame.fill(0)
+                    if (resp.optString("status") == "error") {
+                        signalRemoteCallEnded()
+                        break
+                    }
                 }
             } finally {
                 runBestEffort { aec?.release() }
@@ -307,9 +412,14 @@ object AudioCbrEngine {
             try {
                 track.play()
                 while (isActive) {
-                    val pcm = withContext(ShadowDispatchers.CryptoIo) {
-                        ShadowCoreBridge.pollCbrVoicePlayout(callIdHex)
+                    val res = withContext(ShadowDispatchers.VoiceMediaIo) {
+                        ShadowCoreBridge.pollCbrVoicePlayoutChecked(callIdHex)
                     }
+                    if (res.callEnded) {
+                        signalRemoteCallEnded()
+                        break
+                    }
+                    val pcm = res.pcm
                     if (pcm != null && pcm.isNotEmpty()) {
                         track.write(pcm, 0, pcm.size)
                         pcm.fill(0)
@@ -329,6 +439,7 @@ object AudioCbrEngine {
         playoutJob?.cancel()
         recordJob = null
         playoutJob = null
+        releaseCallProximityWakeLock()
     }
 
     fun startGroupPttPlayoutLoop(
@@ -348,7 +459,7 @@ object AudioCbrEngine {
             try {
                 track.play()
                 while (isActive) {
-                    val frames = withContext(ShadowDispatchers.CryptoIo) {
+                    val frames = withContext(ShadowDispatchers.VoiceMediaIo) {
                         ShadowCoreBridge.pollGroupPttFrames(groupIdHex)
                     }
                     if (frames.isNotEmpty()) {

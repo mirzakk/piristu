@@ -28,9 +28,12 @@ pub mod fabric;
 pub mod i2p_plane;
 pub mod i2p_runtime;
 pub mod nym_plane;
+pub mod obfs4_wire;
 pub mod pt_bridge;
 pub mod roaming;
 pub mod shadow_mix_chain;
+pub mod snowflake_wire;
+pub mod socks5_udp;
 pub mod tor_plane;
 pub mod veilid_plane;
 

@@ -7,8 +7,9 @@ cargo fmt --all -- --check
 
 echo "=== 1. Cargo Clippy (-D warnings, zero production unwrap/expect) ==="
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p shadow-ffi --features chameleon_symbols --all-targets --locked -- -D warnings
 
-echo "=== 2. #![forbid(unsafe_code)] Boundary Audit (All 21 Crates & Servers) ==="
+echo "=== 2. #![forbid(unsafe_code)] Boundary Audit (All 22 Crates & Servers) ==="
 while IFS= read -r -d '' f; do
   if [[ "$f" == *"shadow-memlock"* || "$f" == *"shadow-ffi"* ]]; then
     echo "OK (exempt=true)  :: $f"
@@ -35,7 +36,7 @@ echo "=== 4. Full Rust Unit, Integration, Proptest, Release Dudect & Live 5-Hop 
 cargo test --workspace --all-targets --locked -j 4
 CARGO_PROFILE_RELEASE_LTO=thin cargo test --workspace --release --locked -j 4
 
-echo "=== 5. Verify All 30 LibFuzzer Targets Compile Cleanly ==="
+echo "=== 5. Verify All 32 LibFuzzer Targets Compile Cleanly ==="
 cargo check --manifest-path fuzz/Cargo.toml --locked
 
 echo "=== 6. ProVerif Formal Verification (Strict Fail on 'is false' OR 'cannot be proved') ==="

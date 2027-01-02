@@ -30,7 +30,7 @@ import org.shadow.app.security.VaultSessionManager
 import org.shadow.app.ui.ShadowAppRoot
 import java.util.function.Consumer
 
-class MainActivity : ComponentActivity() {
+open class MainActivity : ComponentActivity() {
     private val pendingNfcUri = mutableStateOf<String?>(null)
     private val pendingNfcHardwareVerified = mutableStateOf(false)
     private var nfcAdapter: NfcAdapter? = null
@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VaultSessionManager.registerActiveActivity(this)
         ShadowDebugTrace.lifecycle("MainActivity", "onCreate", "savedState=${savedInstanceState != null}")
         enableEdgeToEdge()
 
@@ -73,9 +74,6 @@ class MainActivity : ComponentActivity() {
         // HARDENING 2: Reject obscured/tapjacked overlay touch events + ContentCapture/Autofill exclusion!
         DeviceSecurityShield.applyAntiTapjacking(window.decorView.rootView)
         DeviceSecurityShield.registerCellularDowngradeMonitor(this)
-        if (DeviceSecurityShield.isSnatchLockEnabled(this)) {
-            DeviceSecurityShield.registerSnatchLockSensor(this)
-        }
 
         nfcAdapter = runCatching { NfcAdapter.getDefaultAdapter(this) }.getOrNull()
         SecureMediaAndNfcManager.extractShadowUriWithTrust(intent)?.let { (uri, isNfc) ->
@@ -148,10 +146,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        VaultSessionManager.registerActiveActivity(this)
         ShadowDebugTrace.lifecycle("MainActivity", "onResume", "unlocked=${VaultSessionManager.isUnlocked()} picker=${VaultSessionManager.isSystemPickerActive()}")
         VaultSessionManager.setAppInForeground(true)
         VaultSessionManager.setPrivacyCurtain(false)
         VaultSessionManager.markSystemPickerFinished()
+        DeviceSecurityShield.registerCellularDowngradeMonitor(this)
+        // Anti-Snatch v2 lifecycle: register ONLY in foreground (`onResume`) -> 0% background battery drain!
+        if (DeviceSecurityShield.isSnatchLockEnabled(this)) {
+            DeviceSecurityShield.registerSnatchLockSensor(this)
+        }
         syncNfcMode(VaultSessionManager.hceBroadcastMode.value)
     }
 
@@ -176,6 +180,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         ShadowDebugTrace.lifecycle("MainActivity", "onPause", "picker=${VaultSessionManager.isSystemPickerActive()} changingCfg=$isChangingConfigurations")
         VaultSessionManager.setAppInForeground(false)
+        // Unregister 50 Hz Anti-Snatch sensors immediately on pause -> 0% background drain!
+        DeviceSecurityShield.unregisterSnatchLockSensor(this)
         if (!VaultSessionManager.isSystemPickerActive()) {
             VaultSessionManager.setPrivacyCurtain(true)
         }
@@ -205,7 +211,9 @@ class MainActivity : ComponentActivity() {
             !VaultSessionManager.isInActiveVoiceCall() &&
             VaultSessionManager.isUnlocked()
         ) {
-            VaultSessionManager.lockAndZeroizeImmediately(this)
+            // K5 FIX: Arm background locked spooler consistently so TRIM_MEMORY_UI_HIDDEN never kills spooler!
+            val armSpooler = VaultSessionManager.shouldArmSpoolerOnLock(this)
+            VaultSessionManager.lockAndZeroizeImmediately(this, armBackgroundSpooler = armSpooler)
         }
     }
 
@@ -226,15 +234,17 @@ class MainActivity : ComponentActivity() {
                 runBestEffort { windowManager.removeScreenRecordingCallback(consumer) }
             }
         }
+        val inCall = VaultSessionManager.isInActiveVoiceCall()
+        val lockInCalls = VaultSessionManager.isLockOnScreenOffDuringCallsEnabled(this)
         if (isChangingConfigurations ||
             VaultSessionManager.isSystemPickerActive() ||
-            VaultSessionManager.isInActiveVoiceCall()
+            (inCall && !lockInCalls)
         ) {
             return
         }
         AudioCbrEngine.stopLiveMixnetCbrLoop()
         AudioCbrEngine.stopGroupPttPlayoutLoop()
-        val armSpooler = AppCamouflageManager.currentMode(this) == CamouflageMode.SHADOW
+        val armSpooler = VaultSessionManager.shouldArmSpoolerOnLock(this)
         VaultSessionManager.lockAndZeroizeImmediately(this, armBackgroundSpooler = armSpooler)
         AppCamouflageManager.flushPendingAliasDisable(this)
     }

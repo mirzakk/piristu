@@ -25,11 +25,12 @@ pub use pool::{
 };
 pub use search::EncryptedSearchIndex;
 pub use store::{
-    ContactSessionBundle, CoreMetadataSnapshot, LinkedDeviceRecord, LocalMessengerStore,
-    LocalProfileSettings, MESSAGES_PER_SHARD_PAGE, OutboxItem, PendingWireOutboxEntry,
-    PersistedPendingCompactContactAccept, PersistedPendingCompactGroupJoin,
-    PersistedPendingContactInvite, PersistedPendingGroupJoinLink,
-    PersistedPendingOutboundGroupJoin, PersistedRuntimeState, VaultStateRoot,
+    AdminDelegationCert, ContactSessionBundle, CoreMetadataSnapshot, LinkedDeviceRecord,
+    LocalMessengerStore, LocalProfileSettings, MESSAGES_PER_SHARD_PAGE, OutboxItem,
+    PendingSessionResyncOffer, PendingWireOutboxEntry, PersistedPendingCompactContactAccept,
+    PersistedPendingCompactGroupJoin, PersistedPendingContactInvite, PersistedPendingGroupJoinLink,
+    PersistedPendingOutboundGroupJoin, PersistedRuntimeState, SiblingDeviceSession,
+    SignedDeviceEntry, SignedDeviceList, VaultStateRoot,
 };
 
 use serde::{Deserialize, Serialize};
@@ -242,10 +243,35 @@ impl ForensicVaultSession {
         panic_creds: Option<&VaultCredentials<'_>>,
         language_code: &str,
     ) -> Result<Self, ShadowError> {
+        Self::initialize_directory_named(
+            dir,
+            UNIFIED_CONTAINER_FILENAME,
+            config,
+            real_creds,
+            duress_creds,
+            hidden_creds,
+            panic_creds,
+            language_code,
+        )
+    }
+
+    /// Initialize ALL 3 plausible-deniability vault slots under a custom Chameleon container filename
+    /// and configurable initial slab size (`16 MiB` compact stealth / `64 MiB` / `256 MiB`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_directory_named(
+        dir: &Path,
+        container_filename: &str,
+        config: PoolConfig,
+        real_creds: &VaultCredentials<'_>,
+        duress_creds: Option<&VaultCredentials<'_>>,
+        hidden_creds: Option<&VaultCredentials<'_>>,
+        panic_creds: Option<&VaultCredentials<'_>>,
+        language_code: &str,
+    ) -> Result<Self, ShadowError> {
         let is_tr = language_code.eq_ignore_ascii_case("tr");
         let norm_lang = if is_tr { "tr" } else { "en" };
 
-        let mut pool = UnifiedExtentPool::create_on_disk(dir, config)?;
+        let mut pool = UnifiedExtentPool::create_on_disk_named(dir, container_filename, config)?;
         if let Some(p) = panic_creds {
             pool.configure_panic_pin(p)?;
         }
@@ -371,7 +397,25 @@ impl ForensicVaultSession {
         creds: &VaultCredentials<'_>,
         hw_destructor: Option<HardwareKeyDestructor>,
     ) -> Result<Self, ShadowError> {
-        let mut pool = UnifiedExtentPool::open_on_disk(dir, config)?;
+        Self::open_directory_named_with_destructor(
+            dir,
+            UNIFIED_CONTAINER_FILENAME,
+            config,
+            creds,
+            hw_destructor,
+        )
+    }
+
+    /// Open an existing vault directory using a custom Chameleon container filename (`cache_idx_0.dat`, etc.)
+    /// with StrongBox `HardwareKeyDestructor` attached BEFORE authentication.
+    pub fn open_directory_named_with_destructor(
+        dir: &Path,
+        container_filename: &str,
+        config: PoolConfig,
+        creds: &VaultCredentials<'_>,
+        hw_destructor: Option<HardwareKeyDestructor>,
+    ) -> Result<Self, ShadowError> {
+        let mut pool = UnifiedExtentPool::open_on_disk_named(dir, container_filename, config)?;
         if let Some(hook) = hw_destructor {
             pool.set_hardware_key_destructor(hook);
         }
@@ -480,8 +524,24 @@ impl ForensicVaultSession {
         AirGappedBackup::export(&self.pool, &self.handle, &self.store, passphrase, kdf)
     }
 
+    /// Zero-OOM 64 KiB streaming `.shdw` v4 export directly into any `std::io::Write` sink (`Y3` FIX)!
+    pub fn export_airgapped_backup_to_writer<W: std::io::Write>(
+        &self,
+        writer: &mut W,
+        passphrase: &[u8],
+        kdf: VaultKdfParams,
+    ) -> Result<(), ShadowError> {
+        AirGappedBackup::export_streaming(
+            &self.pool,
+            &self.handle,
+            &self.store,
+            passphrase,
+            kdf,
+            writer,
+        )
+    }
+
     /// Restore a verified `.shdw` v4 backup directly into the active vault slot with O(1) RAM streaming!
-    /// Stages new store/search index & shreds all stale pages/ratchets/MLS/blobs atomically before swapping `self.store`!
     pub fn import_airgapped_backup(
         &mut self,
         backup_bytes: &[u8],
@@ -489,8 +549,19 @@ impl ForensicVaultSession {
         kdf: VaultKdfParams,
     ) -> Result<usize, ShadowError> {
         let mut cur = Cursor::new(backup_bytes);
+        self.import_airgapped_backup_from_reader(&mut cur, passphrase, kdf)
+    }
+
+    /// Zero-OOM 64 KiB streaming `.shdw` v4 restore directly from any `std::io::Read` source (`Y3` FIX)!
+    /// Stages new store/search index & shreds all stale pages/ratchets/MLS/blobs atomically before swapping `self.store`!
+    pub fn import_airgapped_backup_from_reader<R: std::io::Read>(
+        &mut self,
+        reader: &mut R,
+        passphrase: &[u8],
+        kdf: VaultKdfParams,
+    ) -> Result<usize, ShadowError> {
         let (new_store, blob_count) = AirGappedBackup::import_streaming_into_vault(
-            &mut cur,
+            reader,
             passphrase,
             kdf,
             &mut self.pool,

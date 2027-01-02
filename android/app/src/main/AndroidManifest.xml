@@ -27,6 +27,20 @@
     <uses-permission android:name="android.permission.DETECT_SCREEN_RECORDING" />
     <!-- In-person zero-MITM NFC key & mutual OTP pairing -->
     <uses-permission android:name="android.permission.NFC" />
+    <!-- Opt-in StrongBox / TEE BiometricPrompt hardware CryptoObject pepper binding (Android 9-16, Zero GMS) -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Y7: Honest 2G / IMSI-Catcher cellular downgrade monitoring (API 33+ basic / API 28-32 legacy) -->
+    <uses-permission android:name="android.permission.READ_BASIC_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="32" />
+    <!-- Y8: Hardware Wi-Fi multicast & routerless Wi-Fi Direct DTN mesh (neverForLocation on API 33+) -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" tools:targetApi="tiramisu" />
+    <!-- Y1 / K4: Short bounded Doze wake-lock for spooler/call alert, full-screen incoming call, and direct-boot USB shield -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.nfc" android:required="false" />
@@ -153,6 +167,13 @@
             android:exported="false"
             android:foregroundServiceType="remoteMessaging|dataSync|microphone" />
 
+        <!-- Zero-GMS Android 15+ 6-hour FGS Timeout & Doze-Safe Sync Recovery Job (Y1) -->
+        <service
+            android:name=".service.MixnetSyncJobService"
+            android:enabled="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <!-- OS-Isolated Sandboxed Media CDR Process (zero filesystem/network/key privileges!) -->
         <service
             android:name=".service.IsolatedCdrService"
@@ -172,5 +193,18 @@
                 android:name="android.nfc.cardemulation.host_apdu_service"
                 android:resource="@xml/apduservice" />
         </service>
+
+        <!-- K4: Direct-Boot-Aware USB Host / Boot Extraction Watchdog -->
+        <receiver
+            android:name=".security.UsbSecurityBootReceiver"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

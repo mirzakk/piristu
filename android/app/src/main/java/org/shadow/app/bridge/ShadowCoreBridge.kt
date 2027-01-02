@@ -1,5 +1,7 @@
 package org.shadow.app.bridge
 
+import com.localtools.core.CoreEngine
+import org.shadow.app.security.StealthStorageConfig
 import org.shadow.app.ui.trEnNow
 
 import android.util.Base64
@@ -85,10 +87,11 @@ data class UiContact(
     val verification: String, // "Unverified" | "QrNfcVerified" | "SmpVerified"
     val sasFingerprint: String,
     val blocked: Boolean = false,
+    val quadHybridMcElieceVerified: Boolean = false,
 )
 
 data class UiSelfProfile(
-    val displayName: String = trEnNow("Piristu Kullanıcısı", "Piristu User"),
+    val displayName: String = if (StealthStorageConfig.isChameleonBuild) trEnNow("Kullanıcı", "User") else trEnNow("Piristu Kullanıcısı", "Piristu User"),
     val bio: String = trEnNow("Müsait", "Available"),
     val handle: String = "",
     val avatarColorSeed: Int = 0,
@@ -252,6 +255,7 @@ data class UiNetworkHud(
     val activePlanes: Int = 1,
     val pirOmrEnabled: Boolean = false,
     val quarantinedNodes: Int = 0,
+    val estimatedRttMs: Int = 0,
 )
 
 data class UiOmegaDefenseStatus(
@@ -316,86 +320,16 @@ data class UiMemlockStatus(
  *    and immediately wipe BOTH the `CharArray` and `ByteArray` in `finally`!
  */
 object ShadowCoreBridge {
-    @Volatile
-    private var nativeLoaded: Boolean = false
-
-    fun ensureLoaded(): Boolean {
-        if (!nativeLoaded) {
-            synchronized(this) {
-                if (!nativeLoaded) {
-                    nativeLoaded = runCatching {
-                        System.loadLibrary("shadow_ffi")
-                        true
-                    }.getOrDefault(false)
-                }
-            }
-        }
-        return nativeLoaded
-    }
-
-    @JvmStatic
-    private external fun nativeDispatchJson(commandJson: String): String
-
-    @JvmStatic
-    private external fun nativeRegisterHardwareKeyDestructor(callback: Runnable): Boolean
-
-    @JvmStatic
-    private external fun nativeUnlockVaultBytes(
-        vaultDir: String,
-        pinBytes: ByteArray,
-        hardwarePepper: ByteArray,
-        fastKdfDev: Boolean,
-    ): String
-
-    @JvmStatic
-    private external fun nativeUnlockVaultWithFido2Bytes(
-        vaultDir: String,
-        pinBytes: ByteArray,
-        hardwarePepper: ByteArray,
-        fido2Secret: ByteArray,
-        fastKdfDev: Boolean,
-    ): String
-
-    @JvmStatic
-    private external fun nativeInitializeVaultBytes(
-        vaultDir: String,
-        realPin: ByteArray,
-        duressPin: ByteArray?,
-        panicPin: ByteArray?,
-        hardwarePepper: ByteArray,
-        fastKdfDev: Boolean,
-    ): String
-
-    @JvmStatic
-    private external fun nativeInitializeVault3SlotsBytes(
-        vaultDir: String,
-        realPin: ByteArray,
-        duressPin: ByteArray?,
-        hiddenPin: ByteArray?,
-        panicPin: ByteArray?,
-        hardwarePepper: ByteArray,
-        fido2Secret: ByteArray?,
-        deadmanTtlSecs: Long,
-        fastKdfDev: Boolean,
-    ): String
-
-    @JvmStatic
-    private external fun nativeSendFileAttachmentBytes(
-        conversationIdHex: String,
-        rawBytes: ByteArray,
-        filename: String,
-        caption: String,
-    ): String
-
-    @JvmStatic
-    private external fun nativeDownloadAttachmentByMessageIdBytes(
-        conversationIdHex: String,
-        messageIdHex: String,
-    ): ByteArray
+    fun ensureLoaded(): Boolean = CoreEngine.ensureLoaded()
 
     fun registerHardwareKeyDestructor(callback: Runnable): Boolean {
         if (!ensureLoaded()) return false
-        return runCatching { nativeRegisterHardwareKeyDestructor(callback) }.getOrDefault(false)
+        return runCatching { CoreEngine.nativeRegisterHardwareKeyDestructor(callback) }.getOrDefault(false)
+    }
+
+    fun runNativeIntegrityAuditJson(): JSONObject {
+        if (!ensureLoaded()) return JSONObject()
+        return runCatching { JSONObject(CoreEngine.nativeRunIntegrityAuditJson()) }.getOrDefault(JSONObject())
     }
 
     private fun shortArrayToJsonArray(samples: ShortArray): JSONArray {
@@ -426,12 +360,12 @@ object ShadowCoreBridge {
             org.shadow.app.security.ShadowDebugTrace.jni(cmdName, 0L, "error", "NATIVE_UNAVAILABLE")
             return failClosedError(
                 "NATIVE_UNAVAILABLE",
-                "libshadow_ffi.so is not loaded — refusing fail-open execution!"
+                "Native core library is not loaded — refusing fail-open execution!"
             )
         }
         val t0 = android.os.SystemClock.elapsedRealtime()
         return runCatching {
-            val resp = JSONObject(nativeDispatchJson(command.toString()))
+            val resp = JSONObject(CoreEngine.nativeDispatchJson(command.toString()))
             val dt = android.os.SystemClock.elapsedRealtime() - t0
             val status = resp.optString("status", "unknown")
             val code = if (status == "ok") "" else resp.optString("code", "ERR")
@@ -470,11 +404,11 @@ object ShadowCoreBridge {
         val panicBytes = panicPin?.takeIf { it.isNotEmpty() }?.let { charsToUtf8Bytes(it) }
         return try {
             JSONObject(
-                nativeInitializeVaultBytes(
+                CoreEngine.nativeInitializeVaultBytes(
                     vaultDir,
                     realBytes,
-                    duressBytes,
-                    panicBytes,
+                    duressBytes ?: ByteArray(0),
+                    panicBytes ?: ByteArray(0),
                     hardwarePepper,
                     fastKdfDev
                 )
@@ -505,7 +439,7 @@ object ShadowCoreBridge {
         }
         val pinBytes = charsToUtf8Bytes(pin)
         return try {
-            JSONObject(nativeUnlockVaultBytes(vaultDir, pinBytes, hardwarePepper, fastKdfDev))
+            JSONObject(CoreEngine.nativeUnlockVaultBytes(vaultDir, pinBytes, hardwarePepper, fastKdfDev))
         } catch (ex: Throwable) {
             failClosedError("JNI_EXCEPTION", ex.message ?: "unlock failed")
         } finally {
@@ -541,14 +475,14 @@ object ShadowCoreBridge {
         val panicBytes = panicPin?.takeIf { it.isNotEmpty() }?.let { charsToUtf8Bytes(it) }
         return try {
             JSONObject(
-                nativeInitializeVault3SlotsBytes(
+                CoreEngine.nativeInitializeVault3SlotsBytes(
                     vaultDir,
                     realBytes,
-                    duressBytes,
-                    hiddenBytes,
-                    panicBytes,
+                    duressBytes ?: ByteArray(0),
+                    hiddenBytes ?: ByteArray(0),
+                    panicBytes ?: ByteArray(0),
                     hardwarePepper,
-                    fido2Secret,
+                    fido2Secret ?: ByteArray(0),
                     deadmanTtlSecs,
                     fastKdfDev,
                 )
@@ -585,9 +519,9 @@ object ShadowCoreBridge {
         val pinBytes = charsToUtf8Bytes(pin)
         return try {
             val raw = if (fido2Secret != null && fido2Secret.isNotEmpty()) {
-                nativeUnlockVaultWithFido2Bytes(vaultDir, pinBytes, hardwarePepper, fido2Secret, fastKdfDev)
+                CoreEngine.nativeUnlockVaultWithFido2Bytes(vaultDir, pinBytes, hardwarePepper, fido2Secret, fastKdfDev)
             } else {
-                nativeUnlockVaultBytes(vaultDir, pinBytes, hardwarePepper, fastKdfDev)
+                CoreEngine.nativeUnlockVaultBytes(vaultDir, pinBytes, hardwarePepper, fastKdfDev)
             }
             JSONObject(raw)
         } catch (ex: Throwable) {
@@ -842,6 +776,7 @@ object ShadowCoreBridge {
                         verification = obj.optString("verification", "Unverified"),
                         sasFingerprint = obj.optString("sas_fingerprint", ""),
                         blocked = obj.optBoolean("blocked", false),
+                        quadHybridMcElieceVerified = obj.optBoolean("quad_hybrid_mceliece_verified", false),
                     )
                 )
             }
@@ -953,7 +888,7 @@ object ShadowCoreBridge {
         if (uniform4096 && ensureLoaded()) {
             return runCatching {
                 JSONObject(
-                    nativeSendFileAttachmentBytes(
+                    CoreEngine.nativeSendFileAttachmentBytes(
                         convIdHex,
                         rawBytes,
                         filename,
@@ -979,7 +914,7 @@ object ShadowCoreBridge {
     fun downloadAttachmentByMessageIdBytes(convIdHex: String, msgIdHex: String): ByteArray? {
         if (!ensureLoaded()) return null
         return runCatching {
-            val raw = nativeDownloadAttachmentByMessageIdBytes(convIdHex, msgIdHex)
+            val raw = CoreEngine.nativeDownloadAttachmentByMessageIdBytes(convIdHex, msgIdHex)
             raw.takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
@@ -1321,13 +1256,28 @@ object ShadowCoreBridge {
                 .put("pcm_samples", pcmSamples?.let { shortArrayToJsonArray(it) })
         )
 
-    fun pollCbrVoicePlayout(callIdHex: String): ShortArray? {
+    data class CbrPlayoutResult(
+        val pcm: ShortArray?,
+        val callEnded: Boolean,
+    )
+
+    fun pollCbrVoicePlayoutChecked(callIdHex: String): CbrPlayoutResult {
         val resp = dispatchRaw(
             JSONObject().put("cmd", "poll_cbr_voice_playout").put("call_id_hex", callIdHex)
         )
-        val arr = resp.optJSONObject("data")?.optJSONArray("pcm_samples") ?: return null
-        return ShortArray(arr.length()) { arr.optInt(it, 0).toShort() }
+        if (resp.optString("status") == "error") {
+            return CbrPlayoutResult(pcm = null, callEnded = true)
+        }
+        val arr = resp.optJSONObject("data")?.optJSONArray("pcm_samples")
+            ?: return CbrPlayoutResult(pcm = null, callEnded = false)
+        return CbrPlayoutResult(
+            pcm = ShortArray(arr.length()) { arr.optInt(it, 0).toShort() },
+            callEnded = false,
+        )
     }
+
+    fun pollCbrVoicePlayout(callIdHex: String): ShortArray? =
+        pollCbrVoicePlayoutChecked(callIdHex).pcm
 
     fun hangupVoiceCall(callIdHex: String): JSONObject =
         dispatchRaw(JSONObject().put("cmd", "hangup_voice_call").put("call_id_hex", callIdHex))
@@ -1520,6 +1470,180 @@ object ShadowCoreBridge {
                 .put("backup_b64", backupB64)
                 .put("passphrase", passphrase)
                 .put("fast_kdf_dev", false)
+        )
+
+    /** Zero-OOM 64 KiB streaming `.shdw` export via temporary vault file (`Y3`, `< 2 MB` RAM + 3-pass shred!). */
+    fun exportBackupShdwStreaming(
+        context: android.content.Context,
+        destUri: android.net.Uri,
+        passphrase: String,
+    ): JSONObject {
+        val dir = StealthStorageConfig.vaultDir(context).apply { mkdirs() }
+        val tmp = java.io.File(dir, ".shdw_exp_${System.nanoTime()}.tmp")
+        return try {
+            val resp = dispatchRaw(
+                JSONObject()
+                    .put("cmd", "export_backup_shdw_to_path")
+                    .put("path", tmp.absolutePath)
+                    .put("passphrase", passphrase)
+                    .put("fast_kdf_dev", false)
+            )
+            if (resp.optString("status") != "ok") return resp
+            val copied = runCatching {
+                context.contentResolver.openOutputStream(destUri)?.use { out ->
+                    java.io.FileInputStream(tmp).use { ins ->
+                        val buf = ByteArray(65_536)
+                        try {
+                            while (true) {
+                                val n = ins.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        } finally {
+                            buf.fill(0)
+                        }
+                    }
+                    true
+                } ?: false
+            }.getOrDefault(false)
+            if (!copied) {
+                JSONObject().put("status", "error").put("message", "Failed to stream .shdw backup to destination URI")
+            } else {
+                resp
+            }
+        } finally {
+            shredTempFile3Pass(tmp)
+        }
+    }
+
+    /** Zero-OOM 64 KiB streaming `.shdw` import via temporary vault file (`Y3`, `< 2 MB` RAM + 3-pass shred!). */
+    fun importBackupShdwStreaming(
+        context: android.content.Context,
+        srcUri: android.net.Uri,
+        passphrase: String,
+    ): JSONObject {
+        val dir = StealthStorageConfig.vaultDir(context).apply { mkdirs() }
+        val tmp = java.io.File(dir, ".shdw_imp_${System.nanoTime()}.tmp")
+        return try {
+            val maxBytes = 512L * 1024L * 1024L
+            val copied = runCatching {
+                context.contentResolver.openInputStream(srcUri)?.use { ins ->
+                    java.io.FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(65_536)
+                        var total = 0L
+                        try {
+                            while (true) {
+                                val n = ins.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > maxBytes) return@use false
+                                out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        } finally {
+                            buf.fill(0)
+                        }
+                    }
+                    true
+                } ?: false
+            }.getOrDefault(false)
+            if (!copied) {
+                return JSONObject().put("status", "error").put("message", "Could not read .shdw backup stream (or exceeds 512 MiB)")
+            }
+            dispatchRaw(
+                JSONObject()
+                    .put("cmd", "import_backup_shdw_from_path")
+                    .put("path", tmp.absolutePath)
+                    .put("passphrase", passphrase)
+                    .put("fast_kdf_dev", false)
+            )
+        } finally {
+            shredTempFile3Pass(tmp)
+        }
+    }
+
+    private fun shredTempFile3Pass(file: java.io.File) {
+        val _ignored = runCatching {
+            if (!file.exists()) return
+            val len = file.length()
+            if (len > 0L) {
+                val rng = java.security.SecureRandom()
+                val buf = ByteArray(65_536)
+                java.io.RandomAccessFile(file, "rws").use { raf ->
+                    for (pass in 0 until 3) {
+                        raf.seek(0L)
+                        var rem = len
+                        while (rem > 0L) {
+                            val chunk = rem.coerceAtMost(buf.size.toLong()).toInt()
+                            if (pass < 2) rng.nextBytes(buf) else buf.fill(0)
+                            raf.write(buf, 0, chunk)
+                            rem -= chunk
+                        }
+                    }
+                }
+                buf.fill(0)
+            }
+            file.delete()
+        }
+    }
+
+    fun requestSessionResync(contactIdHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "request_session_resync")
+                .put("contact_id_hex", contactIdHex)
+        )
+
+    fun prepareCompanionDeviceRegistration(deviceName: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "prepare_companion_device_registration")
+                .put("device_name", deviceName)
+        )
+
+    fun registerAndBroadcastCompanionDevice(registrationB64: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "register_and_broadcast_companion_device")
+                .put("registration_b64", registrationB64)
+        )
+
+    fun startGroupDcNetRound(
+        groupIdHex: String,
+        roundId: Long,
+        anonymousMessage: String?,
+    ): JSONObject {
+        val obj = JSONObject()
+            .put("cmd", "start_group_dc_net_round")
+            .put("group_id_hex", groupIdHex)
+            .put("round_id", roundId)
+        if (!anonymousMessage.isNullOrBlank()) {
+            obj.put("anonymous_message", anonymousMessage)
+        }
+        return dispatchRaw(obj)
+    }
+
+    fun getGroupDcNetRoundStatus(groupIdHex: String, roundId: Long): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "get_group_dc_net_round_status")
+                .put("group_id_hex", groupIdHex)
+                .put("round_id", roundId)
+        )
+
+    fun initiateContactMcElieceUpgrade(contactIdHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "initiate_contact_mc_eliece_upgrade")
+                .put("contact_id_hex", contactIdHex)
+        )
+
+    fun syncGroupJoinLinksToAdmins(groupIdHex: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "sync_group_join_links_to_admins")
+                .put("group_id_hex", groupIdHex)
         )
 
     fun exportOfflineAirGapBundle(): List<String> {
@@ -2004,7 +2128,7 @@ object ShadowCoreBridge {
     }
 
     private fun parseSelfProfile(d: JSONObject): UiSelfProfile = UiSelfProfile(
-        displayName = d.optString("display_name", trEnNow("Piristu Kullanıcısı", "Piristu User")),
+        displayName = d.optString("display_name", if (StealthStorageConfig.isChameleonBuild) trEnNow("Kullanıcı", "User") else trEnNow("Piristu Kullanıcısı", "Piristu User")),
         bio = d.optString("bio", trEnNow("Müsait", "Available")),
         handle = d.optString("handle", ""),
         avatarColorSeed = d.optInt("avatar_color_seed", 0),
@@ -2048,6 +2172,7 @@ object ShadowCoreBridge {
             activePlanes = data?.optInt("active_planes", 1) ?: 1,
             pirOmrEnabled = data?.optBoolean("pir_omr_enabled", false) ?: false,
             quarantinedNodes = data?.optInt("quarantined_nodes", 0) ?: 0,
+            estimatedRttMs = data?.optInt("estimated_rtt_ms", 0) ?: 0,
         )
     }
 
@@ -2372,6 +2497,228 @@ object ShadowCoreBridge {
         if (!cacheDir.isNullOrBlank()) cmd.put("cache_dir", cacheDir)
         return dispatchRaw(cmd)
     }
+
+    fun configureStealthStorage(containerFilename: String, slabMib: Long): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "configure_stealth_storage")
+                .put("container_filename", containerFilename)
+                .put("slab_mib", slabMib)
+        )
+
+    fun generateDicewarePassphrase(wordCount: Int = 6, separator: String = "-"): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "generate_diceware_passphrase")
+                .put("word_count", wordCount)
+                .put("separator", separator)
+        )
+
+    fun estimatePassphraseEntropy(passphrase: String): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "estimate_passphrase_entropy")
+                .put("passphrase", passphrase)
+        )
+
+    fun ctap2BeginEnroll(rpId: String, fidoPin: String? = null): JSONObject {
+        val cmd = JSONObject()
+            .put("cmd", "ctap2_begin_enroll")
+            .put("rp_id", rpId)
+        if (!fidoPin.isNullOrEmpty()) cmd.put("fido_pin", fidoPin)
+        return dispatchRaw(cmd)
+    }
+
+    fun ctap2BeginUnlock(
+        rpId: String,
+        credentialIdB64: String,
+        saltB64: String,
+        aaguidB64: String? = null,
+        fidoPin: String? = null,
+    ): JSONObject {
+        val cmd = JSONObject()
+            .put("cmd", "ctap2_begin_unlock")
+            .put("rp_id", rpId)
+            .put("credential_id_b64", credentialIdB64)
+            .put("salt_b64", saltB64)
+        if (!aaguidB64.isNullOrBlank()) cmd.put("aaguid_b64", aaguidB64)
+        if (!fidoPin.isNullOrEmpty()) cmd.put("fido_pin", fidoPin)
+        return dispatchRaw(cmd)
+    }
+
+    fun ctap2Step(responseBytes: ByteArray): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "ctap2_step")
+                .put("response_b64", Base64.encodeToString(responseBytes, Base64.NO_WRAP))
+        )
+
+    fun ctap2Abort(): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "ctap2_abort"))
+
+    fun courierInit(integrityKeyHex: String? = null): JSONObject {
+        val cmd = JSONObject().put("cmd", "courier_init")
+        if (!integrityKeyHex.isNullOrBlank()) cmd.put("integrity_key_hex", integrityKeyHex.trim())
+        return dispatchRaw(cmd)
+    }
+
+    fun courierEnableGlobalNet(
+        profile: String = "max_paranoia",
+        pluggableTransport: String = "direct",
+        cacheDir: String? = null,
+        localSimulationOnly: Boolean = false,
+    ): JSONObject {
+        val cmd = JSONObject()
+            .put("cmd", "courier_enable_global_net")
+            .put("profile", profile)
+            .put("pluggable_transport", pluggableTransport)
+            .put("local_simulation_only", localSimulationOnly)
+        if (!cacheDir.isNullOrBlank()) cmd.put("cache_dir", cacheDir)
+        return dispatchRaw(cmd)
+    }
+
+    fun courierConfigureLiveCluster(
+        boxReplicas: List<LiveBoxEndpointConfig>,
+        mixnodes: List<LiveMixNodeEndpointConfig> = emptyList(),
+        delegateAddr: String? = null,
+        delegatePubB64: String? = null,
+        dpiMode: String = "amnezia",
+    ): JSONObject {
+        val replicas = JSONArray()
+        for (b in boxReplicas) {
+            replicas.put(
+                JSONObject()
+                    .put("addr", b.addr.trim())
+                    .put("public_identity_b64", b.publicIdentityB64.trim())
+                    .put("pow_bits", b.powBits.coerceIn(0, 20))
+            )
+        }
+        val mixArr = JSONArray()
+        for (m in mixnodes) {
+            mixArr.put(
+                JSONObject()
+                    .put("node_id", m.nodeId.trim())
+                    .put("addr", m.addr.trim())
+                    .put("public_identity_b64", m.publicIdentityB64.trim())
+                    .put("asn", m.asn)
+                    .put("hosting_org", m.hostingOrg.trim())
+                    .put("jurisdiction_iso2", m.jurisdictionIso2.trim().uppercase())
+            )
+        }
+        val cmd = JSONObject()
+            .put("cmd", "courier_configure_live_cluster")
+            .put("box_replicas", replicas)
+            .put("mixnodes", mixArr)
+            .put("dpi_mode", dpiMode)
+        if (!delegateAddr.isNullOrBlank() && !delegatePubB64.isNullOrBlank()) {
+            cmd.put(
+                "delegate",
+                JSONObject()
+                    .put("addr", delegateAddr.trim())
+                    .put("public_identity_b64", delegatePubB64.trim())
+            )
+        }
+        return dispatchRaw(cmd)
+    }
+
+    data class ParsedClusterManifest(
+        val boxes: List<LiveBoxEndpointConfig>,
+        val mixnodes: List<LiveMixNodeEndpointConfig>,
+        val delegateAddr: String?,
+        val delegatePubB64: String?,
+        val dpiMode: String,
+    )
+
+    fun parseClusterManifestJson(rawJson: String): ParsedClusterManifest {
+        val json = JSONObject(rawJson.trim())
+        val defaultPow = json.optInt("pow_bits", 4).coerceIn(0, 20)
+        val boxes = mutableListOf<LiveBoxEndpointConfig>()
+        val boxArr = json.optJSONArray("boxes") ?: json.optJSONArray("box_replicas")
+        if (boxArr != null) {
+            for (i in 0 until boxArr.length()) {
+                val o = boxArr.optJSONObject(i) ?: continue
+                val addr = o.optString("addr").trim()
+                val pub = o.optString("pub").ifBlank { o.optString("public_identity_b64") }.trim()
+                val pow = o.optInt("pow_bits", defaultPow).coerceIn(0, 20)
+                if (addr.isNotEmpty() && pub.isNotEmpty()) {
+                    boxes.add(LiveBoxEndpointConfig(addr, pub, pow))
+                }
+            }
+        }
+        if (boxes.isEmpty()) {
+            json.optString("box_lines").lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
+                val parts = line.split("|")
+                if (parts.size >= 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
+                    val pow = parts.getOrNull(2)?.trim()?.toIntOrNull()?.coerceIn(0, 20) ?: defaultPow
+                    boxes.add(LiveBoxEndpointConfig(parts[0].trim(), parts[1].trim(), pow))
+                }
+            }
+        }
+        val mixnodes = mutableListOf<LiveMixNodeEndpointConfig>()
+        val mixArr = json.optJSONArray("mixnodes")
+        if (mixArr != null) {
+            for (i in 0 until mixArr.length()) {
+                val o = mixArr.optJSONObject(i) ?: continue
+                val id = o.optString("id").ifBlank { o.optString("node_id") }.trim()
+                val addr = o.optString("addr").trim()
+                val pub = o.optString("pub").ifBlank { o.optString("public_identity_b64") }.trim()
+                val asn = o.optInt("asn", 64512)
+                val org = o.optString("org").ifBlank { o.optString("hosting_org", "Independent") }.trim()
+                val iso = o.optString("iso").ifBlank { o.optString("jurisdiction_iso2", "CH") }.trim().uppercase()
+                if (id.isNotEmpty() && addr.isNotEmpty() && pub.isNotEmpty()) {
+                    mixnodes.add(LiveMixNodeEndpointConfig(id, addr, pub, asn, org, iso))
+                }
+            }
+        }
+        if (mixnodes.isEmpty()) {
+            json.optString("mixnode_lines").lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
+                val parts = line.split("|")
+                if (parts.size >= 3 && parts[0].isNotBlank() && parts[1].isNotBlank() && parts[2].isNotBlank()) {
+                    mixnodes.add(
+                        LiveMixNodeEndpointConfig(
+                            nodeId = parts[0].trim(),
+                            addr = parts[1].trim(),
+                            publicIdentityB64 = parts[2].trim(),
+                            asn = parts.getOrNull(3)?.trim()?.toIntOrNull() ?: 64512,
+                            hostingOrg = parts.getOrNull(4)?.trim()?.ifBlank { "Independent" } ?: "Independent",
+                            jurisdictionIso2 = parts.getOrNull(5)?.trim()?.ifBlank { "CH" }?.uppercase() ?: "CH",
+                        )
+                    )
+                }
+            }
+        }
+        val delObj = json.optJSONObject("delegate")
+        val delAddr = delObj?.optString("addr")?.trim()?.takeIf { it.isNotEmpty() }
+        val delPub = delObj?.optString("pub")?.ifBlank { delObj.optString("public_identity_b64") }?.trim()?.takeIf { it.isNotEmpty() }
+        val dpi = json.optString("dpi_mode", "amnezia").ifBlank { "amnezia" }
+        return ParsedClusterManifest(boxes, mixnodes, delAddr, delPub, dpi)
+    }
+
+    fun courierIngestOfflineDroplet(qrUri: String): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "courier_ingest_offline_droplet").put("qr_uri", qrUri.trim()))
+
+    fun courierExecuteBlindRelay(extraParityFrames: Int = 8): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "courier_execute_blind_relay").put("extra_parity_frames", extraParityFrames))
+
+    fun courierRelayBatch(offlineQrUris: List<String>, extraParityFrames: Int = 8): JSONObject =
+        dispatchRaw(
+            JSONObject()
+                .put("cmd", "courier_relay_batch")
+                .put("offline_qr_uris", JSONArray(offlineQrUris))
+                .put("extra_parity_frames", extraParityFrames)
+        )
+
+    fun courierResetScan(): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "courier_reset_scan"))
+
+    fun courierAuditZeroKeyCustody(): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "courier_audit_zero_key_custody"))
+
+    fun offlineIngestCarrierDroplet(qrUri: String): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "offline_ingest_carrier_droplet").put("qr_uri", qrUri.trim()))
+
+    fun offlineResetCarrierScan(): JSONObject =
+        dispatchRaw(JSONObject().put("cmd", "offline_reset_carrier_scan"))
 
     private fun byteArrayJsonToHex(raw: Any?): String {
         if (raw is String) return raw

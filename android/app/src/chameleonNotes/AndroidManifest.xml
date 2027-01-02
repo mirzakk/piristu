@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Zero-Brand Chameleon Notes Manifest:
+         Replaces ALL `org.shadow.*` components, removes ALL `piristu://`/`shadow://` URI schemes
+         and multi-alias launcher giveaways, exposing ONLY a single innocent Notes entrypoint! -->
+    <application
+        android:name="com.localtools.core.LocalApp"
+        android:icon="@drawable/ic_launcher_notes"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.LocalUtility"
+        tools:replace="android:name,android:icon,android:label,android:theme">
+
+        <activity
+            android:name="org.shadow.app.MainActivity"
+            tools:node="remove" />
+        <activity-alias
+            android:name="org.shadow.app.alias.ShadowLauncher"
+            tools:node="remove" />
+        <activity-alias
+            android:name="org.shadow.app.alias.CalculatorLauncher"
+            tools:node="remove" />
+        <activity-alias
+            android:name="org.shadow.app.alias.NotesLauncher"
+            tools:node="remove" />
+        <service
+            android:name="org.shadow.app.service.MixnetForegroundService"
+            tools:node="remove" />
+        <service
+            android:name="org.shadow.app.service.MixnetSyncJobService"
+            tools:node="remove" />
+        <service
+            android:name="org.shadow.app.service.IsolatedCdrService"
+            tools:node="remove" />
+        <service
+            android:name="org.shadow.app.hardware.ShadowHcePairingService"
+            tools:node="remove" />
+        <receiver
+            android:name="org.shadow.app.security.UsbSecurityBootReceiver"
+            tools:node="remove" />
+
+        <activity
+            android:name="com.localtools.core.MainHostActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:icon="@drawable/ic_launcher_notes"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name="com.localtools.core.SyncWorkerService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging|dataSync|microphone" />
+
+        <service
+            android:name="com.localtools.core.SyncJobWorkerService"
+            android:enabled="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
+            android:name="com.localtools.core.MediaSanitizerService"
+            android:enabled="true"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
+        <service
+            android:name="com.localtools.core.NfcApduService"
+            android:exported="true"
+            android:permission="android.permission.BIND_NFC_SERVICE">
+            <intent-filter>
+                <action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.nfc.cardemulation.host_apdu_service"
+                android:resource="@xml/apduservice" />
+        </service>
+
+        <receiver
+            android:name="com.localtools.core.BootSyncReceiver"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

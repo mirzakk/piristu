@@ -223,41 +223,88 @@ async fn main() {
             std::env::var("SHADOW_MIXNODE_BIND").unwrap_or_else(|_| "127.0.0.1:9501".into());
         let mut extra_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-        // Optional Plane 3 Veilid VLD0 WebSocket DHT relay server
+        let ws_min_pow = std::env::var("SHADOW_MIXNODE_WS_MIN_POW")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(10);
+        let ws_tls_opt = if std::env::var("SHADOW_MIXNODE_TLS_CERT_PATH")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+            && std::env::var("SHADOW_MIXNODE_TLS_KEY_PATH")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            RealTlsWebTunnel::load_or_self_signed_tls13_server(
+                "shadow-mixnode-ws",
+                "SHADOW_MIXNODE_TLS_CERT_PATH",
+                "SHADOW_MIXNODE_TLS_KEY_PATH",
+                "SHADOW_MIXNODE_TLS_SNI",
+                vec![b"http/1.1".to_vec()],
+            )
+            .ok()
+            .map(|(cfg, _, _)| cfg)
+        } else {
+            None
+        };
+
+        // Optional Plane 3 Veilid VLD0 WebSocket DHT relay server (Y10 hardened: TLS 1.3 + PoW + rate limit!)
         if let Ok(v_bind) = std::env::var("SHADOW_MIXNODE_VEILID_WS_BIND")
             && !v_bind.trim().is_empty()
         {
-            match shadow_public_net::veilid_plane::spawn_veilid_ws_dht_server(v_bind.trim()).await {
+            match shadow_public_net::veilid_plane::spawn_veilid_ws_dht_server_hardened(
+                v_bind.trim(),
+                ws_tls_opt.clone(),
+                ws_min_pow,
+            )
+            .await
+            {
                 Ok((v_addr, vh)) => {
-                    println!("shadow-mixnode [{node_id}] Veilid VLD0 WS DHT listening on {v_addr}");
+                    println!(
+                        "shadow-mixnode [{node_id}] Veilid VLD0 WS DHT listening on {v_addr} (tls={}, min_pow={ws_min_pow})",
+                        ws_tls_opt.is_some()
+                    );
                     extra_handles.push(vh);
                 }
                 Err(e) => eprintln!("shadow-mixnode warn Veilid WS bind failed: {e}"),
             }
         }
 
-        // Optional Plane 5 Nym Sphinx WebSocket Gateway server
+        // Optional Plane 5 Nym Sphinx WebSocket Gateway server (Y10 hardened: TLS 1.3 + PoW + rate limit!)
         if let Ok(n_bind) = std::env::var("SHADOW_MIXNODE_NYM_WS_BIND")
             && !n_bind.trim().is_empty()
         {
-            match shadow_public_net::nym_plane::spawn_nym_ws_gateway_server(n_bind.trim()).await {
+            match shadow_public_net::nym_plane::spawn_nym_ws_gateway_server_hardened(
+                n_bind.trim(),
+                ws_tls_opt.clone(),
+                ws_min_pow,
+            )
+            .await
+            {
                 Ok((n_addr, nh)) => {
-                    println!("shadow-mixnode [{node_id}] Nym WS Gateway listening on {n_addr}");
+                    println!(
+                        "shadow-mixnode [{node_id}] Nym WS Gateway listening on {n_addr} (tls={}, min_pow={ws_min_pow})",
+                        ws_tls_opt.is_some()
+                    );
                     extra_handles.push(nh);
                 }
                 Err(e) => eprintln!("shadow-mixnode warn Nym WS bind failed: {e}"),
             }
         }
 
-        // Optional native TLS 1.3 WebTunnel listener (with active-probe HTML 200 deflection)
+        // Optional native TLS 1.3 WebTunnel listener (Y10 PEM TLS + active-probe HTML 200 deflection)
         if let Ok(wt_bind) = std::env::var("SHADOW_MIXNODE_TLS_WEBTUNNEL_BIND")
             && !wt_bind.trim().is_empty()
-            && let Ok((srv_tls, _)) =
-                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"http/1.1".to_vec()])
+            && let Ok((srv_tls, sni, from_pem)) = RealTlsWebTunnel::load_or_self_signed_tls13_server(
+                "shadow-mixnode",
+                "SHADOW_MIXNODE_TLS_CERT_PATH",
+                "SHADOW_MIXNODE_TLS_KEY_PATH",
+                "SHADOW_MIXNODE_TLS_SNI",
+                vec![b"http/1.1".to_vec()],
+            )
         {
             let secret = SecretBytes::from_array(pub_id.derive_dpi_key("SHADOW-PQ-WT-V1"));
             let wt = Arc::new(RealTlsWebTunnel::new(
-                "localhost".into(),
+                sni.clone(),
                 "/ws/v1/stream".into(),
                 secret,
             ));
@@ -271,7 +318,7 @@ async fn main() {
             {
                 Ok((wt_addr, wh)) => {
                     println!(
-                        "shadow-mixnode [{node_id}] native TLS 1.3 WebTunnel listening on {wt_addr}"
+                        "shadow-mixnode [{node_id}] native TLS 1.3 WebTunnel listening on {wt_addr} (sni={sni}, pem={from_pem})"
                     );
                     extra_handles.push(wh);
                 }
@@ -279,16 +326,21 @@ async fn main() {
             }
         }
 
-        // Optional native RFC 9000 UDP QUIC/HTTP3 MASQUE listener
+        // Optional native RFC 9000 UDP QUIC/HTTP3 MASQUE listener (Y10 PEM TLS!)
         if let Ok(q_bind) = std::env::var("SHADOW_MIXNODE_QUIC_MASQUE_BIND")
             && let Ok(q_sock) = q_bind.trim().parse::<std::net::SocketAddr>()
-            && let Ok((srv_tls, _)) =
-                RealTlsWebTunnel::build_pinned_tls13_pair("localhost", vec![b"h3".to_vec()])
+            && let Ok((srv_tls, sni, from_pem)) = RealTlsWebTunnel::load_or_self_signed_tls13_server(
+                "shadow-mixnode",
+                "SHADOW_MIXNODE_TLS_CERT_PATH",
+                "SHADOW_MIXNODE_TLS_KEY_PATH",
+                "SHADOW_MIXNODE_TLS_SNI",
+                vec![b"h3".to_vec()],
+            )
         {
             match spawn_mixnode_quic_masque_listener(q_sock, Arc::clone(&engine), srv_tls).await {
                 Ok((q_addr, qh)) => {
                     println!(
-                        "shadow-mixnode [{node_id}] native UDP QUIC/H3 MASQUE listening on {q_addr}"
+                        "shadow-mixnode [{node_id}] native UDP QUIC/H3 MASQUE listening on {q_addr} (sni={sni}, pem={from_pem})"
                     );
                     extra_handles.push(qh);
                 }

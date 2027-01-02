@@ -42,10 +42,15 @@ jobs:
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
           export ANDROID_NDK_HOME="${SDK_ROOT}/ndk/28.2.13676358"
-          chmod +x scripts/build-android-jni.sh android/gradlew
+          chmod +x scripts/build-android-jni.sh scripts/audit-chameleon-stealth.sh android/gradlew
           ./scripts/build-android-jni.sh
+          CHAMELEON_SYMBOLS=1 NATIVE_LIB_BASENAME=numpad_math OUTPUT_JNILIBS_DIR="${PWD}/android/app/src/chameleonCalc/jniLibs" ./scripts/build-android-jni.sh
+          CHAMELEON_SYMBOLS=1 NATIVE_LIB_BASENAME=notes_idx OUTPUT_JNILIBS_DIR="${PWD}/android/app/src/chameleonNotes/jniLibs" ./scripts/build-android-jni.sh
           cd android
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:assembleDebug --no-daemon
+          ./gradlew :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardRelease :app:assembleStandardDebug :app:assembleChameleonCalcRelease :app:assembleChameleonNotesRelease --no-daemon
+          cd ..
+          ./scripts/audit-chameleon-stealth.sh android/app/build/outputs/apk/chameleonCalc/release/app-chameleonCalc-release-unsigned.apk
+          ./scripts/audit-chameleon-stealth.sh android/app/build/outputs/apk/chameleonNotes/release/app-chameleonNotes-release-unsigned.apk
 
       - name: Build Reproducible Linux x86_64 Server Daemons
         shell: bash
@@ -78,8 +83,10 @@ jobs:
           mkdir -p dist
           UNSIGNED_APK="dist/piristu-${TAG}-android-release-unsigned.apk"
           DEBUG_APK="dist/piristu-${TAG}-android-debug.apk"
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "${UNSIGNED_APK}"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "${DEBUG_APK}"
+          cp android/app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk "${UNSIGNED_APK}"
+          cp android/app/build/outputs/apk/standard/debug/app-standard-debug.apk "${DEBUG_APK}"
+          cp android/app/build/outputs/apk/chameleonCalc/release/app-chameleonCalc-release-unsigned.apk "dist/chameleon-calc-${TAG}-android-release-unsigned.apk"
+          cp android/app/build/outputs/apk/chameleonNotes/release/app-chameleonNotes-release-unsigned.apk "dist/chameleon-notes-${TAG}-android-release-unsigned.apk"
           "${APKSIGNER}" verify --min-sdk-version 28 --verbose "${DEBUG_APK}"
 
           SIGNED_PUBLISHED="false"

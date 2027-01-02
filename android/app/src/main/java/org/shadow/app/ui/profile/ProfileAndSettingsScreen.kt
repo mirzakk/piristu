@@ -66,6 +66,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -437,11 +438,14 @@ fun ProfileAndSettingsScreen(
             var camoPracticeMode by remember { mutableStateOf<CamouflageMode?>(null) }
             var camoStatusMsg by remember { mutableStateOf<String?>(null) }
             var activeCamoMode by remember(selfProfile.camouflageLauncherMode) {
-                mutableStateOf(
-                    runCatching { CamouflageMode.valueOf(selfProfile.camouflageLauncherMode) }
-                        .getOrElse { AppCamouflageManager.currentMode(context) }
-                )
+                mutableStateOf(CamouflageMode.fromCode(selfProfile.camouflageLauncherMode))
             }
+            var hardKillEnabled by remember { mutableStateOf(VaultSessionManager.isHardKillOnLockEnabled(context)) }
+            var lockDuringCalls by remember { mutableStateOf(VaultSessionManager.isLockOnScreenOffDuringCallsEnabled(context)) }
+            var strictTamperEnabled by remember { mutableStateOf(DeviceSecurityShield.isStrictTamperEnforcementEnabled(context)) }
+            var authBoundPepperEnabled by remember { mutableStateOf(org.shadow.app.security.HardwareKeystore.isAuthBoundPepperEnabled(context)) }
+            var authBioStatusMsg by remember { mutableStateOf<String?>(null) }
+            val osProfileReport = remember { org.shadow.app.security.PrivateSpaceShield.inspect(context) }
             SubPageScaffold(title = trEnNow("Gizlilik ve Güvenlik", "Privacy & Security"), onBack = { setSubPage(ProfileSubPage.Main) }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -506,51 +510,120 @@ fun ProfileAndSettingsScreen(
                         }
 
                         HorizontalDivider()
-                        var usbWipeEnabled by remember(selfProfile.usbWipeWhenLocked) {
-                            mutableStateOf(DeviceSecurityShield.isUsbWipeWhenLockedEnabled(context) || selfProfile.usbWipeWhenLocked)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(trEn("Kilitli USB Veri Kablosunda İmha", "Wipe on Locked USB Data Cable"), fontWeight = FontWeight.Medium)
-                                Text(trEn("Kasa kilitliyken USB veri bağlantısında StrongBox+Disk imhası", "Triggers StrongBox+Disk wipe if USB data connects while locked"), fontSize = 12.sp, color = ext.mutedText)
-                            }
-                            Switch(
-                                checked = usbWipeEnabled,
-                                onCheckedChange = { enabled ->
-                                    usbWipeEnabled = enabled
-                                    DeviceSecurityShield.setUsbWipeWhenLockedEnabled(context, enabled)
-                                    scope.launch {
-                                        withContext(ShadowDispatchers.CryptoIo) {
-                                            ShadowCoreBridge.setUsbWipeWhenLocked(enabled)
-                                        }
-                                        onRefreshAppState()
-                                    }
-                                },
+                        var usbTrapPolicy by remember(selfProfile.usbWipeWhenLocked) {
+                            mutableStateOf(
+                                if (selfProfile.usbWipeWhenLocked && DeviceSecurityShield.getUsbTrapPolicy(context) == org.shadow.app.security.UsbTrapPolicy.LOCK_ONLY) {
+                                    org.shadow.app.security.UsbTrapPolicy.GRACE_10S_WIPE
+                                } else {
+                                    DeviceSecurityShield.getUsbTrapPolicy(context)
+                                }
                             )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(trEn("USB Veri Kablosu Kilit Tuzağı (Sıfır Otomatik Beyaz Liste)", "USB Data Cable Lock Trap (Zero Auto-Whitelist)"), fontWeight = FontWeight.Medium)
+                            Text(
+                                trEn(
+                                    "BadUSB/Cellebrite korumalı: salt şarjı yoksayar, taklit klavye/depolama/ADB arayüzlerini anında reddeder, FIDO2'ye yalnızca 10 sn kriptografik doğrulama izni verir",
+                                    "BadUSB/Cellebrite hardened: ignores wall charging, rejects spoofed HID keyboard/storage/ADB, allows enrolled FIDO2 only inside a 10s CTAP2 window"
+                                ),
+                                fontSize = 12.sp,
+                                color = ext.mutedText,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    org.shadow.app.security.UsbTrapPolicy.LOCK_ONLY to trEn("Kilitle", "Lock"),
+                                    org.shadow.app.security.UsbTrapPolicy.GRACE_10S_WIPE to trEn("10 sn + İmha", "10s + Wipe"),
+                                    org.shadow.app.security.UsbTrapPolicy.INSTANT_FORENSIC_WIPE to trEn("0 sn Anında", "0s Instant"),
+                                ).forEach { (pol, label) ->
+                                    FilterChip(
+                                        selected = usbTrapPolicy == pol,
+                                        onClick = {
+                                            usbTrapPolicy = pol
+                                            DeviceSecurityShield.setUsbTrapPolicy(context, pol)
+                                            scope.launch {
+                                                withContext(ShadowDispatchers.CryptoIo) {
+                                                    ShadowCoreBridge.setUsbWipeWhenLocked(pol != org.shadow.app.security.UsbTrapPolicy.LOCK_ONLY)
+                                                }
+                                                onRefreshAppState()
+                                            }
+                                        },
+                                        label = { Text(label, fontSize = 11.sp) },
+                                    )
+                                }
+                            }
                         }
 
                         HorizontalDivider()
-                        var snatchLockEnabled by remember { mutableStateOf(DeviceSecurityShield.isSnatchLockEnabled(context)) }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(trEn("Kapkaç / Ani Hareket Kilidi (Snatch-Lock)", "Anti-Snatch Accelerometer Lock"), fontWeight = FontWeight.Medium)
-                                Text(trEn("Telefon elinizden ani çekildiğinde (>28 m/s²) kasayı anında kilitler ve RAM'i sıfırlar", "Instantly locks vault and zeroizes RAM on sudden grab jerk (>28 m/s²)"), fontSize = 12.sp, color = ext.mutedText)
+                        var snatchSensitivity by remember { mutableStateOf(DeviceSecurityShield.getSnatchSensitivity(context)) }
+                        var showSnatchCalib by remember { mutableStateOf(false) }
+                        val snatchHasGyro = remember { DeviceSecurityShield.hasHardwareGyroscope(context) }
+                        val snatchLive by DeviceSecurityShield.snatchTelemetry.collectAsState()
+                        androidx.compose.runtime.DisposableEffect(showSnatchCalib) {
+                            DeviceSecurityShield.setSnatchCalibrationMode(context, showSnatchCalib)
+                            onDispose {
+                                if (showSnatchCalib) DeviceSecurityShield.setSnatchCalibrationMode(context, false)
                             }
-                            Switch(
-                                checked = snatchLockEnabled,
-                                onCheckedChange = { enabled ->
-                                    snatchLockEnabled = enabled
-                                    DeviceSecurityShield.setSnatchLockEnabled(context, enabled)
-                                },
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(trEn("Kapkaç Koruması v2 (3 Aşamalı Biyomekanik)", "Anti-Snatch v2 (3-Stage Biomechanical)"), fontWeight = FontWeight.Medium)
+                            Text(
+                                trEn(
+                                    "Düşürme (serbest düşüş+durma), elde sallama ve otobüs sarsıntısını eler; yalnızca gerçek bükülme+koşu/koparma hareketinde kilitler (${if (snatchHasGyro) "Jiroskop+İvmeölçer 50 Hz" else "Jiroskopsuz Filtre"})",
+                                    "Rejects drops (free-fall+still), hand shakes & bus bumps; locks only on real twist+flee/wrench (${if (snatchHasGyro) "Gyro+Accel 50 Hz" else "Gyroless Filter"})"
+                                ),
+                                fontSize = 12.sp,
+                                color = ext.mutedText,
                             )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    org.shadow.app.security.SnatchSensitivity.OFF to trEn("Kapalı", "Off"),
+                                    org.shadow.app.security.SnatchSensitivity.SMART_SNATCH to trEn("Akıllı Kapkaç", "Smart Snatch"),
+                                    org.shadow.app.security.SnatchSensitivity.HIGH_SENSITIVITY to trEn("Yüksek", "High"),
+                                ).forEach { (mode, label) ->
+                                    FilterChip(
+                                        selected = snatchSensitivity == mode,
+                                        onClick = {
+                                            snatchSensitivity = mode
+                                            DeviceSecurityShield.setSnatchSensitivity(context, mode)
+                                        },
+                                        label = { Text(label, fontSize = 11.sp) },
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { showSnatchCalib = !showSnatchCalib },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    if (showSnatchCalib) trEn("Canlı Sensör Testini Kapat", "Stop Live Sensor Calibration")
+                                    else trEn("Salla / Düşür / Kapkaç Canlı Sensör Testi", "Live Sensor Test (Shake / Drop / Snatch)"),
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            if (showSnatchCalib) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Text(
+                                            trEn("Canlı Test Aktif (Kasa kilitlenmez)", "Live Calibration Active (Vault will NOT lock)"),
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp,
+                                        )
+                                        Text(
+                                            "Lin=${"%.1f".format(snatchLive.linearMag)} m/s² · Accel=${"%.1f".format(snatchLive.accelTotalMag)} · Gyro=${"%.1f".format(snatchLive.gyroMag)} rad/s · FreeFall=${snatchLive.freeFallActive}",
+                                            fontSize = 11.sp,
+                                        )
+                                        Text(
+                                            "${trEn("Son Sınıflandırma", "Last Verdict")}: ${snatchLive.lastDecision.name} (peak=${"%.1f".format(snatchLive.lastPeakLinear)}, rms=${"%.1f".format(snatchLive.lastPostRms)}, still=${"%.0f".format(snatchLive.lastStillRatio * 100f)}%)",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         HorizontalDivider()
@@ -597,6 +670,222 @@ fun ProfileAndSettingsScreen(
                                     }
                                 },
                             )
+                        }
+
+                        HorizontalDivider()
+                        // Phase 2: StrongBox Auth-Bound Biometric Hardware Pepper (API 28-36, Zero GMS)
+                        var pendingRecoveryCodeToConfirm by remember { mutableStateOf<String?>(null) }
+                        if (pendingRecoveryCodeToConfirm != null) {
+                            val code = pendingRecoveryCodeToConfirm!!
+                            AlertDialog(
+                                onDismissRequest = { pendingRecoveryCodeToConfirm = null },
+                                title = { Text(trEnNow("130-Bit Donanım Kurtarma Kodunu Kaydedin", "Save Your 130-Bit Hardware Recovery Code"), fontWeight = FontWeight.Bold) },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            trEnNow(
+                                                "StrongBox biyometrik kilidi açıldığında arka plan casus yazılımlarını engellemek için eski biyometrisiz donanım anahtarı kalıcı olarak silinir. İleride yeni parmak izi/yüz eklerseniz kasanızı sıfır veri kaybıyla açmak için bu kodu kağıda yazın:",
+                                                "Enabling StrongBox biometric pepper permanently shreds the legacy non-biometric pepper to block silent spyware. Write down this code on paper so adding a new fingerprint later recovers your vault with zero data loss:"
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(
+                                                text = code,
+                                                modifier = Modifier.padding(12.dp),
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            val codeChars = code.toCharArray()
+                                            pendingRecoveryCodeToConfirm = null
+                                            val act = context as? android.app.Activity
+                                            val cipher = org.shadow.app.security.HardwareKeystore.prepareAuthBoundEncryptCipher()
+                                            if (act == null || cipher == null) {
+                                                codeChars.fill('\u0000')
+                                                authBioStatusMsg = trEnNow("Cihazda biyometrik kilit kayıtlı değil veya desteklenmiyor.", "No enrolled biometric hardware available on this device.")
+                                            } else {
+                                                org.shadow.app.security.HardwareKeystore.authenticateWithStrongBoxBiometric(
+                                                    activity = act,
+                                                    title = trEnNow("StrongBox Donanım Bağlama", "Bind StrongBox Biometric Key"),
+                                                    subtitle = trEnNow("Kasa donanım anahtarını biyometrinize bağlayın", "Seal device pepper under hardware biometric auth"),
+                                                    cancelLabel = trEnNow("İptal", "Cancel"),
+                                                    cipher = cipher,
+                                                    onAuthenticated = { authed ->
+                                                        val ok = org.shadow.app.security.HardwareKeystore.sealExistingPepperUnderAuthCipher(context, authed, codeChars)
+                                                        codeChars.fill('\u0000')
+                                                        authBoundPepperEnabled = ok
+                                                        authBioStatusMsg = if (ok) trEnNow("✓ StrongBox biyometrik kilit + Kurtarma Yedeği etkin (eski anahtar 3-pass silindi)!", "✓ StrongBox biometric lock + Recovery Backup active (legacy pepper 3-pass shredded)!")
+                                                        else trEnNow("StrongBox anahtar mühürleme başarısız.", "Failed to seal StrongBox biometric key.")
+                                                    },
+                                                    onError = { err ->
+                                                        codeChars.fill('\u0000')
+                                                        authBioStatusMsg = err
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        Text(trEnNow("Kaydettim — Biyometriye Bağla", "Saved — Bind Biometrics"))
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { pendingRecoveryCodeToConfirm = null }) {
+                                        Text(trEnNow("İptal", "Cancel"))
+                                    }
+                                },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(trEnNow("StrongBox Biyometrik Donanım Kilidi", "StrongBox Biometric Hardware Pepper"), fontWeight = FontWeight.Medium)
+                                Text(
+                                    trEnNow(
+                                        "Her kilit açışta StrongBox/TEE canlı parmak izi/yüz onayı ister; 130-bit kurtarma koduyla biyometri değişiminde sıfır veri kaybı sağlar",
+                                        "Requires live StrongBox/TEE biometric HAT on every unlock with 130-bit recovery code protection against biometric re-enrollment"
+                                    ),
+                                    fontSize = 12.sp,
+                                    color = ext.mutedText,
+                                )
+                            }
+                            Switch(
+                                checked = authBoundPepperEnabled,
+                                onCheckedChange = { enable ->
+                                    if (!enable) {
+                                        val act = context as? android.app.Activity
+                                        val decCipher = org.shadow.app.security.HardwareKeystore.prepareAuthBoundDecryptCipher(context)
+                                        if (act != null && decCipher != null) {
+                                            org.shadow.app.security.HardwareKeystore.authenticateWithStrongBoxBiometric(
+                                                activity = act,
+                                                title = trEnNow("Biyometrik Kilidi Kaldır", "Disable Biometric Pepper"),
+                                                subtitle = trEnNow("Standart donanım anahtarına dönmek için doğrulayın", "Verify to restore standard hardware wrapping"),
+                                                cancelLabel = trEnNow("İptal", "Cancel"),
+                                                cipher = decCipher,
+                                                onAuthenticated = { authedDec ->
+                                                    val raw = org.shadow.app.security.HardwareKeystore.openPepperWithAuthCipher(context, authedDec)
+                                                    try {
+                                                        org.shadow.app.security.HardwareKeystore.disableAuthBoundPepper(context, raw)
+                                                    } finally {
+                                                        raw?.fill(0)
+                                                    }
+                                                    authBoundPepperEnabled = false
+                                                    authBioStatusMsg = trEnNow("Standart donanım anahtarına güvenle dönüldü.", "Safely reverted to standard hardware wrapping.")
+                                                },
+                                                onError = { err -> authBioStatusMsg = err },
+                                            )
+                                        } else {
+                                            org.shadow.app.security.HardwareKeystore.disableAuthBoundPepper(context)
+                                            authBoundPepperEnabled = false
+                                            authBioStatusMsg = trEnNow("StrongBox biyometrik kilit kapatıldı.", "StrongBox biometric pepper disabled.")
+                                        }
+                                    } else {
+                                        pendingRecoveryCodeToConfirm = org.shadow.app.security.HardwareKeystore.generateHardwareRecoveryCode()
+                                    }
+                                },
+                            )
+                        }
+                        authBioStatusMsg?.let { msg ->
+                            Text(msg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        }
+
+                        HorizontalDivider()
+                        // Phase 4: Zero-Residue Hard-Kill Lock (ART Heap + GPU Buffer Kernel Reclamation)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(trEnNow("Kilitte Süreci Sonlandır (ART Heap Temizliği)", "Hard-Kill Lock (ART Heap Zero-Residue)"), fontWeight = FontWeight.Medium)
+                                Text(
+                                    trEnNow(
+                                        "Uygulama kilitlendiğinde/arka plana geçince tüm süreci çekirdekten öldürerek RAM'deki Java String ve GPU kalıntılarını sıfırlar",
+                                        "Terminates process on lock/background so the Linux kernel immediately reclaims & zeroes all ART heap Strings and GPU buffers"
+                                    ),
+                                    fontSize = 12.sp,
+                                    color = ext.mutedText,
+                                )
+                            }
+                            Switch(
+                                checked = hardKillEnabled,
+                                onCheckedChange = { enabled ->
+                                    hardKillEnabled = enabled
+                                    VaultSessionManager.setHardKillOnLockEnabled(context, enabled)
+                                },
+                            )
+                        }
+
+                        HorizontalDivider()
+                        // Phase 4: Lock on Screen-Off During Calls + Continuous 15s Anti-Tamper Hard-Kill
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(trEnNow("Aramada Ekran Kapanınca da Kilitle", "Lock on Screen-Off Even During Calls"), fontWeight = FontWeight.Medium)
+                                Text(trEnNow("Aktif sesli aramada ekran kapandığında kasayı kilitler", "Locks vault on screen-off even if a voice call is active"), fontSize = 12.sp, color = ext.mutedText)
+                            }
+                            Switch(
+                                checked = lockDuringCalls,
+                                onCheckedChange = { enabled ->
+                                    lockDuringCalls = enabled
+                                    VaultSessionManager.setLockOnScreenOffDuringCallsEnabled(context, enabled)
+                                },
+                            )
+                        }
+
+                        HorizontalDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(trEnNow("Sürekli Müdahale Koruması (15sn Hard-Kill)", "Strict Continuous Tamper Hard-Kill (15s)"), fontWeight = FontWeight.Medium)
+                                Text(trEnNow("Kasa açıkken Frida/TracerPid/ELF müdahalesi algılanırsa süreci anında imha ederek kilitler", "Instantly hard-kills process if Frida/TracerPid/ELF tamper is detected while unlocked"), fontSize = 12.sp, color = ext.mutedText)
+                            }
+                            Switch(
+                                checked = strictTamperEnabled,
+                                onCheckedChange = { enabled ->
+                                    strictTamperEnabled = enabled
+                                    DeviceSecurityShield.setStrictTamperEnforcementEnabled(context, enabled)
+                                },
+                            )
+                        }
+
+                        HorizontalDivider()
+                        // Phase 5: OS Profile Hardware Isolation (Android 15-16 Private Space / Android 9-14 Work Profile)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(trEnNow("İşletim Sistemi Profil İzolasyonu", "OS Hardware Profile Isolation"), fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "${osProfileReport.label} · ${osProfileReport.guidance}",
+                                fontSize = 12.sp,
+                                color = if (osProfileReport.isHardwareProfileIsolated) ext.verifiedGreen else ext.mutedText,
+                            )
+                            OutlinedButton(
+                                onClick = { org.shadow.app.security.PrivateSpaceShield.openProfileIsolationSettings(context) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    if (osProfileReport.supportsPrivateSpace) trEnNow("Android Özel Alan (Private Space) Ayarlarını Aç", "Open Android Private Space Settings")
+                                    else trEnNow("Android Profil / Güvenlik Ayarlarını Aç", "Open Android Profile / Security Settings"),
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
 
                         HorizontalDivider()
@@ -699,7 +988,7 @@ fun ProfileAndSettingsScreen(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(
-                                Triple("SHADOW", "Piristu", CamouflageMode.SHADOW),
+                                Triple("SHADOW", org.shadow.app.security.StealthStorageConfig.brandName(), CamouflageMode.SHADOW),
                                 Triple("CALCULATOR", trEnNow("Hesap Makinesi", "Calculator"), CamouflageMode.CALCULATOR),
                                 Triple("NOTES", trEnNow("Notlar", "Notes"), CamouflageMode.NOTES),
                             ).forEach { (key, label, mode) ->
@@ -710,7 +999,7 @@ fun ProfileAndSettingsScreen(
                                             activeCamoMode = CamouflageMode.SHADOW
                                             AppCamouflageManager.applyCamouflage(context, CamouflageMode.SHADOW)
                                             onUpdateProfile(null, null, null, null, null, null, null, null, key, null, false, null)
-                                            camoStatusMsg = trEnNow("✓ Piristu normal görünümüne dönüldü.", "✓ Restored normal Piristu launcher appearance.")
+                                            camoStatusMsg = trEnNow("✓ ${org.shadow.app.security.StealthStorageConfig.brandName()} normal görünümüne dönüldü.", "✓ Restored normal ${org.shadow.app.security.StealthStorageConfig.brandName()} launcher appearance.")
                                         } else {
                                             camoWizardTarget = mode
                                         }
@@ -817,8 +1106,8 @@ fun ProfileAndSettingsScreen(
                         onSuccess = {
                             camoPracticeMode = null
                             camoStatusMsg = trEnNow(
-                                "✓ Test başarılı! Gerçek kilit ekranında aynı girişle Piristu açılacaktır.",
-                                "✓ Practice passed! The same input will unlock Piristu from the real decoy screen.",
+                                "✓ Test başarılı! Gerçek kilit ekranında aynı girişle ${org.shadow.app.security.StealthStorageConfig.brandName()} açılacaktır.",
+                                "✓ Practice passed! The same input will unlock ${org.shadow.app.security.StealthStorageConfig.brandName()} from the real decoy screen.",
                             )
                         },
                     )
@@ -879,7 +1168,7 @@ fun ProfileAndSettingsScreen(
                             )
                             HorizontalDivider()
                             ListItem(
-                                headlineContent = { Text(trEnNow("Piristu Kalkan & Air-Gap QR Araçları", "Piristu Shield & Air-Gap QR Tools")) },
+                                headlineContent = { Text(trEnNow("${org.shadow.app.security.StealthStorageConfig.brandName()} Kalkan & Air-Gap QR Araçları", "${org.shadow.app.security.StealthStorageConfig.brandName()} Shield & Air-Gap QR Tools")) },
                                 trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
                                 modifier = Modifier.clickable(onClick = onOpenExpertOmegaShield),
                             )
@@ -1018,30 +1307,13 @@ fun ProfileAndSettingsScreen(
                     val passCopy = backupPass
                     backupPass = ""
                     scope.launch {
-                        val resp = withContext(ShadowDispatchers.CryptoIo) {
-                            ShadowCoreBridge.exportBackupShdw(passCopy)
+                        val resp = withContext(ShadowDispatchers.NetworkSyncIo) {
+                            ShadowCoreBridge.exportBackupShdwStreaming(context, uri, passCopy)
                         }
-                        val b64 = resp.optJSONObject("data")?.optString("backup_b64").orEmpty()
-                        if (b64.isNotBlank()) {
-                            val saved = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val decoded = Base64.decode(b64, Base64.DEFAULT)
-                                    try {
-                                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                                            out.write(decoded)
-                                        } != null
-                                    } finally {
-                                        decoded.fill(0)
-                                    }
-                                }.getOrDefault(false)
-                            }
-                            statusBanner = if (saved) {
-                                trEnNow("Şifreli yedek başarıyla kaydedildi.", "Encrypted backup saved successfully.")
-                            } else {
-                                trEnNow("Yedek dosyası yazılamadı.", "Failed to write backup file.")
-                            }
+                        statusBanner = if (resp.optString("status") == "ok") {
+                            trEnNow("✓ Şifreli yedek 64 KiB akışla kaydedildi (< 2 MB RAM).", "✓ Encrypted backup saved via 64 KiB streaming (< 2 MB RAM).")
                         } else {
-                            statusBanner = resp.optString("message", trEnNow("Yedek oluşturulamadı.", "Could not create backup."))
+                            resp.optString("message", trEnNow("Yedek oluşturulamadı.", "Could not create backup."))
                         }
                     }
                 }
@@ -1090,30 +1362,14 @@ fun ProfileAndSettingsScreen(
                     val passCopy = backupPass
                     backupPass = ""
                     scope.launch {
-                        val b64 = withContext(Dispatchers.IO) {
-                            runCatching {
-                                context.contentResolver.openInputStream(uri)?.use { stream ->
-                                    val rawBytes = readBoundedProfileStream(stream, 64 * 1024 * 1024) ?: return@use null
-                                    try {
-                                        Base64.encodeToString(rawBytes, Base64.NO_WRAP)
-                                    } finally {
-                                        rawBytes.fill(0)
-                                    }
-                                }
-                            }.getOrNull()
+                        val resp = withContext(ShadowDispatchers.NetworkSyncIo) {
+                            ShadowCoreBridge.importBackupShdwStreaming(context, uri, passCopy)
                         }
-                        if (!b64.isNullOrBlank()) {
-                            val resp = withContext(ShadowDispatchers.CryptoIo) {
-                                ShadowCoreBridge.importBackupShdw(b64, passCopy)
-                            }
-                            statusBanner = if (resp.optString("status") == "ok") {
-                                onRefreshAppState()
-                                trEnNow("Yedek başarıyla geri yüklendi.", "Backup restored successfully.")
-                            } else {
-                                resp.optString("message", trEnNow("Parola hatalı veya dosya bozuk.", "Incorrect passphrase or corrupted backup file."))
-                            }
+                        statusBanner = if (resp.optString("status") == "ok") {
+                            onRefreshAppState()
+                            trEnNow("✓ Yedek 64 KiB akışla geri yüklendi ve oturum yenileme (Resync) başlatıldı.", "✓ Backup restored via 64 KiB stream & automatic Ratchet Resync initiated.")
                         } else {
-                            statusBanner = trEnNow("Yedek dosyası okunamadı veya 64 MB sınırını aşıyor.", "Backup file could not be read or exceeds 64 MB limit.")
+                            resp.optString("message", trEnNow("Parola hatalı veya dosya bozuk.", "Incorrect passphrase or corrupted backup file."))
                         }
                     }
                 }
@@ -1223,7 +1479,7 @@ fun ProfileAndSettingsScreen(
                                     Text("ID: ${devId.take(16)}…", fontSize = 11.sp, color = ext.mutedText)
                                     Text("Key: ${syncKey.take(24)}…", fontSize = 11.sp, color = ext.mutedText)
                                     TextButton(onClick = {
-                                        org.shadow.app.security.ClipboardGuard.copySensitive(context, "piristu_device_sync_key", "$devId:$syncKey")
+                                        org.shadow.app.security.ClipboardGuard.copySensitive(context, "device_sync_key", "$devId:$syncKey")
                                         statusBanner = trEnNow("Cihaz eşitleme anahtarı panoya kopyalandı (30 sn).", "Device sync key copied to clipboard (30s).")
                                     }) { Text(trEnNow("Tam Anahtarı Kopyala", "Copy Full Sync Key"), fontSize = 11.sp) }
                                 }
@@ -1244,7 +1500,7 @@ fun ProfileAndSettingsScreen(
                                         val dB64 = r.optJSONObject("data")?.optString("delta_b64").orEmpty()
                                         if (r.optString("status") == "ok" && dB64.isNotBlank()) {
                                             lastSyncDeltaB64 = dB64
-                                            org.shadow.app.security.ClipboardGuard.copySensitive(context, "piristu_sync_delta", dB64)
+                                            org.shadow.app.security.ClipboardGuard.copySensitive(context, "sync_delta", dB64)
                                             statusBanner = trEnNow("✓ Şifreli eşitleme deltası dışa aktarıldı ve kopyalandı (${dB64.length} kar.).", "✓ Encrypted sync delta exported & copied (${dB64.length} chars).")
                                         } else {
                                             statusBanner = r.optString("message", "Delta export failed")
@@ -1317,6 +1573,58 @@ fun ProfileAndSettingsScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text(trEnNow("Eşitleme Deltasını Uygula", "Apply Sync Delta"), fontSize = 12.sp) }
+                        HorizontalDivider()
+                        var companionRegInput by remember { mutableStateOf("") }
+                        Text(
+                            trEnNow("Bağımsız Alt-Kimlik Kaydı (Signal Sesame)", "Independent Device Sub-Identity (Signal Sesame)"),
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val r = withContext(ShadowDispatchers.CryptoIo) {
+                                        ShadowCoreBridge.prepareCompanionDeviceRegistration(
+                                            newDeviceName.trim().ifBlank { "Companion" }
+                                        )
+                                    }
+                                    val regB64 = r.optJSONObject("data")?.optString("registration_b64").orEmpty()
+                                    if (r.optString("status") == "ok" && regB64.isNotBlank()) {
+                                        org.shadow.app.security.ClipboardGuard.copySensitive(context, "companion_reg", regB64)
+                                        statusBanner = trEnNow("✓ İkincil cihaz alt-kimliği üretildi ve panoya kopyalandı — Ana Cihaza yapıştırın.", "✓ Companion sub-identity generated & copied — paste on Primary Device.")
+                                    } else {
+                                        statusBanner = r.optString("message", "Companion registration failed")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("Bu Cihaz İçin Alt-Kimlik Oluştur", "Generate Sub-Identity for This Device"), fontSize = 12.sp) }
+                        OutlinedTextField(
+                            value = companionRegInput,
+                            onValueChange = { companionRegInput = it },
+                            label = { Text(trEnNow("İkincil Cihaz Kayıt Kodu (Base64)", "Companion Registration Payload (Base64)")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            enabled = companionRegInput.trim().length > 24,
+                            onClick = {
+                                val reg = companionRegInput.trim()
+                                companionRegInput = ""
+                                scope.launch {
+                                    val r = withContext(ShadowDispatchers.NetworkSyncIo) {
+                                        ShadowCoreBridge.registerAndBroadcastCompanionDevice(reg)
+                                    }
+                                    val notified = r.optJSONObject("data")?.optInt("notified_contacts", 0) ?: 0
+                                    statusBanner = if (r.optString("status") == "ok") {
+                                        trEnNow("✓ İkincil cihaz onaylandı ve $notified kişiye SignedDeviceList duyuruldu!", "✓ Companion approved & SignedDeviceList broadcast to $notified contacts!")
+                                    } else {
+                                        r.optString("message", "Companion broadcast failed")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(trEnNow("İkincil Cihazı Onayla ve Kişilere Duyur", "Approve Companion & Broadcast to Contacts"), fontSize = 12.sp) }
                     }
                 }
 
@@ -1344,7 +1652,7 @@ fun ProfileAndSettingsScreen(
                             Button(
                                 onClick = {
                                     VaultSessionManager.markSystemPickerLaunched()
-                                    exportLauncher.launch("shadow-yedek.shdw")
+                                    exportLauncher.launch(if (org.shadow.app.security.StealthStorageConfig.isChameleonBuild) "vault-backup.bin" else "shadow-yedek.shdw")
                                 },
                                 enabled = backupPass.length >= 6,
                                 modifier = Modifier.weight(1f),
@@ -1389,7 +1697,7 @@ fun ProfileAndSettingsScreen(
                                 Button(
                                     onClick = {
                                         VaultSessionManager.markSystemPickerLaunched()
-                                        exportRecoveryBundleLauncher.launch("piristu-kurtarma.shdw-recovery")
+                                        exportRecoveryBundleLauncher.launch(if (org.shadow.app.security.StealthStorageConfig.isChameleonBuild) "vault-recovery.bin" else "piristu-kurtarma.shdw-recovery")
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
@@ -1411,7 +1719,7 @@ fun ProfileAndSettingsScreen(
                                             modifier = Modifier.weight(1f),
                                         )
                                         TextButton(onClick = {
-                                            org.shadow.app.security.ClipboardGuard.copySensitive(context, "shadow_shamir_${idx + 1}", fullShare)
+                                            org.shadow.app.security.ClipboardGuard.copySensitive(context, "recovery_share_${idx + 1}", fullShare)
                                             statusBanner = trEnNow("Pay ${idx + 1} TAMAMI panoya kopyalandı (30 sn sonra otomatik silinir).", "Full Share ${idx + 1} copied to clipboard (auto-clears in 30s).")
                                         }) { Text(trEnNow("Tam Kopyala", "Copy Full"), fontSize = 11.sp) }
                                     }

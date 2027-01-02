@@ -15,6 +15,7 @@
 pub mod aead;
 pub mod code_kem;
 pub mod deniability;
+pub mod diceware;
 pub mod dual_prf;
 pub mod entropy;
 pub mod kem;

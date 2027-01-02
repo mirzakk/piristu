@@ -1,6 +1,6 @@
 [package]
 name = "shadow-fuzz"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2024"
 publish = false
 
@@ -17,6 +17,7 @@ shadow-box = { path = "../servers/shadow-box" }
 shadow-cdr = { path = "../crates/shadow-cdr" }
 shadow-core = { path = "../crates/shadow-core" }
 shadow-crypto = { path = "../crates/shadow-crypto" }
+shadow-ctap2 = { path = "../crates/shadow-ctap2" }
 shadow-dcnet = { path = "../crates/shadow-dcnet" }
 shadow-delegate = { path = "../servers/shadow-delegate" }
 shadow-directory = { path = "../crates/shadow-directory" }
@@ -180,4 +181,14 @@ doc = false
 [[bin]]
 name = "fuzz_public_net_bridge"
 path = "fuzz_targets/fuzz_public_net_bridge.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ctap2_cbor"
+path = "fuzz_targets/fuzz_ctap2_cbor.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_airgap_courier"
+path = "fuzz_targets/fuzz_airgap_courier.rs"
 doc = false

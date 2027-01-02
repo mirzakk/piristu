@@ -11,13 +11,42 @@ import org.shadow.app.ui.trEnNow
 import java.security.MessageDigest
 import java.util.UUID
 
-enum class CamouflageMode(private val trLabel: String, private val enLabel: String, val aliasClass: String) {
-    SHADOW("Piristu", "Piristu", "org.shadow.app.alias.ShadowLauncher"),
-    CALCULATOR("Hesap Makinesi", "Calculator", "org.shadow.app.alias.CalculatorLauncher"),
-    NOTES("Notlar", "Notes", "org.shadow.app.alias.NotesLauncher");
+enum class CamouflageMode(
+    private val trLabel: String,
+    private val enLabel: String,
+    val wireCode: String,
+    val aliasClass: String,
+) {
+    SHADOW(
+        trLabel = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "Kasa" else "Piristu",
+        enLabel = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "Vault" else "Piristu",
+        wireCode = "0",
+        aliasClass = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "com.localtools.core.MainHostActivity" else "org.shadow.app.alias.ShadowLauncher",
+    ),
+    CALCULATOR(
+        trLabel = "Hesap Makinesi",
+        enLabel = "Calculator",
+        wireCode = "1",
+        aliasClass = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "com.localtools.core.MainHostActivity" else "org.shadow.app.alias.CalculatorLauncher",
+    ),
+    NOTES(
+        trLabel = "Notlar",
+        enLabel = "Notes",
+        wireCode = "2",
+        aliasClass = if (org.shadow.app.BuildConfig.IS_CHAMELEON) "com.localtools.core.MainHostActivity" else "org.shadow.app.alias.NotesLauncher",
+    );
 
     val label: String
         get() = trEnNow(trLabel, enLabel)
+
+    companion object {
+        /** R8-safe parser avoiding `Enum.valueOf()` reflection so Chameleon builds need zero `-keep` rules! */
+        fun fromCode(raw: String?): CamouflageMode = when (raw?.trim()?.uppercase()) {
+            "1", "CALCULATOR" -> CALCULATOR
+            "2", "NOTES" -> NOTES
+            else -> SHADOW
+        }
+    }
 }
 
 /**
@@ -61,14 +90,30 @@ object AppCamouflageManager {
     private const val KEY_DECOY_NOTES = "decoy_notes_json"
 
     const val DEFAULT_CALC_TRIGGER = "1337*42="
-    const val DEFAULT_NOTES_TRIGGER = "#shadow-open"
+    const val DEFAULT_NOTES_TRIGGER = "#open-vault-42"
+    private val LEGACY_NOTES_TRIGGER_XOR = intArrayOf(
+        0x79, 0x29, 0x32, 0x3B, 0x3E, 0x35, 0x2D, 0x77, 0x35, 0x2A, 0x3F, 0x34,
+    )
+    internal fun legacyNotesTrigger(): String =
+        String(CharArray(LEGACY_NOTES_TRIGGER_XOR.size) { i -> (LEGACY_NOTES_TRIGGER_XOR[i] xor 0x5A).toChar() })
+    internal fun normalizeNotesTriggerForSave(rawNotes: String): String {
+        val trimmed = rawNotes.trim()
+        return if (constantTimeEquals(trimmed, legacyNotesTrigger())) {
+            DEFAULT_NOTES_TRIGGER
+        } else {
+            trimmed
+        }
+    }
     private const val NOTES_V2_PREFIX = "v2:"
 
     fun currentMode(context: Context): CamouflageMode {
+        // Chameleon zero-brand APKs are permanently locked into their single neutral utility disguise!
+        if (StealthStorageConfig.isChameleonBuild) {
+            return StealthStorageConfig.defaultChameleonCamouflageMode()
+        }
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_MODE, CamouflageMode.SHADOW.name)
-        return runCatching { CamouflageMode.valueOf(raw ?: CamouflageMode.SHADOW.name) }
-            .getOrDefault(CamouflageMode.SHADOW)
+            .getString(KEY_MODE, CamouflageMode.SHADOW.wireCode)
+        return CamouflageMode.fromCode(raw)
     }
 
     fun isCalcCustomConfigured(context: Context): Boolean =
@@ -180,7 +225,7 @@ object AppCamouflageManager {
 
     fun saveCustomTriggers(context: Context, calcFormula: String, notesTrigger: String) {
         val cleanCalc = calcFormula.trim().replace(" ", "").let { if (it.endsWith("=")) it else "$it=" }
-        val cleanNotes = notesTrigger.trim()
+        val cleanNotes = normalizeNotesTriggerForSave(notesTrigger)
         if (cleanCalc.length >= 4) {
             writeEncryptedTrigger(
                 context,
@@ -262,7 +307,12 @@ object AppCamouflageManager {
         }
         val legacy = rawSecret.trim()
         if (legacy.length < 3) return false
-        return constantTimeEquals(b, legacy) || constantTimeEquals(t, legacy)
+        if (constantTimeEquals(b, legacy) || constantTimeEquals(t, legacy)) return true
+        if (!StealthStorageConfig.isChameleonBuild && legacy == DEFAULT_NOTES_TRIGGER) {
+            val leg = legacyNotesTrigger()
+            return constantTimeEquals(b, leg) || constantTimeEquals(t, leg)
+        }
+        return false
     }
 
     fun matchesNotesTrigger(
@@ -352,8 +402,16 @@ object AppCamouflageManager {
     }
 
     fun applyCamouflage(context: Context, mode: CamouflageMode) {
+        if (StealthStorageConfig.isChameleonBuild) {
+            // Single-activity Chameleon APK has NO secondary aliases to switch!
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+                putString(KEY_MODE, StealthStorageConfig.defaultChameleonCamouflageMode().wireCode)
+                putBoolean(KEY_PENDING_ALIAS_CLEANUP, false)
+            }
+            return
+        }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
-            putString(KEY_MODE, mode.name)
+            putString(KEY_MODE, mode.wireCode)
             putBoolean(KEY_PENDING_ALIAS_CLEANUP, true)
         }
 
@@ -377,6 +435,7 @@ object AppCamouflageManager {
      * ensuring ONLY the active `currentMode` launcher icon remains visible on the Home screen!
      */
     fun flushPendingAliasDisable(context: Context) {
+        if (StealthStorageConfig.isChameleonBuild) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_PENDING_ALIAS_CLEANUP, false)) return
         val mode = currentMode(context)
@@ -416,6 +475,7 @@ object AppCamouflageManager {
      * as the currently active disguised activity-alias (`CalculatorLauncher`/`NotesLauncher`) is disabled!
      */
     fun restoreDefaultLauncherAliasOnPanic(context: Context) {
+        if (StealthStorageConfig.isChameleonBuild) return
         val pm = context.packageManager
         runBestEffort {
             pm.setComponentEnabledSetting(

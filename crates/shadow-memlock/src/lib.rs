@@ -13,6 +13,9 @@
 //!
 //! Every other cryptographic, vault, media, transport, and server crate remains 100% `#![forbid(unsafe_code)]`.
 
+pub mod anti_tamper;
+pub mod seccomp;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};

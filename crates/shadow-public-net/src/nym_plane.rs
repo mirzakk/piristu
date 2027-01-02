@@ -13,7 +13,10 @@
 
 use crate::config::{PlaneBootstrapState, PlaneStatusReport};
 use crate::roaming::RoamingController;
-use crate::veilid_plane::{ws_encode_text_frame, ws_read_text_frame};
+use crate::veilid_plane::{
+    WS_DEFAULT_CLIENT_POW_BITS, WS_MAX_CONCURRENT_CONNS, WsPerIpRateLimiter, mine_ws_pow,
+    verify_ws_pow, ws_encode_text_frame, ws_read_text_frame,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use shadow_aont::NetworkShare;
@@ -25,11 +28,13 @@ use shadow_transport::loopback_mixnet::MixnetFabric;
 use shadow_transport::multipath::PlaneShareTransport;
 use shadow_types::{BlindedEpochId, SecretBytes, ShadowError, WireEnvelope};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 type Plane5Store = HashMap<[u8; 32], VecDeque<NetworkShare>>;
 
@@ -247,12 +252,12 @@ impl NymOrClusterPlane {
             &serde_json::json!(["NYM_AUTH", encode_hex_32(&eph)]).to_string(),
             true,
         )?;
-        let ok = if use_tls {
+        let reply_opt = if use_tls {
             let tls_cfg = crate::veilid_plane::VeilidDhtWssPlane::build_wss_tls13_client_config()?;
             let sni = rustls_pki_types::ServerName::try_from(host.clone())
                 .map_err(|_| ShadowError::Transport("invalid Nym SNI".into()))?;
             let mut tls = tokio::time::timeout(
-                std::time::Duration::from_secs(6),
+                Duration::from_secs(6),
                 tokio_rustls::TlsConnector::from(tls_cfg).connect(sni, tcp),
             )
             .await
@@ -265,8 +270,7 @@ impl NymOrClusterPlane {
             tls.flush()
                 .await
                 .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            let _ = ws_read_text_frame(&mut tls, 4).await;
-            true
+            ws_read_text_frame(&mut tls, 4).await?
         } else {
             let mut plain = tcp;
             ws_upgrade(&mut plain, &host, &path).await?;
@@ -278,17 +282,34 @@ impl NymOrClusterPlane {
                 .flush()
                 .await
                 .map_err(|e| ShadowError::Transport(e.to_string()))?;
-            let _ = ws_read_text_frame(&mut plain, 4).await;
-            true
+            ws_read_text_frame(&mut plain, 4).await?
         };
-        if ok {
+        let verified_hops = reply_opt
+            .as_deref()
+            .and_then(|txt| serde_json::from_str::<serde_json::Value>(txt).ok())
+            .and_then(|v| {
+                let arr = v.as_array()?;
+                if arr.len() >= 2 && arr[0].as_str() == Some("NYM_AUTH_OK") {
+                    arr[1].as_u64().filter(|&h| h > 0).map(|h| h.min(255) as u8)
+                } else {
+                    None
+                }
+            });
+        if let Some(hops) = verified_hops {
             let rtt_ms = t0.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Ready {
-                circuit_hops: 5,
+                circuit_hops: hops,
                 rtt_ms,
             };
+            Ok(())
+        } else {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Degraded {
+                reason: "Nym WS gateway did not answer NYM_AUTH_OK".into(),
+            };
+            Err(ShadowError::Transport(
+                "Nym WS gateway did not answer NYM_AUTH_OK".into(),
+            ))
         }
-        Ok(())
     }
 
     async fn gateway_rpc(url: &str, req_json: String) -> Result<Option<String>, ShadowError> {
@@ -436,7 +457,7 @@ impl PlaneShareTransport for NymOrClusterPlane {
             return Ok(());
         }
 
-        // 2. Live Nym WebSocket Gateway path!
+        // 2. Live Nym WebSocket Gateway path (with automatic BLAKE3 PoW)!
         if !self.local_simulation_only
             && let Some(ref url) = self.gateway_uri
             && let Some(rt) = self.resolve_runtime_handle()
@@ -445,8 +466,16 @@ impl PlaneShareTransport for NymOrClusterPlane {
             let raw = postcard::to_allocvec(&share)
                 .map_err(|e| ShadowError::Serialization(e.to_string()))?;
             let sealed = triple_cascade_seal(&enc_k, &slot_k, b"SHADOW-PLANE5-NYMWS", &raw)?;
-            let req = serde_json::json!(["NYM_SEND", encode_hex_32(&slot_k), B64.encode(&sealed)])
-                .to_string();
+            let key_hex = encode_hex_32(&slot_k);
+            let b64 = B64.encode(&sealed);
+            let (pow_nonce, pow_bits) = mine_ws_pow(
+                "PIRISTU-NYM-SEND-POW-V1",
+                &key_hex,
+                &b64,
+                WS_DEFAULT_CLIENT_POW_BITS,
+            );
+            let req =
+                serde_json::json!(["NYM_SEND", key_hex, b64, pow_nonce, pow_bits]).to_string();
             let url_c = url.clone();
             rt.spawn(async move {
                 let _ = Self::gateway_rpc(&url_c, req).await;
@@ -585,10 +614,125 @@ impl PlaneShareTransport for NymOrClusterPlane {
     }
 }
 
-/// Spawn a live zero-log Nym-compatible WebSocket Sphinx dead-drop gateway listener (for
-/// self-hosted Plane 5 clusters and 3-VM end-to-end verification).
-pub async fn spawn_nym_ws_gateway_server(
+async fn serve_nym_ws_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    peer_ip: IpAddr,
+    boxes: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
+    limiter: Arc<WsPerIpRateLimiter>,
+    min_pow_bits: u8,
+) {
+    let mut hdr = Vec::with_capacity(512);
+    let mut b = [0u8; 1];
+    let hdr_ok = tokio::time::timeout(Duration::from_secs(10), async {
+        while hdr.len() < 4096 && stream.read_exact(&mut b).await.is_ok() {
+            hdr.push(b[0]);
+            if hdr.ends_with(b"\r\n\r\n") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if !hdr_ok {
+        return;
+    }
+    let hdr_str = String::from_utf8_lossy(&hdr);
+    let mut ws_key = "";
+    for line in hdr_str.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+        {
+            ws_key = v.trim();
+            break;
+        }
+    }
+    if ws_key.is_empty() {
+        return;
+    }
+    let accept = shadow_transport::obfuscation::compute_rfc6455_accept(ws_key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(resp.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = stream.flush().await;
+
+    while let Ok(Some(txt)) = ws_read_text_frame(&mut stream, 30).await {
+        if !limiter.allow(peer_ip) {
+            if let Ok(fr) = ws_encode_text_frame(
+                &serde_json::json!(["NYM_ERR", "rate_limited"]).to_string(),
+                false,
+            ) {
+                let _ = stream.write_all(&fr).await;
+                let _ = stream.flush().await;
+            }
+            break;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            break;
+        };
+        let Some(arr) = val.as_array() else {
+            break;
+        };
+        let cmd = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+        let reply_json = match cmd {
+            "NYM_AUTH" => serde_json::json!(["NYM_AUTH_OK", 5]).to_string(),
+            "NYM_SEND" if arr.len() >= 3 => {
+                let k = arr[1].as_str().unwrap_or("").to_string();
+                let b64 = arr[2].as_str().unwrap_or("").to_string();
+                let pow_nonce = arr.get(3).and_then(|v| v.as_u64()).unwrap_or(0);
+                if min_pow_bits > 0
+                    && !verify_ws_pow("PIRISTU-NYM-SEND-POW-V1", &k, &b64, pow_nonce, min_pow_bits)
+                {
+                    serde_json::json!(["NYM_ERR", "pow_required", min_pow_bits]).to_string()
+                } else {
+                    if !k.is_empty() && b64.len() <= 131_072 {
+                        let mut g = boxes.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.len() >= 4096
+                            && !g.contains_key(&k)
+                            && let Some(ev) = g.keys().next().cloned()
+                        {
+                            g.remove(&ev);
+                        }
+                        let q = g.entry(k.clone()).or_default();
+                        if q.len() >= 64 {
+                            q.pop_front();
+                        }
+                        q.push_back(b64);
+                    }
+                    serde_json::json!(["NYM_OK", k]).to_string()
+                }
+            }
+            "NYM_PULL" if arr.len() >= 2 => {
+                let k = arr[1].as_str().unwrap_or("");
+                let items: Vec<String> = {
+                    let g = boxes.lock().unwrap_or_else(|e| e.into_inner());
+                    g.get(k)
+                        .map(|q| q.iter().cloned().collect())
+                        .unwrap_or_default()
+                };
+                serde_json::json!(["NYM_PACKETS", k, items]).to_string()
+            }
+            _ => serde_json::json!(["NYM_ERR", "unknown"]).to_string(),
+        };
+        if let Ok(fr) = ws_encode_text_frame(&reply_json, false) {
+            if stream.write_all(&fr).await.is_err() {
+                break;
+            }
+            let _ = stream.flush().await;
+        }
+    }
+}
+
+/// Spawn a production-hardened zero-log Nym-compatible WebSocket Sphinx dead-drop gateway listener
+/// with optional TLS 1.3 (`wss://`), `PerIpRateLimiter`, `MAX_CONCURRENT_CONNECTIONS = 1024`,
+/// 30s idle timeout, and BLAKE3 PoW on `NYM_SEND` (`Y10` FIX)!
+pub async fn spawn_nym_ws_gateway_server_hardened(
     bind_addr: &str,
+    tls_cfg: Option<Arc<rustls::ServerConfig>>,
+    min_pow_bits: u8,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), ShadowError> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -597,93 +741,47 @@ pub async fn spawn_nym_ws_gateway_server(
         .local_addr()
         .map_err(|e| ShadowError::Transport(e.to_string()))?;
     let boxes: Arc<Mutex<HashMap<String, VecDeque<String>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let limiter = Arc::new(WsPerIpRateLimiter::new(120, Duration::from_secs(60)));
+    let sem = Arc::new(Semaphore::new(WS_MAX_CONCURRENT_CONNS));
 
     let handle = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                continue;
+            };
             let boxes_c = Arc::clone(&boxes);
+            let lim_c = Arc::clone(&limiter);
+            let tls_c = tls_cfg.clone();
             tokio::spawn(async move {
-                let mut hdr = Vec::with_capacity(512);
-                let mut b = [0u8; 1];
-                while hdr.len() < 4096 && stream.read_exact(&mut b).await.is_ok() {
-                    hdr.push(b[0]);
-                    if hdr.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let hdr_str = String::from_utf8_lossy(&hdr);
-                let mut ws_key = "";
-                for line in hdr_str.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+                let _permit = permit;
+                if let Some(cfg) = tls_c {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+                    if let Ok(Ok(tls_stream)) =
+                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
                     {
-                        ws_key = v.trim();
-                        break;
+                        serve_nym_ws_connection(
+                            tls_stream,
+                            peer.ip(),
+                            boxes_c,
+                            lim_c,
+                            min_pow_bits,
+                        )
+                        .await;
                     }
-                }
-                if ws_key.is_empty() {
-                    return;
-                }
-                let accept = shadow_transport::obfuscation::compute_rfc6455_accept(ws_key);
-                let resp = format!(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                );
-                if stream.write_all(resp.as_bytes()).await.is_err() {
-                    return;
-                }
-                let _ = stream.flush().await;
-
-                while let Ok(Some(txt)) = ws_read_text_frame(&mut stream, 30).await {
-                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
-                        break;
-                    };
-                    let Some(arr) = val.as_array() else {
-                        break;
-                    };
-                    let cmd = arr.first().and_then(|v| v.as_str()).unwrap_or("");
-                    let reply_json = match cmd {
-                        "NYM_AUTH" => serde_json::json!(["NYM_AUTH_OK", 5]).to_string(),
-                        "NYM_SEND" if arr.len() >= 3 => {
-                            let k = arr[1].as_str().unwrap_or("").to_string();
-                            let b64 = arr[2].as_str().unwrap_or("").to_string();
-                            if !k.is_empty() && b64.len() <= 131_072 {
-                                let mut g = boxes_c.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.len() >= 4096
-                                    && !g.contains_key(&k)
-                                    && let Some(ev) = g.keys().next().cloned()
-                                {
-                                    g.remove(&ev);
-                                }
-                                let q = g.entry(k.clone()).or_default();
-                                if q.len() >= 64 {
-                                    q.pop_front();
-                                }
-                                q.push_back(b64);
-                            }
-                            serde_json::json!(["NYM_OK", k]).to_string()
-                        }
-                        "NYM_PULL" if arr.len() >= 2 => {
-                            let k = arr[1].as_str().unwrap_or("");
-                            let items: Vec<String> = {
-                                let g = boxes_c.lock().unwrap_or_else(|e| e.into_inner());
-                                g.get(k)
-                                    .map(|q| q.iter().cloned().collect())
-                                    .unwrap_or_default()
-                            };
-                            serde_json::json!(["NYM_PACKETS", k, items]).to_string()
-                        }
-                        _ => serde_json::json!(["NYM_ERR", "unknown"]).to_string(),
-                    };
-                    if let Ok(fr) = ws_encode_text_frame(&reply_json, false) {
-                        if stream.write_all(&fr).await.is_err() {
-                            break;
-                        }
-                        let _ = stream.flush().await;
-                    }
+                } else {
+                    serve_nym_ws_connection(stream, peer.ip(), boxes_c, lim_c, min_pow_bits).await;
                 }
             });
         }
     });
     Ok((local, handle))
+}
+
+/// Spawn a live zero-log Nym-compatible WebSocket Sphinx dead-drop gateway listener (backwards-compatible).
+pub async fn spawn_nym_ws_gateway_server(
+    bind_addr: &str,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), ShadowError> {
+    spawn_nym_ws_gateway_server_hardened(bind_addr, None, 0).await
 }
 
 #[cfg(test)]

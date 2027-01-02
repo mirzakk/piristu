@@ -18,7 +18,7 @@ env:
 
 jobs:
   rust-security-and-tests:
-    name: Rust Fmt, Clippy, Release Tests, 30 Fuzz Targets & Unsafe Boundary
+    name: Rust Fmt, Clippy, Release Tests, 32 Fuzz Targets & Unsafe Boundary
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -52,6 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p shadow-ffi --features chameleon_symbols --all-targets --locked -- -D warnings
 
       - name: Full Workspace Debug & Release Tests (includes release-mode dudect |t| < 4.5)
         shell: bash
@@ -60,7 +61,7 @@ jobs:
           cargo test --workspace --all-targets --locked
           CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 cargo test --workspace --release --locked
 
-      - name: Check all 30 LibFuzzer Targets Compile Cleanly
+      - name: Check all 32 LibFuzzer Targets Compile Cleanly
         shell: bash
         run: |
           set -euo pipefail
@@ -133,7 +134,7 @@ jobs:
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager --install "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Build Reproducible Stripped 3-ABI libshadow_ffi.so
+      - name: Build Reproducible Stripped 3-ABI JNI (Standard + ChameleonCalc + ChameleonNotes)
         shell: bash
         run: |
           set -euo pipefail
@@ -143,38 +144,55 @@ jobs:
           else
             export ANDROID_NDK_HOME="$(ls -d "${SDK_ROOT}/ndk/"* | sort -V | tail -n 1)"
           fi
-          chmod +x scripts/build-android-jni.sh
+          chmod +x scripts/build-android-jni.sh scripts/audit-chameleon-stealth.sh
           ./scripts/build-android-jni.sh
+          CHAMELEON_SYMBOLS=1 NATIVE_LIB_BASENAME=numpad_math OUTPUT_JNILIBS_DIR="${PWD}/android/app/src/chameleonCalc/jniLibs" ./scripts/build-android-jni.sh
+          CHAMELEON_SYMBOLS=1 NATIVE_LIB_BASENAME=notes_idx OUTPUT_JNILIBS_DIR="${PWD}/android/app/src/chameleonNotes/jniLibs" ./scripts/build-android-jni.sh
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            SO="android/app/src/main/jniLibs/${abi}/libshadow_ffi.so"
-            echo "=== ELF Hardening Audit: ${SO} ==="
-            "${READELF}" -l "${SO}" | grep -q 'GNU_RELRO'
-            "${READELF}" -d "${SO}" | grep -q 'BIND_NOW'
-            if "${READELF}" -S "${SO}" | grep -qE '\.debug_info|\.comment|\.note\.gnu\.build-id'; then
-              echo "UNEXPECTED DEBUG/COMMENT/BUILD-ID SECTION IN ${SO}!"
-              exit 1
-            fi
+          for pair in \
+            "standard:libshadow_ffi.so" \
+            "chameleonCalc:libnumpad_math.so" \
+            "chameleonNotes:libnotes_idx.so"; do
+            flavor="${pair%%:*}"
+            libname="${pair##*:}"
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              SO="android/app/src/${flavor}/jniLibs/${abi}/${libname}"
+              echo "=== ELF Hardening Audit: ${SO} ==="
+              "${READELF}" -l "${SO}" | grep -q 'GNU_RELRO'
+              "${READELF}" -d "${SO}" | grep -q 'BIND_NOW'
+              if "${READELF}" -S "${SO}" | grep -qE '\.debug_info|\.comment|\.note\.gnu\.build-id'; then
+                echo "UNEXPECTED DEBUG/COMMENT/BUILD-ID SECTION IN ${SO}!"
+                exit 1
+              fi
+            done
           done
 
-      - name: Verify Zero-GMS Dependency Tree, Unit Tests, Debug & R8 Release APKs & Lint
-        working-directory: android
+      - name: Verify Zero-GMS Dependency Tree, 3-Flavor Unit Tests, R8 Release APKs, Lint & Chameleon Stealth Audit
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x gradlew
-          ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --no-daemon > resolved_deps.txt
-          if grep -iE 'com\.google\.android\.gms|com\.google\.firebase|play-services' resolved_deps.txt; then
-            echo "FORBIDDEN GMS/Firebase transitive dependency detected!"
-            exit 1
-          fi
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug --no-daemon
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
-          APKSIGNER="$(ls -d "${SDK_ROOT}/build-tools/"*/apksigner | sort -V | tail -n 1)"
-          "${APKSIGNER}" verify --min-sdk-version 28 --verbose app/build/outputs/apk/debug/app-debug.apk
-          unzip -l app/build/outputs/apk/release/app-release-unsigned.apk | grep 'lib/arm64-v8a/libshadow_ffi.so'
-          unzip -l app/build/outputs/apk/release/app-release-unsigned.apk | grep 'lib/armeabi-v7a/libshadow_ffi.so'
-          unzip -l app/build/outputs/apk/release/app-release-unsigned.apk | grep 'lib/x86_64/libshadow_ffi.so'
+          chmod +x android/gradlew
+          (
+            cd android
+            ./gradlew :app:dependencies --configuration standardReleaseRuntimeClasspath --no-daemon > resolved_deps.txt
+            if grep -iE 'com\.google\.android\.gms|com\.google\.firebase|play-services' resolved_deps.txt; then
+              echo "FORBIDDEN GMS/Firebase transitive dependency detected!"
+              exit 1
+            fi
+            ./gradlew \
+              :app:testStandardDebugUnitTest :app:testChameleonCalcDebugUnitTest :app:testChameleonNotesDebugUnitTest \
+              :app:lintStandardDebug :app:lintChameleonCalcDebug :app:lintChameleonNotesDebug \
+              :app:assembleStandardDebug :app:assembleStandardRelease \
+              :app:assembleChameleonCalcRelease :app:assembleChameleonNotesRelease --no-daemon
+            SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+            APKSIGNER="$(ls -d "${SDK_ROOT}/build-tools/"*/apksigner | sort -V | tail -n 1)"
+            "${APKSIGNER}" verify --min-sdk-version 28 --verbose app/build/outputs/apk/standard/debug/app-standard-debug.apk
+            unzip -l app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk | grep 'lib/arm64-v8a/libshadow_ffi.so'
+            unzip -l app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk | grep 'lib/armeabi-v7a/libshadow_ffi.so'
+            unzip -l app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk | grep 'lib/x86_64/libshadow_ffi.so'
+          )
+          ./scripts/audit-chameleon-stealth.sh android/app/build/outputs/apk/chameleonCalc/release/app-chameleonCalc-release-unsigned.apk
+          ./scripts/audit-chameleon-stealth.sh android/app/build/outputs/apk/chameleonNotes/release/app-chameleonNotes-release-unsigned.apk
 
   docker-daemons:
     name: Verify shadow-mixnode, shadow-box & shadow-delegate Hardened Containers

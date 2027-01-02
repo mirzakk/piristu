@@ -7,13 +7,16 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.shadow.app.bridge.ShadowCoreBridge
+import org.shadow.app.hardware.Fido2HardwareTransport
 import org.shadow.app.hardware.SecureMediaAndNfcManager
 import org.shadow.app.security.AppCamouflageManager
 import org.shadow.app.security.CamouflageMode
 import org.shadow.app.security.DeviceSecurityShield
 import org.shadow.app.security.NotesCamouflageKey
+import org.shadow.app.security.StealthStorageConfig
 import org.shadow.app.ui.CurrentShadowLang
 import org.shadow.app.ui.camouflage.replayCalculatorTokens
+import org.shadow.app.ui.components.ZeroableCharBuffer
 
 class ShadowAndroidHardeningTest {
     @Test
@@ -64,12 +67,12 @@ class ShadowAndroidHardeningTest {
         val prev = CurrentShadowLang
         try {
             CurrentShadowLang = "tr"
-            assertEquals("Piristu", CamouflageMode.SHADOW.label)
+            assertEquals(if (BuildConfig.IS_CHAMELEON) "Kasa" else "Piristu", CamouflageMode.SHADOW.label)
             assertEquals("Hesap Makinesi", CamouflageMode.CALCULATOR.label)
             assertEquals("Notlar", CamouflageMode.NOTES.label)
 
             CurrentShadowLang = "en"
-            assertEquals("Piristu", CamouflageMode.SHADOW.label)
+            assertEquals(if (BuildConfig.IS_CHAMELEON) "Vault" else "Piristu", CamouflageMode.SHADOW.label)
             assertEquals("Calculator", CamouflageMode.CALCULATOR.label)
             assertEquals("Notes", CamouflageMode.NOTES.label)
         } finally {
@@ -161,5 +164,64 @@ class ShadowAndroidHardeningTest {
         val negTokens = listOf("5", "+/-")
         assertEquals("-5", replayCalculatorTokens(negTokens).display)
         assertEquals("5", replayCalculatorTokens(negTokens.dropLast(1)).display)
+    }
+
+    @Test
+    fun fido2Iso7816ChainingAndCtapHidPacketizationMatchSpec() {
+        val payload = ByteArray(512) { (it and 0xFF).toByte() }
+        val apdus = Fido2HardwareTransport.buildIso7816ChainedApdus(payload, maxChunk = 240)
+        assertEquals(3, apdus.size)
+        // First two chunks use chained CLA=0x90, final chunk uses CLA=0x80 with Le=0x00
+        assertEquals(0x90.toByte(), apdus[0][0])
+        assertEquals(0x90.toByte(), apdus[1][0])
+        assertEquals(0x80.toByte(), apdus[2][0])
+        assertEquals(240, apdus[0][4].toInt() and 0xFF)
+        assertEquals(240, apdus[1][4].toInt() and 0xFF)
+        assertEquals(32, apdus[2][4].toInt() and 0xFF)
+        assertEquals(5 + 32 + 1, apdus[2].size)
+
+        val cid = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+        val hidPkts = Fido2HardwareTransport.encodeCtapHidPackets(cid, 0x90.toByte(), payload)
+        // Init packet carries 57 bytes; remaining 455 bytes take ceil(455/59)=8 continuation packets => 9 total
+        assertEquals(9, hidPkts.size)
+        for (p in hidPkts) {
+            assertEquals(64, p.size)
+            assertEquals(0x01.toByte(), p[0])
+            assertEquals(0x04.toByte(), p[3])
+        }
+        assertEquals(0x90.toByte(), hidPkts[0][4])
+        assertEquals(0x02.toByte(), hidPkts[0][5]) // 512 >> 8
+        assertEquals(0x00.toByte(), hidPkts[0][6]) // 512 & 0xFF
+        assertEquals(0.toByte(), hidPkts[1][4]) // seq 0
+        assertEquals(7.toByte(), hidPkts[8][4]) // seq 7
+    }
+
+    @Test
+    fun zeroableCharBufferAndStealthStorageSchemesWorkDeterministically() {
+        val buf = ZeroableCharBuffer(32)
+        buf.appendChars("alpha-beta-gamma".toCharArray())
+        assertEquals(16, buf.length)
+        assertEquals("••••••••••••••••", buf.peekMasked(reveal = false))
+        assertEquals("alpha-beta-gamma", buf.peekMasked(reveal = true))
+        buf.backspace()
+        assertEquals(15, buf.length)
+        buf.clear()
+        assertEquals(0, buf.length)
+        assertEquals("", buf.peekMasked(reveal = true))
+
+        // Verify XOR-0x5A runtime scheme reconstruction matches exact protocol prefixes across ALL flavors!
+        assertEquals("piristu://i/", StealthStorageConfig.primaryInviteCompactPrefix)
+        assertEquals("shadow://i/", StealthStorageConfig.legacyInviteCompactPrefix)
+        assertEquals("piristu-qr://", StealthStorageConfig.primaryQrPrefix)
+        assertEquals("shadow-qr://", StealthStorageConfig.legacyQrPrefix)
+        assertEquals("shadow-qr://v1/abc", StealthStorageConfig.normalizeQrDropletUri("piristu-qr://v1/abc"))
+        assertTrue(StealthStorageConfig.isQrPartFrame("piristu-qr-part://1/2/xyz"))
+        assertTrue(StealthStorageConfig.isQrPartFrame("shadow-qr-part://1/2/xyz"))
+
+        // R8-safe CamouflageMode.fromCode works without reflection/valueOf & falls back safely
+        assertEquals(CamouflageMode.SHADOW, CamouflageMode.fromCode("SHADOW"))
+        assertEquals(CamouflageMode.CALCULATOR, CamouflageMode.fromCode("calculator"))
+        assertEquals(CamouflageMode.NOTES, CamouflageMode.fromCode("NOTES"))
+        assertEquals(CamouflageMode.SHADOW, CamouflageMode.fromCode("INVALID"))
     }
 }

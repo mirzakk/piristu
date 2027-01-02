@@ -8,14 +8,22 @@
 
 use crate::config::{PlaneBootstrapState, PlaneStatusReport};
 use crate::roaming::RoamingController;
+use crate::socks5_udp::{
+    Socks5UdpTunnel, encode_bep44_krpc_get, encode_bep44_krpc_put, encode_bep44_signable_payload,
+    extract_bep44_bencode_bytes,
+};
+use ed25519_dalek::Signer;
 use shadow_aont::NetworkShare;
 use shadow_crypto::dual_prf::dual_prf_combine_parts;
+use shadow_crypto::entropy::fill_hybrid_random;
 use shadow_transport::canary::DisjointNetworkPlane;
 use shadow_transport::multipath::PlaneShareTransport;
 use shadow_types::{BlindedEpochId, ShadowError};
 use std::collections::HashMap;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Maximum payload per BEP-44 DHT mutable item (`<= 960 B`, safely below BEP-44's 1000-byte cap).
 pub const BEP44_SLOT_CHUNK_MAX: usize = 920;
@@ -173,6 +181,7 @@ pub struct Bep44MainlinePlane {
     poll_cell_cursors: Mutex<HashMap<BlindedEpochId, u8>>,
     seen_sent_cell_hashes: Mutex<HashMap<BlindedEpochId, HashMap<[u8; 32], u8>>>,
     runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
+    socks5_tunnel: Arc<tokio::sync::Mutex<Option<Arc<Socks5UdpTunnel>>>>,
     #[cfg(feature = "embedded-bep44")]
     live_dht: Mutex<Option<Arc<mainline::Dht>>>,
     seq_counter: AtomicU64,
@@ -244,6 +253,7 @@ impl Bep44MainlinePlane {
             poll_cell_cursors: Mutex::new(HashMap::new()),
             seen_sent_cell_hashes: Mutex::new(HashMap::new()),
             runtime_handle: Mutex::new(None),
+            socks5_tunnel: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(feature = "embedded-bep44")]
             live_dht: Mutex::new(None),
             seq_counter: AtomicU64::new(1),
@@ -272,7 +282,43 @@ impl Bep44MainlinePlane {
         Arc::clone(&self.local_dht)
     }
 
-    /// Start the real `mainline::Dht` client (client-only mode — never serves third-party lookups!).
+    /// Resolve bootstrap `SocketAddr`s (supporting hostnames & raw `ip:port` entries).
+    fn resolve_bootstrap_addrs(&self) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for entry in &self.bootstrap_nodes {
+            if let Ok(iter) = entry.to_socket_addrs() {
+                for sa in iter {
+                    if !out.contains(&sa) {
+                        out.push(sa);
+                    }
+                    if out.len() >= 16 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Persist real learned Mainline routing-table / bootstrap peer addresses to `bep44_nodes.txt` (`Y4`).
+    fn persist_learned_nodes(&self, extra_addrs: &[SocketAddr]) {
+        let Some(ref dir) = self.cache_dir else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let cache_file = std::path::PathBuf::from(dir).join("bep44_nodes.txt");
+        let mut lines: Vec<String> = extra_addrs.iter().map(ToString::to_string).collect();
+        for b in &self.bootstrap_nodes {
+            if !lines.iter().any(|x| x == b) {
+                lines.push(b.clone());
+            }
+        }
+        lines.truncate(128);
+        let _ = std::fs::write(cache_file, lines.join("\n"));
+    }
+
+    /// Start the real `mainline::Dht` client OR fail-closed RFC 1928 `SOCKS5 UDP ASSOCIATE` tunnel (`Y4` FIX)!
+    /// PRIVACY INVARIANT: When `socks5_udp_proxy.is_some()`, NEVER falls back to direct raw UDP!
     pub fn start_live_mainline_dht(&self) -> Result<(), ShadowError> {
         if self.local_simulation_only {
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PlaneBootstrapState::Ready {
@@ -281,7 +327,43 @@ impl Bep44MainlinePlane {
             };
             return Ok(());
         }
+
+        // Y4 FIX: Strict fail-closed SOCKS5 UDP ASSOCIATE path when `socks5_udp_proxy` is set!
+        if let Some(ref proxy_addr) = self.socks5_udp_proxy {
+            let proxy_c = proxy_addr.clone();
+            let establish_res = if let Some(rt) = self.resolve_runtime_handle() {
+                tokio::task::block_in_place(|| rt.block_on(Socks5UdpTunnel::establish(&proxy_c)))
+            } else {
+                Err(ShadowError::Transport(
+                    "SOCKS5 UDP proxy requires active Tokio runtime".into(),
+                ))
+            };
+            return match establish_res {
+                Ok(tunnel) => {
+                    if let Ok(mut guard) = self.socks5_tunnel.try_lock() {
+                        *guard = Some(Arc::new(tunnel));
+                    }
+                    *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        PlaneBootstrapState::Ready {
+                            circuit_hops: 2,
+                            rtt_ms: 80,
+                        };
+                    Ok(())
+                }
+                Err(e) => {
+                    *self.state.lock().unwrap_or_else(|e2| e2.into_inner()) =
+                        PlaneBootstrapState::Degraded {
+                            reason: format!(
+                                "SOCKS5 UDP proxy unreachable (fail-closed — raw UDP blocked): {e}"
+                            ),
+                        };
+                    Err(e)
+                }
+            };
+        }
+
         #[cfg(feature = "embedded-bep44")]
+        #[allow(deprecated)]
         {
             let dht_res = if self.bootstrap_nodes.is_empty() {
                 mainline::Dht::client()
@@ -292,20 +374,39 @@ impl Bep44MainlinePlane {
             };
             match dht_res {
                 Ok(dht) => {
-                    if let Some(ref dir) = self.cache_dir {
-                        let _ = std::fs::create_dir_all(dir);
-                        let cache_file = std::path::PathBuf::from(dir).join("bep44_nodes.txt");
-                        let snapshot = self.bootstrap_nodes.join("\n");
-                        let _ = std::fs::write(cache_file, snapshot);
+                    let dht_arc = Arc::new(dht);
+                    let learned: Vec<SocketAddr> = self.resolve_bootstrap_addrs();
+                    self.persist_learned_nodes(&learned);
+                    // Background routing-table refresh persists freshly discovered live DHT peers!
+                    if let Some(rt) = self.resolve_runtime_handle()
+                        && let Some(ref dir) = self.cache_dir
+                    {
+                        let dir_c = dir.clone();
+                        let boot_c = self.bootstrap_nodes.clone();
+                        let dht_bg = Arc::clone(&dht_arc);
+                        rt.spawn_blocking(move || {
+                            let _ = dht_bg.bootstrapped();
+                            let info = dht_bg.info();
+                            let mut saved = Vec::new();
+                            if let Some(pub_addr) = info.public_address() {
+                                saved.push(pub_addr.to_string());
+                            }
+                            for b in &boot_c {
+                                if !saved.iter().any(|x| x == b) {
+                                    saved.push(b.clone());
+                                }
+                            }
+                            let _ = std::fs::create_dir_all(&dir_c);
+                            let _ = std::fs::write(
+                                std::path::PathBuf::from(&dir_c).join("bep44_nodes.txt"),
+                                saved.join("\n"),
+                            );
+                        });
                     }
-                    *self.live_dht.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(dht));
+                    *self.live_dht.lock().unwrap_or_else(|e| e.into_inner()) = Some(dht_arc);
                     *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
                         PlaneBootstrapState::Ready {
-                            circuit_hops: if self.socks5_udp_proxy.is_some() {
-                                2
-                            } else {
-                                1
-                            },
+                            circuit_hops: 1,
                             rtt_ms: 95,
                         };
                     Ok(())
@@ -332,6 +433,7 @@ impl Bep44MainlinePlane {
     pub fn on_roaming_purge(&self) {
         self.circuit_purges.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "embedded-bep44")]
+        #[allow(deprecated)]
         {
             // Check & drop old socket outside blocking rebind so live_dht Mutex is NEVER held across network init!
             let was_active = {
@@ -412,6 +514,55 @@ impl PlaneShareTransport for Bep44MainlinePlane {
         let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let chunks = split_share_to_bep44_chunks(&cell_epoch, &share, seq)?;
 
+        // Y4 FIX: If SOCKS5 UDP proxy is configured, route BEP-44 KRPC strictly over RFC 1928 SOCKS5 UDP!
+        if !self.local_simulation_only && self.socks5_udp_proxy.is_some() {
+            if let Some(handle) = self.resolve_runtime_handle() {
+                let s5_lock = Arc::clone(&self.socks5_tunnel);
+                let targets = self.resolve_bootstrap_addrs();
+                let chunks_bg = chunks.clone();
+                handle.spawn(async move {
+                    let tunnel_opt = { s5_lock.lock().await.clone() };
+                    let Some(tunnel) = tunnel_opt else {
+                        return;
+                    };
+                    let mut node_id = [0u8; 20];
+                    let _ = fill_hybrid_random(&mut node_id);
+                    for (idx, chunk) in chunks_bg.iter().enumerate() {
+                        let (sk, salt) = derive_bep44_slot_keypair(&cell_epoch, idx as u8);
+                        let pk = sk.verifying_key().to_bytes();
+                        let signable =
+                            encode_bep44_signable_payload(&salt, chunk.seq, &chunk.value);
+                        let sig = sk.sign(&signable).to_bytes();
+                        let target_hash = *blake3::hash(&[&pk[..], &salt[..]].concat()).as_bytes();
+                        let mut target20 = [0u8; 20];
+                        target20.copy_from_slice(&target_hash[..20]);
+                        for &addr in targets.iter().take(4) {
+                            let get_pkt = encode_bep44_krpc_get(b"g1", &node_id, &target20);
+                            if tunnel.send_to(addr, &get_pkt).await.is_ok()
+                                && let Ok((_, resp)) =
+                                    tunnel.recv_from(Duration::from_secs(2)).await
+                                && let Some(tok) = extract_bep44_bencode_bytes(&resp, b"token")
+                            {
+                                let put_pkt = encode_bep44_krpc_put(
+                                    b"p1",
+                                    &node_id,
+                                    tok,
+                                    &pk,
+                                    &salt,
+                                    chunk.seq,
+                                    &sig,
+                                    &chunk.value,
+                                );
+                                let _ = tunnel.send_to(addr, &put_pkt).await;
+                            }
+                        }
+                    }
+                });
+            }
+            self.shares_sent.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
         // Write to live Mainline DHT OFF the caller/JNI thread via `spawn_blocking` (zero UI ANR!).
         #[cfg(feature = "embedded-bep44")]
         #[allow(deprecated)]
@@ -487,6 +638,45 @@ impl PlaneShareTransport for Bep44MainlinePlane {
                     break;
                 }
             }
+        }
+
+        // Y4 FIX: If SOCKS5 UDP proxy is configured, poll BEP-44 KRPC strictly over RFC 1928 SOCKS5 UDP!
+        if found_chunks.is_empty() && !self.local_simulation_only && self.socks5_udp_proxy.is_some()
+        {
+            if let Some(handle) = self.resolve_runtime_handle() {
+                let s5_lock = Arc::clone(&self.socks5_tunnel);
+                let targets = self.resolve_bootstrap_addrs();
+                let local_cache = Arc::clone(&self.local_dht);
+                handle.spawn(async move {
+                    let tunnel_opt = { s5_lock.lock().await.clone() };
+                    let Some(tunnel) = tunnel_opt else {
+                        return;
+                    };
+                    let mut node_id = [0u8; 20];
+                    let _ = fill_hybrid_random(&mut node_id);
+                    for idx in 0..BEP44_SLOTS_PER_SHARE {
+                        let (sk, salt) = derive_bep44_slot_keypair(&cell_epoch, idx);
+                        let pk = sk.verifying_key().to_bytes();
+                        let target_hash = *blake3::hash(&[&pk[..], &salt[..]].concat()).as_bytes();
+                        let mut target20 = [0u8; 20];
+                        target20.copy_from_slice(&target_hash[..20]);
+                        let get_pkt = encode_bep44_krpc_get(b"q1", &node_id, &target20);
+                        for &addr in targets.iter().take(4) {
+                            if tunnel.send_to(addr, &get_pkt).await.is_ok()
+                                && let Ok((_, resp)) =
+                                    tunnel.recv_from(Duration::from_secs(2)).await
+                                && let Some(v) = extract_bep44_bencode_bytes(&resp, b"v")
+                            {
+                                let mut cache =
+                                    local_cache.lock().unwrap_or_else(|e| e.into_inner());
+                                cache.insert((pk, salt), v.to_vec());
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            return Ok(None);
         }
 
         // Non-blocking background live Mainline DHT poll (populates `local_dht` without blocking JNI!)

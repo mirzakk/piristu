@@ -76,6 +76,16 @@ pub trait MixnetFabric: Send + Sync + core::fmt::Debug {
     fn set_dpi_mode(&self, _mode: DpiObfuscationMode) {}
     /// Instant roaming circuit/connection pool purge hook (overridden by live network fabrics).
     fn notify_roaming_purge(&self) {}
+    /// True when the fabric runs over high-latency multi-hop public circuits (e.g. Tor+Nostr)
+    /// where live CBR voice calls should multiplex onto 1 persistent blinded stream bucket per
+    /// direction instead of polling 16 distinct per-frame buckets every 200 ms (`O1` FIX).
+    fn prefers_single_stream_voice_bucket(&self) -> bool {
+        false
+    }
+    /// Honest estimated round-trip latency in milliseconds for voice call transport guidance (`O1`).
+    fn estimated_rtt_ms(&self) -> u32 {
+        if self.is_live_network() { 220 } else { 15 }
+    }
 }
 
 /// Shared 5-hop simulated mixnet fabric + multi-replica blinded mailbox store.

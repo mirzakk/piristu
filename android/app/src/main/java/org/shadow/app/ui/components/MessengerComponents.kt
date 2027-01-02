@@ -312,7 +312,7 @@ fun QrProfileCardDialog(
                     runCatching {
                         val pngBytes = SecureMediaAndNfcManager.renderShareableQrCardPng(
                             title = ownerName?.ifBlank { title } ?: title,
-                            subtitle = trEnNow("Piristu Güvenli Davet QR Kodu", "Piristu Secure Invite QR Code"),
+                            subtitle = trEnNow("${org.shadow.app.security.StealthStorageConfig.brandName()} Güvenli Davet QR Kodu", "${org.shadow.app.security.StealthStorageConfig.brandName()} Secure Invite QR Code"),
                             payload = payloadUri,
                         )
                         context.contentResolver.openOutputStream(destUri)?.use { out ->
@@ -449,7 +449,7 @@ fun QrProfileCardDialog(
                         onClick = {
                             ClipboardGuard.copySensitive(
                                 context = context,
-                                label = trEnNow("Piristu Davet", "Piristu Invite"),
+                                label = trEnNow("Davet Bağlantısı", "Invite Link"),
                                 secretText = payloadUri,
                             )
                             actionNote = trEnNow("✓ Kısa bağlantı panoya kopyalandı (30 sn)", "✓ Short invite link copied (auto-clears in 30s)")
@@ -489,10 +489,11 @@ fun QrProfileCardDialog(
                         enabled = isReady,
                         onClick = {
                             VaultSessionManager.markSystemPickerLaunched()
+                            val pfx = if (org.shadow.app.security.StealthStorageConfig.isChameleonBuild) "share" else "piristu"
                             val defaultPng = if (payloadUri.contains("://g/") || payloadUri.contains("://group-join/")) {
-                                "piristu_group_qr.png"
+                                "${pfx}_group_qr.png"
                             } else {
-                                "piristu_contact_qr.png"
+                                "${pfx}_contact_qr.png"
                             }
                             saveQrPngLauncher.launch(defaultPng)
                         },

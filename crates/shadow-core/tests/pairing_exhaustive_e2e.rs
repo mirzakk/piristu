@@ -666,3 +666,85 @@ fn live_3hop_tor_compact_group_join_e2e() {
         "Bob did NOT receive PQ-MLS Welcome over live 3-hop Tor!"
     );
 }
+
+#[test]
+fn static_qr_invite_pairs_multiple_friends_simultaneously_without_dropping_second_peer() {
+    let fabric: Arc<dyn MixnetFabric> = SimulatedMixnetFabric::new_five_hop_diverse().unwrap();
+    let dir_a = make_temp_vault_dir("multi-peer-a");
+    let dir_b = make_temp_vault_dir("multi-peer-b");
+    let dir_c = make_temp_vault_dir("multi-peer-c");
+
+    let mut alice = new_disk_user(&dir_a, b"111111", "Alice", Arc::clone(&fabric));
+    let mut bob = new_disk_user(&dir_b, b"222222", "Bob", Arc::clone(&fabric));
+    let mut charlie = new_disk_user(&dir_c, b"333333", "Charlie", Arc::clone(&fabric));
+
+    // Alice mints ONE static multi-reader QR invite
+    let bundle = alice.get_or_create_contact_invite_detailed(true).unwrap();
+    assert!(bundle.uri.starts_with(COMPACT_CONTACT_INVITE_PREFIX));
+
+    // BOTH Bob AND Charlie scan the SAME static QR URI simultaneously!
+    let bob_out = bob
+        .accept_contact_invite_detailed(&bundle.uri, Some("Alice".into()), true)
+        .unwrap();
+    let charlie_out = charlie
+        .accept_contact_invite_detailed(&bundle.uri, Some("Alice".into()), true)
+        .unwrap();
+    let bob_dm = match bob_out {
+        shadow_core::service::ContactAcceptOutcome::Paired {
+            conversation_id, ..
+        } => conversation_id,
+        other => panic!("Bob expected Paired, got {other:?}"),
+    };
+    let charlie_dm = match charlie_out {
+        shadow_core::service::ContactAcceptOutcome::Paired {
+            conversation_id, ..
+        } => conversation_id,
+        other => panic!("Charlie expected Paired, got {other:?}"),
+    };
+
+    // Alice polls ONCE -> MUST accept BOTH Bob AND Charlie without dropping the 2nd peer!
+    let accepted = alice.poll_pending_contact_invites().unwrap();
+    assert_eq!(
+        accepted.len(),
+        2,
+        "Alice must pair with BOTH Bob and Charlie from a single static QR invite!"
+    );
+    let names: Vec<String> = alice
+        .list_contacts()
+        .into_iter()
+        .map(|c| c.display_name)
+        .collect();
+    assert!(names.contains(&"Bob".to_string()), "Missing Bob: {names:?}");
+    assert!(
+        names.contains(&"Charlie".to_string()),
+        "Missing Charlie: {names:?}"
+    );
+
+    // Bidirectional PQ-E2EE DMs prove independent sessions for both Bob and Charlie!
+    bob.send_text(bob_dm, "Hello from Bob on shared QR".into(), None)
+        .unwrap();
+    charlie
+        .send_text(charlie_dm, "Hello from Charlie on shared QR".into(), None)
+        .unwrap();
+    let events = alice.poll_all_inbound().unwrap();
+    assert!(events >= 2, "Alice must decrypt messages from both peers!");
+    let all_texts: Vec<String> = alice
+        .list_conversations()
+        .into_iter()
+        .flat_map(|c| alice.load_messages_page(c.id, 0, 20))
+        .filter_map(|m| match &m.body {
+            MessageBody::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(all_texts.iter().any(|t| t == "Hello from Bob on shared QR"));
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t == "Hello from Charlie on shared QR")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let _ = std::fs::remove_dir_all(&dir_c);
+}

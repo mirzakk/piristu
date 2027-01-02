@@ -148,6 +148,21 @@ impl PoolConfig {
         }
     }
 
+    /// Build a production `PoolConfig` for an explicit initial slab size in MiB (`16 MiB` compact
+    /// Chameleon stealth, `64 MiB` balanced, or `256 MiB` max-paranoia). Container grows automatically.
+    pub fn for_slab_mib(slab_mib: u64, kdf: VaultKdfParams) -> Self {
+        let clamped_mib = slab_mib.clamp(1, 512);
+        let slab_blocks = (clamped_mib * 1024 * 1024) / (POOL_BLOCK_BYTES as u64);
+        Self {
+            kdf,
+            slab_blocks: slab_blocks.max(64),
+            shuffle_cover_writes: 8,
+            max_failed_attempts: 10,
+            deadman_inactivity_ttl_secs: None,
+            enable_size_jitter: true,
+        }
+    }
+
     pub const fn fast_test() -> Self {
         Self {
             kdf: VaultKdfParams::fast_test(),
@@ -485,9 +500,29 @@ impl UnifiedExtentPool {
     /// Create a brand-new single-file headerless container (`blob_cache_0.bin`) on disk
     /// with TWO completely independent CSPRNG superblocks (0 identical bytes!) + optional size jitter!
     pub fn create_on_disk(dir: &Path, config: PoolConfig) -> Result<Self, ShadowError> {
+        Self::create_on_disk_named(dir, UNIFIED_CONTAINER_FILENAME, config)
+    }
+
+    /// Create a brand-new single-file headerless container under a custom Chameleon filename
+    /// (zero brand tokens on disk, e.g. `numpad_idx_0.dat` / `notes_idx_0.dat`)!
+    pub fn create_on_disk_named(
+        dir: &Path,
+        container_filename: &str,
+        config: PoolConfig,
+    ) -> Result<Self, ShadowError> {
+        let safe_name = container_filename.trim();
+        if safe_name.is_empty()
+            || safe_name.contains('/')
+            || safe_name.contains('\\')
+            || safe_name.contains("..")
+        {
+            return Err(ShadowError::Storage(
+                "invalid vault container filename".into(),
+            ));
+        }
         std::fs::create_dir_all(dir)
             .map_err(|e| ShadowError::Storage(format!("create vault dir failed: {e}")))?;
-        let container_path = dir.join(UNIFIED_CONTAINER_FILENAME);
+        let container_path = dir.join(safe_name);
 
         let mut partition_seed = [0u8; 32];
         fill_hybrid_random(&mut partition_seed)?;
@@ -582,7 +617,26 @@ impl UnifiedExtentPool {
 
     /// Open an existing single-file headerless container (`blob_cache_0.bin`) from disk.
     pub fn open_on_disk(dir: &Path, config: PoolConfig) -> Result<Self, ShadowError> {
-        let container_path = dir.join(UNIFIED_CONTAINER_FILENAME);
+        Self::open_on_disk_named(dir, UNIFIED_CONTAINER_FILENAME, config)
+    }
+
+    /// Open an existing single-file headerless container under a custom Chameleon filename from disk.
+    pub fn open_on_disk_named(
+        dir: &Path,
+        container_filename: &str,
+        config: PoolConfig,
+    ) -> Result<Self, ShadowError> {
+        let safe_name = container_filename.trim();
+        if safe_name.is_empty()
+            || safe_name.contains('/')
+            || safe_name.contains('\\')
+            || safe_name.contains("..")
+        {
+            return Err(ShadowError::Storage(
+                "invalid vault container filename".into(),
+            ));
+        }
+        let container_path = dir.join(safe_name);
         let mut f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1006,10 +1060,29 @@ impl UnifiedExtentPool {
         dir: &Path,
         hw_destructor: Option<&HardwareKeyDestructor>,
     ) -> Result<(), ShadowError> {
+        Self::crypto_shred_named_file_when_locked(dir, UNIFIED_CONTAINER_FILENAME, hw_destructor)
+    }
+
+    /// Static locked-state forensic shred on a custom Chameleon container filename WITHOUT unlocking!
+    pub fn crypto_shred_named_file_when_locked(
+        dir: &Path,
+        container_filename: &str,
+        hw_destructor: Option<&HardwareKeyDestructor>,
+    ) -> Result<(), ShadowError> {
         if let Some(d) = hw_destructor {
             d();
         }
-        let container_path = dir.join(UNIFIED_CONTAINER_FILENAME);
+        let safe_name = container_filename.trim();
+        if safe_name.is_empty()
+            || safe_name.contains('/')
+            || safe_name.contains('\\')
+            || safe_name.contains("..")
+        {
+            return Err(ShadowError::Storage(
+                "invalid vault container filename".into(),
+            ));
+        }
+        let container_path = dir.join(safe_name);
         if !container_path.exists() {
             return Ok(());
         }

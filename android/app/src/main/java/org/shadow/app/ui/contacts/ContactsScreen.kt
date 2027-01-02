@@ -139,8 +139,8 @@ fun ContactsScreen(
         if (extracted == null || extracted.length < 24) {
             invitePreview = null
             inviteValidationError = trEnNow(
-                "Geçerli bir Piristu davet bağlantısı bulunamadı (piristu://i/... bekleniyor).",
-                "No valid Piristu invite link detected (expected piristu://i/...)."
+                "Geçerli bir davet bağlantısı bulunamadı.",
+                "No valid invite link detected."
             )
             return@LaunchedEffect
         }
@@ -210,7 +210,7 @@ fun ContactsScreen(
 
     if (showQrScanner) {
         QrCodeScannerOverlay(
-            title = trEnNow("Piristu QR Kodunu Tara", "Scan Piristu QR Code"),
+            title = trEnNow("Davet QR Kodunu Tara", "Scan Invite QR Code"),
             onPasteLinkManually = {
                 showQrScanner = false
                 showAcceptDialog = true
@@ -456,7 +456,7 @@ fun ContactsScreen(
                 )
                 ListItem(
                     headlineContent = { Text(trEnNow("Davet Bağlantısı ile Ekle", "Add via Invite Link"), fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text(trEnNow("Size gönderilen kısa piristu://i/... bağlantısını panodan tek tıkla kabul edin", "Accept a short piristu://i/... invite link from clipboard in one tap")) },
+                    supportingContent = { Text(trEnNow("Size gönderilen kısa davet bağlantısını panodan tek tıkla kabul edin", "Accept a short invite link from clipboard in one tap")) },
                     leadingContent = { Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.clickable {
                         showAddSheet = false
@@ -543,7 +543,7 @@ fun ContactsScreen(
                         OutlinedTextField(
                             value = incomingUri,
                             onValueChange = { incomingUri = it },
-                            label = { Text(trEnNow("Davet Bağlantısı (piristu://i/...)", "Invite Link (piristu://i/...)")) },
+                            label = { Text(trEnNow("Davet Bağlantısı", "Invite Link")) },
                             placeholder = { Text(trEnNow("Bağlantıyı veya mesajı yapıştırın...", "Paste invite link or message...")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),

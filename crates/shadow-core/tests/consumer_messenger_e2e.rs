@@ -224,7 +224,12 @@ fn consumer_profile_stories_polls_media_starred_folders_and_calls_e2e() {
     let media = alice.list_conversation_media(alice_dm_conv);
     assert_eq!(media.len(), 1);
     assert_eq!(media[0].kind, "image");
-    assert_eq!(media[0].manifest.safe_filename, "manzara.png");
+    assert!(
+        media[0].manifest.safe_filename.starts_with("gorsel_")
+            && media[0].manifest.safe_filename.ends_with(".png")
+            && !media[0].manifest.safe_filename.contains("manzara"),
+        "O3 privacy filename anonymizer must strip original filename while preserving .png"
+    );
 
     // 5. Voice note ADPCM real download & PCM playback decode + Mark Read + Group Info Update + Storage Stats
     let sample_voice: Vec<i16> = (0..8_000)
